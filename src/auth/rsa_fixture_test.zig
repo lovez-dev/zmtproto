@@ -1,0 +1,24 @@
+//! Synthetic RSA fixture for the local handshake peer. Never use it outside tests.
+const hex = @import("../crypto/test_support.zig").hex;
+
+pub const modulus = hex(
+    "c1da37b49f5f6b83c5f3ea04c380d66eef7cc6d5971b68c4bc8072f95dd12dc1" ++
+        "17f75a992f46dc9e072d5591e69871fe0282418e74978a8df64d602db86cb43f" ++
+        "74137aa1c1026bd4ba171d618878d3983fa6405b8b490c1363394a8e1326e7c8" ++
+        "53d63e77f3f303faf86f7ada8fead98017f81c01b7675acf773a460f99547c11" ++
+        "c1542f482ca1d62d9f18276d7b0ab667e03cda54f24f4df1619e7c0422e9c671" ++
+        "7b5f7003fd8ca50b9af4e6252d0616cdc5f2e6cdc827fd7e19791c1a97542bd2" ++
+        "8dc0defeae7225892f61ec0b83a46b0279a668bf99d7406c3bc400eaffe2da82" ++
+        "88b65076c8758d74920e1f544c040072ca7e6f4b849e839dd829157bf2bba341",
+);
+
+pub const exponent = hex(
+    "28ad293cb7a76e5845788fcda5975a87872db3cc3c4ba65187eb5d14c9d49b88" ++
+        "f5c633c6ca769053019707ea584c7b38ed5e5732b4f0da843cdf5213edebb36b" ++
+        "d027c936f958d07720003b2c4cd66bb1fa0320e484a6d48799edbae0f2905a98" ++
+        "fccc8b29a0f108900842de30cffb9bdd86ca0b5869db606101b7e2dd2193aa7f" ++
+        "b2a96d2217f6983f69117c29bb9718d5168c1c0933f5c22baa0f1f62b4b98198" ++
+        "eaec698bf927d5cb5b025ba05320d26a7c33b95ca4991e1d9b306c6d93c5a315" ++
+        "06de82d0d10b667f9bcd81ffed472255ff45a81a37a86e21b3681cc0323d1ea6" ++
+        "f0737b4f52584d84a3810e0b8b6117a30daec100c7ca97d7b79264a98c037bd5",
+);

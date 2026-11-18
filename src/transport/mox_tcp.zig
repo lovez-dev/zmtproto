@@ -6,8 +6,9 @@ const intermediate = zmtproto.transport.intermediate;
 pub const Kind = enum { abridged, intermediate };
 pub const Error = error{FrameTooLarge} || abridged.Error || intermediate.Error || mox.Error;
 
-/// A thin completion-driven TCP adapter. The caller owns Loop, buffers, and poll/completion handling.
-/// Completion records must be passed to the matching mox_io complete method before reuse or close.
+/// A thin completion-driven TCP adapter. The caller owns the loop and buffers.
+/// With the pinned mox_io, Loop.poll delivers terminal completions and releases their records.
+/// Keep submitted buffers valid through completion delivery.
 pub fn Connection(comptime Loop: type) type {
     return struct {
         const Self = @This();
@@ -21,9 +22,12 @@ pub fn Connection(comptime Loop: type) type {
             return .{ .tcp = .{ .loop = loop, .handle = handle }, .kind = kind };
         }
 
-        /// Frames and submits one payload. Keep payload and scratch unchanged until its completion.
-        /// The returned OpId is valid until its terminal completion is consumed.
-        /// Payload and scratch must not overlap. A successful first submission commits the marker.
+        /// Frames and submits one complete plain or encrypted MTProto packet, not bare TL or an already framed packet.
+        /// Keep payload and scratch disjoint and unchanged until Loop.poll delivers the terminal completion.
+        /// The returned OpId is valid until that completion is consumed.
+        /// The first accepted submission commits the selector. Wait for send completion before submitting another send.
+        /// If a submitted send fails, is canceled, or times out, close the connection. It may have sent partial bytes;
+        /// do not reset marker_sent or replay the frame on the same connection.
         pub fn sendPayload(
             self: *Self,
             payload: []const u8,

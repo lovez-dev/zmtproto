@@ -56,6 +56,18 @@ test "plain envelope has exact wire offsets and borrows TL body" {
     try std.testing.expectEqualSlices(u8, &body, view.body);
 }
 
+test "probe server boundary checks plain envelope message-id parity" {
+    const body = [_]u8{ 1, 2, 3, 4 };
+    var output: [24]u8 = undefined;
+    const even = try encode(.{ .message_id = .{ .value = 4 }, .body = &body }, &output);
+    const even_view = try parse(even, 100);
+    try std.testing.expectError(error.InvalidParity, @import("message_id.zig").validateParity(even_view.message_id, .server));
+
+    const odd = try encode(.{ .message_id = .{ .value = 5 }, .body = &body }, &output);
+    const odd_view = try parse(odd, 100);
+    try @import("message_id.zig").validateParity(odd_view.message_id, .server);
+}
+
 test "plain envelope rejects invalid identifiers and lengths" {
     const body = [_]u8{ 1, 2, 3, 4 };
     var output: [24]u8 = undefined;

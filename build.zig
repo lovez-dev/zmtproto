@@ -4,6 +4,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const with_mox = b.option(bool, "with-mox", "Build and run the optional mox_io TCP integration test") orelse false;
+    const with_auth_probe = b.option(bool, "with-auth-probe", "Build the opt-in anonymous production auth-key probe") orelse false;
 
     const module = b.addModule("zmtproto", .{
         .root_source_file = b.path("src/root.zig"),
@@ -49,5 +50,32 @@ pub fn build(b: *std.Build) void {
         const io_test_artifact = b.addTest(.{ .root_module = io_tests });
         const run_io_tests = b.addRunArtifact(io_test_artifact);
         test_step.dependOn(&run_io_tests.step);
+
+        if (with_auth_probe) {
+            const probe_module = b.createModule(.{
+                .root_source_file = b.path("tools/auth_key_probe.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "mox_io", .module = mox_io },
+                    .{ .name = "zmtproto", .module = module },
+                },
+            });
+            const probe = b.addExecutable(.{ .name = "auth-key-probe", .root_module = probe_module });
+            const lifecycle_module = b.createModule(.{
+                .root_source_file = b.path("tools/probe_lifecycle.zig"),
+                .target = target,
+                .optimize = optimize,
+            });
+            const lifecycle_tests = b.addTest(.{ .root_module = lifecycle_module });
+            const run_lifecycle_tests = b.addRunArtifact(lifecycle_tests);
+            b.step("test-auth-probe-offline", "Run socket-free auth probe lifecycle tests").dependOn(&run_lifecycle_tests.step);
+            const probe_install = b.addInstallArtifact(probe, .{});
+            b.step("build-auth-key-probe", "Compile the opt-in anonymous production auth-key probe").dependOn(&probe_install.step);
+            const run_probe = b.addRunArtifact(probe);
+            b.step("run-auth-key-probe", "Run the opt-in anonymous production auth-key probe").dependOn(&run_probe.step);
+        }
+    } else if (with_auth_probe) {
+        @panic("-Dwith-auth-probe=true requires -Dwith-mox=true");
     }
 }

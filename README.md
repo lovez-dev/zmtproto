@@ -1,12 +1,14 @@
 # zmtproto
 
-An allocation-free Zig library foundation for Telegram MTProto 2.0. It currently provides bounded TL primitives, Abridged and Intermediate transport framing, session and message-ID state, unencrypted envelopes, and a completion-driven TCP adapter for `mox_io`.
+An allocation-free library foundation for Telegram MTProto 2.0. It provides bounded TL primitives, authentication-key exchange TL types, Abridged and Intermediate framing, session and message-ID state, unencrypted envelopes, and an optional completion-driven TCP adapter for `mox_io`.
 
-Authentication-key negotiation, encrypted messages, Telegram RPC methods, bot login, update handling, reconnects, and media are not implemented yet. The TCP loopback test exercises framing and representative TL request/response bodies only; it does not connect to Telegram.
+The crypto module includes SHA-1/SHA-256, AES-256-IGE, RSA_PAD and public-key fingerprints, `pq` factorization bounded to unsigned 64-bit inputs, checked DH using Telegram's published prime, and handshake/MTProto 2.0 key derivation. Fixed vectors cover the cryptographic operations independently of the socket backend.
+
+The client handshake negotiates a permanent authorization key, and the allocation-free message codec handles authenticated MTProto 2.0 encrypted envelopes. Synthetic handshake and ciphertext vectors and the optional TCP loopback are tested locally. The opt-in probe exercises anonymous auth-key negotiation against a production DC; encrypted RPC, account authorization, and updates remain unimplemented.
 
 ## Installation
 
-Use Zig 0.17.1 or later. `build.zig.zon` pins the `lovez-dev/mox` dependency to a fixed commit; the first build fetches it if it is not already cached.
+Use Zig 0.17.1. The default core tests need no external dependency or network. Enabling `-Dwith-mox=true` fetches the pinned `lovez-dev/mox` dependency if it is not already cached.
 
 Run the dependency-free protocol tests with:
 
@@ -19,6 +21,19 @@ Run the optional `mox_io` TCP loopback integration test with:
 ```sh
 zig build test -Dwith-mox=true
 ```
+
+## Anonymous production auth-key probe (opt-in)
+
+An explicitly built and invoked probe can request a permanent MTProto auth key without account credentials. It connects over raw TCP/Abridged transport to the fixed production main DC 2 endpoint `149.154.167.51:443`, and performs only the auth-key handshake. It does not submit an API request, log in a user, create bot authorization, or use an API ID or token. Creating an auth key is not equivalent to user authorization, and the resulting secret must still be protected by the caller.
+
+Both opt-in flags are required; the probe is not built or run by ordinary `zig build test`:
+
+```sh
+zig build build-auth-key-probe -Dwith-mox=true -Dwith-auth-probe=true
+zig build run-auth-key-probe -Dwith-mox=true -Dwith-auth-probe=true
+```
+
+Running this command makes a live connection to Telegram production. Do not run it as part of tests or CI without explicit approval. The executable has a single fixed endpoint/DC, bounded I/O and handshake attempts, and no retry after an accepted send fails. This is a narrow bootstrap probe, not a complete client: it does not implement encrypted MTProto RPC, user/bot authentication, CDN key handling, retries, or production service hardening. Only the official production main RSA key is pinned; it does not authenticate CDN keys. The probe clears the negotiated key before exiting and does not persist it.
 
 ## Usage
 
@@ -47,7 +62,17 @@ const frame = try zmtproto.transport.intermediate.encodeFrame(
 );
 ```
 
-The separate `zmtproto_mox` build module provides `Connection(Loop)`, which adapts a `mox_io` TCP handle to frame and submit payloads. The core `zmtproto` module remains independent of the socket backend. The caller owns the loop, polls and retires completion records, and keeps payload and scratch buffers unchanged until their terminal completions. Serialize sends on each connection; close the connection if a send fails or is canceled. Receive accumulation and frame parsing remain caller responsibilities.
+`auth.tl.encode` and `auth.tl.decode` handle the auth-key exchange objects, including `req_pq_multi`, `resPQ`, the RSA/DH requests and inner data, and the three DH results. Integer fields use TL little-endian order; `pq`, `p`, `q`, DH public values, and primes are unsigned big-endian byte strings. Decoded byte strings borrow the input; `resPQ` fingerprints use a caller-supplied `[]u64`. Parsing supports explicit byte and vector limits. Use `decodePrefix` only when parsing inner data followed by separately checked random padding.
+
+Use `auth.handshake.Handshake.start(io, dc)` to create the first TL request. Pass each server envelope's TL body and the DC's trusted RSA public keys to `receive(io, body, trusted_keys)`. Wrap each `.send` packet in a plain envelope for transport. The `.authorized` result holds the key bytes, key ID, initial server salt, DC, and server timestamp. The handshake obtains entropy through Zig's `Io.randomSecure`. Serialize calls and clear the handshake on timeout, disconnect, or cancellation. Call `AuthKey.clear()` when finished with the key, and erase any copies separately.
+
+`mtproto.encrypted.encode` builds direction-specific messages; provide random bytes from a secure source for the protocol padding. `decode` takes only the encrypted payload, after the transport selector and frame header are removed. It authenticates before returning a body slice borrowed from caller output storage, which must remain alive while the body is used. Supply the direction and expected salt/session where available, and follow successful decoding with the session's message-ID, replay, and sequence tracking. The encrypted MTProto packet itself begins with `auth_key_id` and `msg_key`; the selected transport adds its own one-time connection selector and per-packet frame. The `mox` adapter supports Intermediate or Abridged framing but does not yet provide a complete live client.
+
+`crypto.ige` supports disjoint buffers or exact in-place use. The caller handles padding and authentication. `crypto.kdf` distinguishes client-to-server and server-to-client derivation. Include the internal header and padding in the message-key input, and call `KeyIv.clear()` after use.
+
+`crypto.rsa.encryptAttempt` performs one RSA_PAD attempt with caller-supplied randomness. Supply fresh CSPRNG padding and a fresh 32-byte temporary key; retry `RetryWithNewKey` with another key. A `PublicKey` value does not establish trust: obtain public keys from an authenticated source before matching server fingerprints. `crypto.dh.Parameters` accepts only Telegram's published safe prime, checks the generator and strict public-value range, and rejects unknown primes. DH exponents must be fresh CSPRNG-generated 256-byte values and erased by the caller after use. Cryptographic arithmetic uses Zig's `std.crypto.ff`; the library makes no end-to-end side-channel guarantee. See the official [auth-key protocol](https://core.telegram.org/mtproto/auth_key), [MTProto 2.0 description](https://core.telegram.org/mtproto/description), and [security guidelines](https://core.telegram.org/mtproto/security_guidelines).
+
+The separate `zmtproto_mox` build module provides `Connection(Loop)`. Pass a complete plain or encrypted MTProto packet to `sendPayload`, not bare TL or an already framed packet. The adapter adds the frame and sends the transport selector on the first accepted submission. The caller owns the loop and keeps payload and scratch buffers disjoint and unchanged until `Loop.poll` delivers the terminal completion and releases the record. Wait for each send to complete before submitting another. If a submitted send fails, is canceled, or times out, close the connection rather than resetting the selector or replaying the frame on that connection: part of it may already have been sent. Receive accumulation and frame parsing remain caller responsibilities. The core `zmtproto` module remains independent of the socket backend.
 
 Readers and parsed frames borrow their input storage. Keep that storage alive and unchanged while returned slices are in use. Writers borrow caller-provided output storage, and their returned slices remain valid only while that storage does. Encoders require disjoint input and output storage. The codec core does not allocate.
 
