@@ -1,0 +1,21 @@
+.{
+    .name = .zmtproto,
+    .version = "0.0.0",
+    .fingerprint = 0xcf51f43d83ebf977,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .mox = .{
+            .url = "git+https://github.com/lovez-dev/mox.git#ede46d61f312166cf948566695194fa473051fd0",
+            .hash = "mox-0.1.0-8HYo8eU8EQDrQjKG-6IyVukoXkynX3xBtG6Qm1WEIs3X",
+            .lazy = true,
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "tests",
+        "README.md",
+        "LICENSE",
+    },
+}
