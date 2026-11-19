@@ -43,6 +43,24 @@ The ping probe uses a fresh random session, checks the authenticated reply and b
 
 Both run steps make a live connection to Telegram production. Each uses bounded I/O and handshake attempts. The ping probe retries only a correlated salt rejection and stops on a message-time rejection or a failed send. Trust is limited to the pinned official main-DC RSA key. The probe clears the negotiated key during cleanup and keeps it in memory for the lifetime of the connection.
 
+## Bot authorization and self-query probe (opt-in)
+
+The bot probe performs `auth.importBotAuthorization` followed by `users.getUsers([inputUserSelf])` on a production main DC. It defaults to DC 2; set `ZMTPROTO_DC` to a main DC ID from 1 through 5 to select another endpoint. A 303 authorization error reports a validated numeric migration target; rerun with that DC selected. Both requests use `invokeWithoutUpdates`; the first also initializes the connection with the pinned API layer. It verifies that both replies identify the same bot. It sends no messages and persists no key or session.
+
+Configure `ZMTPROTO_API_ID`, `ZMTPROTO_API_HASH`, and `ZMTPROTO_BOT_TOKEN` in the local process environment. Credentials are validated before opening a connection. Keep these values out of source files and command arguments. Then run:
+
+```sh
+zig build run-bot-self-probe -Dwith-mox=true -Dwith-auth-probe=true -Doptimize=ReleaseSafe
+```
+
+Compilation and offline tests use no credentials and make no production connection:
+
+```sh
+zig build build-auth-key-probe test-auth-probe-offline -Dwith-mox=true -Dwith-auth-probe=true
+```
+
+The bot probe has a 15-second post-handshake deadline, at most 16 incoming packets per request, and a 4096-byte frame limit. It stops on salt/time rejection, DC migration, other RPC errors, compressed replies, unsupported service messages, or a failed send. It does not reconnect or resend. Diagnostics print error names, phase, and numeric RPC error codes only; reply bodies and credentials are not logged. Probe-owned plaintext and key storage are erased during cleanup. Environment credentials remain controlled by the parent process; close or clear that environment after use.
+
 ## Usage
 
 Encode a TL body, wrap it in a plain MTProto envelope, then frame it for the Intermediate transport:
@@ -92,6 +110,8 @@ while (try entries.next()) |user| {
 ```
 
 Response decoders take `api.ResponseLimits` and borrow strings, bytes, and vectors from the input. Keep plaintext storage unchanged while using a decoded value or iterator. Vectors validate all elements before returning and decode elements again as the iterator advances. See [schema/provenance.md](schema/provenance.md) for the supported constructors. This subset does not decode `Updates` or unwrap `gzip_packed` replies.
+
+`api.connection.Init.encode(writer, query)` wraps an API request in `invokeWithLayer(initConnection(query))` using the pinned layer. Supply the API ID, device model, system version, and application version; locale defaults to English. Proxy and JSON initialization parameters are omitted. Encode the request before allocating its content-related message header; discard output after an encoding error.
 
 `mtproto.client_session.State(replay_capacity, sent_capacity, ack_capacity)` keeps bounded message-ID, sent-request, and acknowledgment state without owning an auth key or socket. Initialize it with the negotiated salt, a fresh random nonzero session ID, server time, and local time. Allocate outbound headers with `allocateSend`; after authenticated decryption, call `receiveAuthenticated`. Consume the borrowed events before reusing decryption storage. Send queued `ackIds` with `service.encodeAck`, and call `commitAcks` only after a successful send. Salt and time repair events identify the rejected send so the caller can decide how to recover. If the corrected clock cannot produce a valid increasing message ID, `allocateSend` returns `ClockResetRequired` and the caller must establish a fresh session before retrying. Unsupported service constructors and nested containers fail explicitly.
 

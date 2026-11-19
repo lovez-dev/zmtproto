@@ -21,6 +21,10 @@ The response section retains upstream order within its 47 selected constructors.
 
 The request generator emits two `InputUser` variants and codecs for `users.getUsers` and `auth.importBotAuthorization`. The response generator emits boxed decoders for the selected response families, including `User`, `auth.Authorization`, and `Vector<User>`. It supports flag words, presence-only booleans, optional fields, nested objects, and vectors in this subset. Unknown flag bits and constructor IDs fail decoding. Each response decoder accepts caller-defined limits for strings, bytes, and vector items. Response vectors validate elements when decoded and borrow the wire bytes for iteration. Runtime codecs allocate nothing.
 
+## Connection initialization
+
+`src/api/connection.zig` implements the flags-zero form of `initConnection#c1cd5ea9` and `invokeWithLayer#da9b0d0d`, pinned at upstream schema lines 2410-2411. The layer is 232, from `td/telegram/Version.h:13` at the same pinned commit. Optional proxy and JSON parameters are omitted. `tools/probe_bot.zig` uses `invokeWithoutUpdates#bf9459b7` from upstream line 2412 around each bot probe request.
+
 ## CLI
 
 From the repository root:

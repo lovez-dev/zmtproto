@@ -4,6 +4,7 @@ const zmt = @import("zmtproto");
 const lifecycle = @import("probe_lifecycle.zig");
 const wire = @import("probe_wire.zig");
 const pong_check = @import("probe_ping.zig");
+const bot = @import("probe_bot.zig");
 const service = zmt.mtproto.service;
 const ClientSession = zmt.mtproto.client_session.State(64, 16, 32);
 
@@ -53,38 +54,58 @@ pub fn main(init: std.process.Init) !void {
     var args = try init.minimal.args.iterateAllocator(init.gpa);
     defer args.deinit();
     _ = args.next();
-    const encrypted_ping = if (args.next()) |arg| blk: {
-        if (!std.mem.eql(u8, arg, "--ping") or args.next() != null) return error.InvalidArgument;
-        break :blk true;
-    } else false;
+    const Mode = enum { anonymous, ping, bot_self };
+    const mode: Mode = if (args.next()) |arg| blk: {
+        if (args.next() != null) return error.InvalidArgument;
+        if (std.mem.eql(u8, arg, "--ping")) break :blk .ping;
+        if (std.mem.eql(u8, arg, "--bot-self")) break :blk .bot_self;
+        return error.InvalidArgument;
+    } else .anonymous;
+    const credentials = if (mode == .bot_self) try bot.Credentials.fromEnvironment(init.environ_map) else null;
+    const dc: i32 = if (mode == .bot_self) blk: {
+        const value = init.environ_map.get("ZMTPROTO_DC") orelse break :blk 2;
+        break :blk std.fmt.parseInt(i32, value, 10) catch return error.InvalidDc;
+    } else 2;
+    if (dc < 1 or dc > 5) return error.InvalidDc;
     var loop: Loop = undefined;
     try loop.init(mox.mem.PageAllocator.allocator(), .{ .operations = 8, .resources = 1, .events = 8, .inbox = 0, .file_threads = 0 });
     var state: ProbeState = .{};
 
-    const outcome = runProbe(init.io, &loop, &state) catch |err| {
+    const outcome = runProbe(init.io, &loop, &state, dc) catch |err| {
         cleanupOrExit(&loop, &state);
         std.debug.print("Anonymous auth-key probe failed: {s}\n", .{@errorName(err)});
         return err;
     };
-    if (encrypted_ping) {
-        runEncryptedPing(init.io, &loop, &state) catch |err| {
-            cleanupOrExit(&loop, &state);
-            std.debug.print("Encrypted ping probe failed: {s}\n", .{@errorName(err)});
-            return err;
-        };
-    }
+    const probe_result = switch (mode) {
+        .anonymous => {},
+        .ping => runEncryptedPing(init.io, &loop, &state),
+        .bot_self => runBotSelf(init.io, &loop, &state, credentials.?),
+    };
+    probe_result catch |err| {
+        cleanupOrExit(&loop, &state);
+        std.debug.print("Probe failed ({s}): {s}\n", .{ @tagName(mode), @errorName(err) });
+        return err;
+    };
     cleanupOrExit(&loop, &state);
-    if (encrypted_ping) {
-        std.debug.print("Encrypted ping/pong probe succeeded: DC {d}\n", .{outcome.dc});
-    } else {
-        std.debug.print("Anonymous auth-key probe authorized: DC {d}, server time {d}\n", .{ outcome.dc, outcome.server_time });
+    switch (mode) {
+        .anonymous => std.debug.print("Anonymous auth-key probe authorized: DC {d}, server time {d}\n", .{ outcome.dc, outcome.server_time }),
+        .ping => std.debug.print("Encrypted ping/pong probe succeeded: DC {d}\n", .{outcome.dc}),
+        .bot_self => std.debug.print("Bot authorization and self-query succeeded: DC {d}\n", .{outcome.dc}),
     }
 }
 
 const Outcome = struct { dc: i32, server_time: i32 };
 
-fn runProbe(io: std.Io, loop: *Loop, state: *ProbeState) !Outcome {
-    const address = Address.ipv4(.{ 149, 154, 167, 51 }, 443);
+fn runProbe(io: std.Io, loop: *Loop, state: *ProbeState, dc: i32) !Outcome {
+    const ip: [4]u8 = switch (dc) {
+        1 => .{ 149, 154, 175, 53 },
+        2 => .{ 149, 154, 167, 51 },
+        3 => .{ 149, 154, 175, 100 },
+        4 => .{ 149, 154, 167, 91 },
+        5 => .{ 91, 108, 56, 130 },
+        else => return error.InvalidDc,
+    };
+    const address = Address.ipv4(ip, 443);
     state.handle = try loop.openTcp(.ipv4);
     const handle = state.handle.?;
     const deadline = loop.now() + timeout_ns;
@@ -100,7 +121,7 @@ fn runProbe(io: std.Io, loop: *Loop, state: *ProbeState) !Outcome {
     std.crypto.secureZero(u8, &state.buffers.send);
 
     var ids: zmt.mtproto.message_id.Generator = .{};
-    state.packet = try state.handshake.start(io, 2);
+    state.packet = try state.handshake.start(io, dc);
     for (0..max_handshake_messages) |_| {
         if (loop.now() >= deadline) return error.ProbeTimeout;
         const send_id = try sendPacket(io, tcp, &state.packet, state, deadline, &ids);
@@ -119,7 +140,7 @@ fn runProbe(io: std.Io, loop: *Loop, state: *ProbeState) !Outcome {
         switch (std.meta.activeTag(step)) {
             .send => state.packet = step.send,
             .authorized => {
-                if (step.authorized.dc != 2) return error.UnexpectedDc;
+                if (step.authorized.dc != dc) return error.UnexpectedDc;
                 state.auth_key = step.authorized;
                 return .{ .dc = step.authorized.dc, .server_time = step.authorized.server_time };
             },
@@ -239,6 +260,82 @@ fn sendPing(io: std.Io, loop: *Loop, tcp: mox.net.Tcp(Loop), state: *ProbeState,
     const body = try service.encode(.{ .ping = ping_id }, &state.buffers.body, .{});
     try sendEncryptedBody(io, loop, tcp, state, header, body, deadline);
     return .{ .message_id = header.message_id.value, .ping_id = ping_id };
+}
+
+fn runBotSelf(io: std.Io, loop: *Loop, state: *ProbeState, credentials: bot.Credentials) !void {
+    const key = if (state.auth_key) |*key| key else return error.MissingAuthKey;
+    if (key.server_time < 0) return error.ClockOutOfRange;
+    var session_bytes: [8]u8 = undefined;
+    try io.randomSecure(&session_bytes);
+    const session_id = std.mem.readInt(u64, &session_bytes, .little);
+    const RpcSession = zmt.mtproto.rpc_session.State(64, 16, 32, 1);
+    var rpc = try RpcSession.init(session_id, key.server_salt, @intCast(key.server_time), try wallTime(io));
+    const tcp: mox.net.Tcp(Loop) = .{ .loop = loop, .handle = state.handle.? };
+    const deadline = loop.now() + timeout_ns;
+    var scratch: [32]zmt.mtproto.client_session.Event = undefined;
+    var output: [32]zmt.mtproto.rpc_session.Event = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&output));
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&scratch));
+    var flow: bot.Flow = .authorize;
+
+    for (0..2) |_| {
+        {
+            var writer: zmt.tl.Writer = .{ .output = &state.buffers.body };
+            defer std.crypto.secureZero(u8, &state.buffers.body);
+            try flow.encode(credentials, &writer);
+            const body = try writer.written();
+            const header = try rpc.allocateRequest(try wallTime(io), loop.now(), deadline);
+            try sendEncryptedBody(io, loop, tcp, state, header, body, deadline);
+        }
+        for (0..16) |_| {
+            const now = try wallTime(io);
+            const server_now = try rpc.session.serverNow(now);
+            const view = try readEncryptedEnvelope(loop, tcp, state, .{
+                .expected_session = session_id,
+                .expected_salt = null,
+                .server_time = server_now.unix_seconds,
+                .direction = .server_to_client,
+            }, deadline);
+            var accepted = false;
+            {
+                defer std.crypto.secureZero(u8, &state.buffers.envelope);
+                const events = try rpc.receiveAuthenticated(view, try wallTime(io), loop.now(), &scratch, &output);
+                for (events) |event| switch (event.message.message) {
+                    .new_session_created, .msgs_ack => {},
+                    .bad_server_salt, .bad_msg_notification => return error.ServerRejectedRequest,
+                    .rpc_result => switch (event.response.?) {
+                        .completed => |outcome| {
+                            if (outcome == .rpc_error) {
+                                std.debug.print("Bot RPC failed ({s}): code {d}\n", .{ @tagName(flow), outcome.rpc_error.code });
+                                if (outcome.rpc_error.code == 303) {
+                                    const message = outcome.rpc_error.message;
+                                    const prefix = "USER_MIGRATE_";
+                                    if (std.mem.startsWith(u8, message, prefix)) {
+                                        const target = std.fmt.parseInt(u8, message[prefix.len..], 10) catch return error.InvalidDcMigration;
+                                        if (target < 1 or target > 5) return error.InvalidDcMigration;
+                                        std.debug.print("Bot authorization requires DC {d}\n", .{target});
+                                    }
+                                }
+                            }
+                            try flow.accept(outcome);
+                            accepted = true;
+                        },
+                        .unmatched => {},
+                    },
+                    else => return error.UnexpectedServiceMessage,
+                };
+            }
+            if (rpc.session.ackIds().len != 0) {
+                const count = rpc.session.ackIds().len;
+                const body = try service.encodeAck(rpc.session.ackIds(), &state.buffers.body, .{});
+                const ack = try rpc.session.allocateSend(try wallTime(io), false);
+                try sendEncryptedBody(io, loop, tcp, state, ack, body, deadline);
+                try rpc.session.commitAcks(count);
+            }
+            if (accepted) break;
+        } else return error.BotReplyMessageLimit;
+    }
+    if (flow != .done) return error.IncompleteBotProbe;
 }
 
 fn sendEncryptedBody(io: std.Io, loop: *Loop, tcp: mox.net.Tcp(Loop), state: *ProbeState, header: zmt.mtproto.encrypted.Header, body: []const u8, deadline: u64) !void {

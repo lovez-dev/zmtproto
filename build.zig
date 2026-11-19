@@ -33,6 +33,23 @@ pub fn build(b: *std.Build) void {
     const rpc_tests = b.addTest(.{ .root_module = rpc_tests_module });
     const run_rpc_tests = b.addRunArtifact(rpc_tests);
     test_step.dependOn(&run_rpc_tests.step);
+    const bot_flow = b.createModule(.{
+        .root_source_file = b.path("tools/probe_bot.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zmtproto", .module = module }},
+    });
+    const bot_session_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tests/bot_session.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "zmtproto", .module = module },
+            .{ .name = "bot_probe_flow", .module = bot_flow },
+        },
+    }) });
+    const run_bot_session_tests = b.addRunArtifact(bot_session_tests);
+    test_step.dependOn(&run_bot_session_tests.step);
 
     const codegen_module = b.createModule(.{
         .root_source_file = b.path("tools/tl_codegen.zig"),
@@ -111,7 +128,16 @@ pub fn build(b: *std.Build) void {
             });
             const lifecycle_tests = b.addTest(.{ .root_module = lifecycle_module });
             const run_lifecycle_tests = b.addRunArtifact(lifecycle_tests);
-            b.step("test-auth-probe-offline", "Run socket-free auth probe lifecycle tests").dependOn(&run_lifecycle_tests.step);
+            const offline_probe_step = b.step("test-auth-probe-offline", "Run socket-free probe tests");
+            offline_probe_step.dependOn(&run_lifecycle_tests.step);
+            const bot_tests = b.addTest(.{ .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/probe_bot_test.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "zmtproto", .module = module }},
+            }) });
+            const run_bot_tests = b.addRunArtifact(bot_tests);
+            offline_probe_step.dependOn(&run_bot_tests.step);
             const probe_install = b.addInstallArtifact(probe, .{});
             b.step("build-auth-key-probe", "Compile the opt-in anonymous production auth-key probe").dependOn(&probe_install.step);
             const run_probe = b.addRunArtifact(probe);
@@ -119,6 +145,9 @@ pub fn build(b: *std.Build) void {
             const run_ping_probe = b.addRunArtifact(probe);
             run_ping_probe.addArg("--ping");
             b.step("run-encrypted-ping-probe", "Run an opt-in anonymous handshake and encrypted ping/pong").dependOn(&run_ping_probe.step);
+            const run_bot_probe = b.addRunArtifact(probe);
+            run_bot_probe.addArg("--bot-self");
+            b.step("run-bot-self-probe", "Authorize a bot and query its identity on production DC 2").dependOn(&run_bot_probe.step);
         }
     } else if (with_auth_probe) {
         @panic("-Dwith-auth-probe=true requires -Dwith-mox=true");
