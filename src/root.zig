@@ -4,6 +4,7 @@ pub const transport = @import("transport/root.zig");
 pub const mtproto = @import("mtproto/root.zig");
 pub const crypto = @import("crypto/root.zig");
 pub const auth = @import("auth/root.zig");
+pub const api = @import("api/generated.zig");
 
 test {
     _ = tl;
@@ -11,4 +12,6 @@ test {
     _ = mtproto;
     _ = crypto;
     _ = auth;
+    _ = api;
+    _ = @import("api_test.zig");
 }

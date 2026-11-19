@@ -1,0 +1,228 @@
+const std = @import("std");
+const ids = @import("message_id.zig");
+const encrypted = @import("encrypted.zig");
+const client = @import("client_session.zig");
+const service = @import("service.zig");
+
+fn pingBytes(out: *[12]u8, id: u64) []const u8 {
+    std.mem.writeInt(u32, out[0..4], 0x7abe77ec, .little);
+    std.mem.writeInt(u64, out[4..12], id, .little);
+    return out;
+}
+fn view(message_id: u64, sequence_no: i32, salt: u64, body: []const u8) encrypted.View {
+    return .{ .auth_key_id = 1, .header = .{ .server_salt = salt, .session_id = 9, .message_id = .{ .value = message_id }, .sequence_no = sequence_no }, .body = body };
+}
+const S = client.State(3, 4, 4);
+const t0 = ids.Time{ .unix_seconds = 1000, .nanoseconds = 125_000_000 };
+
+test "send allocation uses nanoseconds, noncontent ping and atomic overflow" {
+    var state = try S.init(9, 7, 1000, t0);
+    const ping = try state.allocateSend(t0, false);
+    try std.testing.expectEqual(@as(u32, 4), @as(u32, @truncate(ping.message_id.value)));
+    try std.testing.expectEqual(@as(ids.Time, .{ .unix_seconds = 1000, .nanoseconds = 0 }), try state.serverNow(t0));
+    try std.testing.expectEqual(@as(i32, 0), ping.sequence_no);
+    const content = try state.allocateSend(t0, true);
+    try std.testing.expectEqual(@as(i32, 1), content.sequence_no);
+    const after = try state.allocateSend(t0, false);
+    try std.testing.expectEqual(@as(i32, 2), after.sequence_no);
+    try std.testing.expectEqual(@as(u32, 1), state.sequence.content_count);
+    state.sequence.content_count = @as(u32, std.math.maxInt(i32)) / 2 + 1;
+    const generator_before = state.generator;
+    try std.testing.expectError(error.Overflow, state.allocateSend(t0, true));
+    try std.testing.expectError(error.Overflow, state.allocateSend(t0, false));
+    try std.testing.expectEqual(generator_before.last.?.value, state.generator.last.?.value);
+    try std.testing.expectEqual(@as(u32, std.math.maxInt(i32)) / 2 + 1, state.sequence.content_count);
+    try std.testing.expectError(error.InvalidNanoseconds, state.serverNow(.{ .unix_seconds = 1, .nanoseconds = 1_000_000_000 }));
+}
+
+test "authenticated receive checks session, salt, parity, sequence and replay with out-of-order window" {
+    var state = try S.init(9, 7, 1000, t0);
+    var body_a: [12]u8 = undefined;
+    var body_b: [12]u8 = undefined;
+    var body_c: [12]u8 = undefined;
+    var events: [1]client.Event = undefined;
+    const a = view((@as(u64, 1000) << 32) | 1, 0, 7, pingBytes(&body_a, 1));
+    _ = try state.receiveAuthenticated(a, t0, &events);
+    const c = view((@as(u64, 1000) << 32) | 9, 0, 7, pingBytes(&body_c, 3));
+    _ = try state.receiveAuthenticated(c, t0, &events);
+    const b = view((@as(u64, 1000) << 32) | 5, 0, 7, pingBytes(&body_b, 2));
+    _ = try state.receiveAuthenticated(b, t0, &events); // legitimate out-of-order within window
+    try std.testing.expectError(error.Replay, state.receiveAuthenticated(b, t0, &events));
+    try std.testing.expectError(error.InvalidSession, state.receiveAuthenticated(.{ .auth_key_id = 1, .header = .{ .server_salt = 7, .session_id = 10, .message_id = .{ .value = 0x000003e800000001 }, .sequence_no = 0 }, .body = pingBytes(&body_a, 1) }, t0, &events));
+    try std.testing.expectError(error.InvalidSalt, state.receiveAuthenticated(view(0x000003e80000000d, 0, 8, pingBytes(&body_a, 1)), t0, &events));
+    try std.testing.expectError(error.InvalidSequence, state.receiveAuthenticated(view(0x000003e800000011, 1, 7, pingBytes(&body_a, 1)), t0, &events));
+    try std.testing.expectError(error.InvalidMessageId, state.receiveAuthenticated(view(0x000003e800000012, 0, 7, pingBytes(&body_a, 1)), t0, &events));
+    try std.testing.expectEqual(@as(usize, 3), state.replay_len);
+    // The replay window rejects IDs below its minimum; unseen newer IDs are accepted even out of order.
+    try std.testing.expectError(error.Replay, state.receiveAuthenticated(view(0x000003e800000001, 0, 7, pingBytes(&body_a, 1)), t0, &events));
+    _ = try state.receiveAuthenticated(view(0x000003e80000000b, 0, 7, pingBytes(&body_a, 1)), t0, &events);
+    try std.testing.expectEqual(@as(u64, 0x000003e800000005), state.replay[0]);
+}
+
+test "content notifications queue acknowledgments with peek commit and exact correlations" {
+    var state = try S.init(9, 7, 1000, t0);
+    const sent = try state.allocateSend(t0, true);
+    var body: [28]u8 = undefined;
+    std.mem.writeInt(u32, body[0..4], 0xedab447b, .little);
+    std.mem.writeInt(u64, body[4..12], sent.message_id.value, .little);
+    std.mem.writeInt(i32, body[12..16], sent.sequence_no, .little);
+    std.mem.writeInt(i32, body[16..20], 48, .little);
+    std.mem.writeInt(u64, body[20..28], 11, .little);
+    var events: [1]client.Event = undefined;
+    const header = view(0x000003e800000001, 0, 11, &body);
+    const got = try state.receiveAuthenticated(header, t0, &events);
+    try std.testing.expectEqual(@as(usize, 1), got.len);
+    try std.testing.expectEqual(@as(u64, 11), state.salt);
+    try std.testing.expectEqual(@as(usize, 0), state.ackIds().len); // bad salt is non-content
+    try std.testing.expectEqual(@as(u64, sent.message_id.value), got[0].action.?.salt.sent.message_id);
+    try std.testing.expectError(error.InvalidAckCount, state.commitAcks(1));
+
+    var session_body: [28]u8 = undefined;
+    std.mem.writeInt(u32, session_body[0..4], 0x9ec20908, .little);
+    std.mem.writeInt(u64, session_body[4..12], sent.message_id.value, .little);
+    std.mem.writeInt(u64, session_body[12..20], 55, .little);
+    std.mem.writeInt(u64, session_body[20..28], 11, .little);
+    _ = try state.receiveAuthenticated(view(0x000003e800000005, 1, 11, &session_body), t0, &events);
+    try std.testing.expectEqual(@as(usize, 1), state.ackIds().len);
+    try std.testing.expectEqual(@as(u64, 0x000003e800000005), state.ackIds()[0]);
+    try state.commitAcks(1);
+    try std.testing.expectEqual(@as(usize, 0), state.ackIds().len);
+}
+
+test "container rejects outer ordering, seq ordering and all changes are transactional" {
+    var state = try S.init(9, 7, 1000, t0);
+    var wire: [36]u8 = undefined;
+    std.mem.writeInt(u32, wire[0..4], 0x73f1f8dc, .little);
+    std.mem.writeInt(i32, wire[4..8], 1, .little);
+    std.mem.writeInt(u64, wire[8..16], 0x000003e800000009, .little);
+    std.mem.writeInt(i32, wire[16..20], 0, .little);
+    std.mem.writeInt(i32, wire[20..24], 12, .little);
+    std.mem.writeInt(u32, wire[24..28], 0x7abe77ec, .little);
+    std.mem.writeInt(u64, wire[28..36], 99, .little);
+    var events: [1]client.Event = undefined;
+    const outer = view(0x000003e800000009, 2, 7, &wire);
+    try std.testing.expectError(error.InvalidMessageId, state.receiveAuthenticated(outer, t0, &events));
+    try std.testing.expectEqual(@as(usize, 0), state.replay_len);
+    std.mem.writeInt(i32, wire[16..20], 3, .little);
+    std.mem.writeInt(u64, wire[8..16], 0x000003e800000005, .little);
+    try std.testing.expectError(error.InvalidSequence, state.receiveAuthenticated(outer, t0, &events));
+    try std.testing.expectEqual(@as(usize, 0), state.replay_len);
+    std.mem.writeInt(i32, wire[16..20], 0, .little);
+    _ = try state.receiveAuthenticated(outer, t0, &events);
+    try std.testing.expectEqual(@as(usize, 2), state.replay_len);
+}
+
+test "replay rejects lower-than-minimum IDs before the bounded set fills" {
+    const Small = client.State(4, 2, 2);
+    var state = try Small.init(9, 7, 1000, t0);
+    var body: [12]u8 = undefined;
+    var events: [1]client.Event = undefined;
+    _ = try state.receiveAuthenticated(view(0x000003e800000005, 0, 7, pingBytes(&body, 1)), t0, &events);
+    _ = try state.receiveAuthenticated(view(0x000003e800000009, 0, 7, pingBytes(&body, 2)), t0, &events);
+    try std.testing.expectEqual(@as(usize, 2), state.replay_len);
+    try std.testing.expectError(error.TooOld, state.receiveAuthenticated(view(0x000003e800000003, 0, 7, pingBytes(&body, 3)), t0, &events));
+    _ = try state.receiveAuthenticated(view(0x000003e800000007, 0, 7, pingBytes(&body, 4)), t0, &events);
+}
+
+test "uncorrelated bad salt cannot update session and ack capacity is atomic" {
+    var state = try S.init(9, 7, 1000, t0);
+    var body: [28]u8 = undefined;
+    std.mem.writeInt(u32, body[0..4], 0xedab447b, .little);
+    std.mem.writeInt(u64, body[4..12], 0x123400, .little);
+    std.mem.writeInt(i32, body[12..16], 0, .little);
+    std.mem.writeInt(i32, body[16..20], 48, .little);
+    std.mem.writeInt(u64, body[20..28], 99, .little);
+    var events: [1]client.Event = undefined;
+    try std.testing.expectError(error.UncorrelatedRepair, state.receiveAuthenticated(view(0x000003e800000001, 0, 99, &body), t0, &events));
+    try std.testing.expectEqual(@as(u64, 7), state.salt);
+    try std.testing.expectEqual(@as(usize, 0), state.replay_len);
+
+    const A = client.State(3, 4, 1);
+    var bounded = try A.init(9, 7, 1000, t0);
+    const tracked = try bounded.allocateSend(t0, true);
+    var created: [28]u8 = undefined;
+    std.mem.writeInt(u32, created[0..4], 0x9ec20908, .little);
+    std.mem.writeInt(u64, created[4..12], tracked.message_id.value, .little);
+    std.mem.writeInt(u64, created[12..20], 1, .little);
+    std.mem.writeInt(u64, created[20..28], 7, .little);
+    _ = try bounded.receiveAuthenticated(view(0x000003e800000001, 1, 7, &created), t0, &events);
+    const before = bounded.replay_len;
+    try std.testing.expectError(error.AckCapacity, bounded.receiveAuthenticated(view(0x000003e800000005, 1, 7, &created), t0, &events));
+    try std.testing.expectEqual(before, bounded.replay_len);
+}
+
+fn appendEntry(output: []u8, id: u64, seq: i32, body: []const u8) usize {
+    std.mem.writeInt(u64, output[0..8], id, .little);
+    std.mem.writeInt(i32, output[8..12], seq, .little);
+    std.mem.writeInt(i32, output[12..16], @intCast(body.len), .little);
+    @memcpy(output[16..][0..body.len], body);
+    return 16 + body.len;
+}
+
+test "container replay checks use the same window for every sibling" {
+    var state = try S.init(9, 7, 1000, t0);
+    const base = @as(u64, 1000) << 32;
+    var body: [12]u8 = undefined;
+    const ping = pingBytes(&body, 1);
+    var wire: [64]u8 = undefined;
+    std.mem.writeInt(u32, wire[0..4], 0x73f1f8dc, .little);
+    std.mem.writeInt(i32, wire[4..8], 2, .little);
+    const second = 8 + appendEntry(wire[8..], base + 9, 0, ping);
+    _ = appendEntry(wire[second..], base + 9, 0, ping);
+    var events: [2]client.Event = undefined;
+    const outer = view(base + 13, 0, 7, &wire);
+    try std.testing.expectError(error.Replay, state.receiveAuthenticated(outer, t0, &events));
+    try std.testing.expectEqual(@as(usize, 0), state.replay_len);
+    _ = appendEntry(wire[second..], base + 5, 0, ping);
+    const received = try state.receiveAuthenticated(outer, t0, &events);
+    try std.testing.expectEqual(base + 9, received[0].message_id);
+    try std.testing.expectEqual(base + 5, received[1].message_id);
+    try std.testing.expectEqualSlices(u64, &.{ base + 5, base + 9, base + 13 }, &state.replay);
+}
+
+test "conflicting container salt proposals are rejected before commit" {
+    var state = try S.init(9, 7, 1000, t0);
+    const sent = try state.allocateSend(t0, false);
+    var body: [28]u8 = undefined;
+    const repair = try service.encode(.{ .bad_server_salt = .{
+        .bad_msg_id = sent.message_id.value,
+        .bad_msg_seqno = sent.sequence_no,
+        .error_code = 48,
+        .new_server_salt = 8,
+    } }, &body, .{});
+    const base = @as(u64, 1000) << 32;
+    var wire: [96]u8 = undefined;
+    std.mem.writeInt(u32, wire[0..4], 0x73f1f8dc, .little);
+    std.mem.writeInt(i32, wire[4..8], 2, .little);
+    const second = 8 + appendEntry(wire[8..], base + 1, 0, repair);
+    _ = appendEntry(wire[second..], base + 5, 0, repair);
+    const replacement = wire[second + 36 ..][0..8];
+    std.mem.writeInt(u64, replacement, 9, .little);
+    var events: [2]client.Event = undefined;
+    const outer = view(base + 9, 0, 8, &wire);
+    try std.testing.expectError(error.InvalidRepair, state.receiveAuthenticated(outer, t0, &events));
+    try std.testing.expectEqual(@as(u64, 7), state.salt);
+    try std.testing.expectEqual(@as(usize, 0), state.replay_len);
+    std.mem.writeInt(u64, replacement, 8, .little);
+    _ = try state.receiveAuthenticated(outer, t0, &events);
+    try std.testing.expectEqual(@as(u64, 8), state.salt);
+}
+
+test "correlated time correction cannot force a future outgoing ID" {
+    var state = try S.init(9, 7, 1000, t0);
+    const sent = try state.allocateSend(t0, false);
+    var body: [20]u8 = undefined;
+    const repair = try service.encode(.{ .bad_msg_notification = .{
+        .bad_msg_id = sent.message_id.value,
+        .bad_msg_seqno = sent.sequence_no,
+        .error_code = 17,
+    } }, &body, .{});
+    var events: [1]client.Event = undefined;
+    const got = try state.receiveAuthenticated(view((@as(u64, 900) << 32) | 1, 0, 7, repair), t0, &events);
+    try std.testing.expectEqual(sent.message_id.value, got[0].action.?.time.sent.message_id);
+    try std.testing.expectEqual(@as(u32, 900), (try state.serverNow(t0)).unix_seconds);
+    try std.testing.expectError(error.ClockResetRequired, state.allocateSend(t0, true));
+    try std.testing.expectEqual(sent.message_id.value, state.generator.last.?.value);
+    try std.testing.expectEqual(@as(usize, 1), state.sent_len);
+    try std.testing.expectEqual(@as(u32, 0), state.sequence.content_count);
+}

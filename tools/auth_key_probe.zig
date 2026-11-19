@@ -2,6 +2,10 @@ const std = @import("std");
 const mox = @import("mox_io");
 const zmt = @import("zmtproto");
 const lifecycle = @import("probe_lifecycle.zig");
+const wire = @import("probe_wire.zig");
+const pong_check = @import("probe_ping.zig");
+const service = zmt.mtproto.service;
+const ClientSession = zmt.mtproto.client_session.State(64, 16, 32);
 
 const Loop = mox.DefaultLoop;
 const Address = mox.types.Address;
@@ -19,6 +23,7 @@ const IoBuffers = struct {
     recv: [max_frame_bytes + 4]u8 = undefined,
     envelope: [max_frame_bytes]u8 = undefined,
     body: [max_frame_bytes]u8 = undefined,
+    padding: [32]u8 = undefined,
 };
 
 const ProbeState = struct {
@@ -27,6 +32,8 @@ const ProbeState = struct {
     packet: zmt.auth.handshake.Packet = .{ .storage = @splat(0), .len = 0 },
     packet_wire_len: usize = 0,
     auth_key: ?zmt.auth.handshake.AuthKey = null,
+    session: ?ClientSession = null,
+    ping_bytes: [16]u8 = undefined,
     tracker: lifecycle.Tracker = .{},
     handle: ?mox.types.Handle = null,
 
@@ -36,10 +43,20 @@ const ProbeState = struct {
         if (self.auth_key) |*key| key.clear();
         std.crypto.secureZero(u8, std.mem.asBytes(&self.buffers));
         self.auth_key = null;
+        if (self.session) |*session| std.crypto.secureZero(u8, std.mem.asBytes(session));
+        std.crypto.secureZero(u8, &self.ping_bytes);
+        self.session = null;
     }
 };
 
 pub fn main(init: std.process.Init) !void {
+    var args = try init.minimal.args.iterateAllocator(init.gpa);
+    defer args.deinit();
+    _ = args.next();
+    const encrypted_ping = if (args.next()) |arg| blk: {
+        if (!std.mem.eql(u8, arg, "--ping") or args.next() != null) return error.InvalidArgument;
+        break :blk true;
+    } else false;
     var loop: Loop = undefined;
     try loop.init(mox.mem.PageAllocator.allocator(), .{ .operations = 8, .resources = 1, .events = 8, .inbox = 0, .file_threads = 0 });
     var state: ProbeState = .{};
@@ -49,8 +66,19 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("Anonymous auth-key probe failed: {s}\n", .{@errorName(err)});
         return err;
     };
+    if (encrypted_ping) {
+        runEncryptedPing(init.io, &loop, &state) catch |err| {
+            cleanupOrExit(&loop, &state);
+            std.debug.print("Encrypted ping probe failed: {s}\n", .{@errorName(err)});
+            return err;
+        };
+    }
     cleanupOrExit(&loop, &state);
-    std.debug.print("Anonymous auth-key probe authorized: DC {d}, server time {d}\n", .{ outcome.dc, outcome.server_time });
+    if (encrypted_ping) {
+        std.debug.print("Encrypted ping/pong probe succeeded: DC {d}\n", .{outcome.dc});
+    } else {
+        std.debug.print("Anonymous auth-key probe authorized: DC {d}, server time {d}\n", .{ outcome.dc, outcome.server_time });
+    }
 }
 
 const Outcome = struct { dc: i32, server_time: i32 };
@@ -108,24 +136,36 @@ fn sendPacket(
     deadline: u64,
     ids: *zmt.mtproto.message_id.Generator,
 ) !OpId {
-    const seconds = std.Io.Clock.real.now(io).toSeconds();
-    if (seconds < 0 or seconds > std.math.maxInt(u32)) return error.ClockOutOfRange;
-    const message_id = try ids.next(.{ .unix_seconds = @intCast(seconds), .nanoseconds = 0 });
+    const message_id = try ids.next(try wallTime(io));
     const envelope = try zmt.mtproto.plain_envelope.encode(.{ .message_id = message_id, .body = packet.bytes() }, &state.buffers.envelope);
     const frame = try zmt.transport.abridged.encodeFrame(envelope, &state.buffers.send, max_envelope_bytes);
     state.packet_wire_len = frame.len;
     return tcp.sendAll(frame, .{ .deadline = deadline });
 }
 
+fn wallTime(io: std.Io) !zmt.mtproto.message_id.Time {
+    const nanos = std.Io.Clock.real.now(io).toNanoseconds();
+    if (nanos < 0) return error.ClockOutOfRange;
+    const seconds = @divTrunc(nanos, std.time.ns_per_s);
+    if (seconds > std.math.maxInt(u32)) return error.ClockOutOfRange;
+    return .{ .unix_seconds = @intCast(seconds), .nanoseconds = @intCast(@mod(nanos, std.time.ns_per_s)) };
+}
+
 fn readEnvelope(loop: *Loop, tcp: mox.net.Tcp(Loop), state: *ProbeState, deadline: u64) ![]const u8 {
+    const payload = try readFrame(loop, tcp, state, deadline);
+    const view = try zmt.mtproto.plain_envelope.parse(payload, max_frame_bytes);
+    try zmt.mtproto.message_id.validateParity(view.message_id, .server);
+    @memcpy(state.buffers.body[0..view.body.len], view.body);
+    std.crypto.secureZero(u8, &state.buffers.recv);
+    return state.buffers.body[0..view.body.len];
+}
+
+fn readFrame(loop: *Loop, tcp: mox.net.Tcp(Loop), state: *ProbeState, deadline: u64) ![]const u8 {
     const recv = &state.buffers.recv;
     try recvExact(loop, tcp, &state.tracker, recv[0..1], deadline);
-    const header_len: usize = if (recv[0] == 0x7f) 4 else 1;
+    const header_len = try wire.headerLength(recv[0]);
     if (header_len == 4) try recvExact(loop, tcp, &state.tracker, recv[1..4], deadline);
-    const words: usize = if (header_len == 1) recv[0] else @as(usize, recv[1]) | (@as(usize, recv[2]) << 8) | (@as(usize, recv[3]) << 16);
-    const payload_len = std.math.mul(usize, words, 4) catch return error.ResponseTooLarge;
-    if (payload_len > max_frame_bytes) return error.ResponseTooLarge;
-    const frame_len = header_len + payload_len;
+    const frame_len = try wire.frameLength(recv[0..header_len], max_frame_bytes);
     if (frame_len > recv.len) return error.ResponseTooLarge;
     try recvExact(loop, tcp, &state.tracker, recv[header_len..frame_len], deadline);
 
@@ -135,14 +175,93 @@ fn readEnvelope(loop: *Loop, tcp: mox.net.Tcp(Loop), state: *ProbeState, deadlin
         .transport_error => return error.RemoteTransportError,
         .frame => |frame| {
             if (frame.consumed != frame_len) return error.TrailingFrameData;
-            const parsed_envelope = try zmt.mtproto.plain_envelope.parse(frame.payload, max_frame_bytes);
-            try zmt.mtproto.message_id.validateParity(parsed_envelope.message_id, .server);
-            if (parsed_envelope.body.len > state.buffers.body.len) return error.ResponseTooLarge;
-            @memcpy(state.buffers.body[0..parsed_envelope.body.len], parsed_envelope.body);
-            std.crypto.secureZero(u8, recv[0..frame_len]);
-            return state.buffers.body[0..parsed_envelope.body.len];
+            return frame.payload;
         },
     }
+}
+
+fn runEncryptedPing(io: std.Io, loop: *Loop, state: *ProbeState) !void {
+    const key = if (state.auth_key) |*key| key else return error.MissingAuthKey;
+    if (key.server_time < 0) return error.ClockOutOfRange;
+    try io.randomSecure(&state.ping_bytes);
+    const session_id = std.mem.readInt(u64, state.ping_bytes[0..8], .little);
+    const ping_id = std.mem.readInt(u64, state.ping_bytes[8..16], .little);
+    state.session = try ClientSession.init(session_id, key.server_salt, @intCast(key.server_time), try wallTime(io));
+    const session = &state.session.?;
+    const tcp: mox.net.Tcp(Loop) = .{ .loop = loop, .handle = state.handle.? };
+    const deadline = loop.now() + timeout_ns;
+    var correlation = try sendPing(io, loop, tcp, state, ping_id, deadline);
+    var retries: usize = 0;
+    var event_storage: [32]zmt.mtproto.client_session.Event = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&event_storage));
+    for (0..16) |_| {
+        const now = try wallTime(io);
+        const server_now = try session.serverNow(now);
+        const view = try readEncryptedEnvelope(loop, tcp, state, .{
+            .expected_session = session.session_id,
+            .expected_salt = null,
+            .server_time = server_now.unix_seconds,
+            .direction = .server_to_client,
+        }, deadline);
+        const events = try session.receiveAuthenticated(view, try wallTime(io), &event_storage);
+        var retry_ping = false;
+        for (events) |event| switch (event.message) {
+            .pong => |pong| try correlation.accept(event.message_id, pong.msg_id, pong.ping_id),
+            .new_session_created, .msgs_ack => {},
+            .bad_server_salt => |bad| {
+                if (bad.bad_msg_id != correlation.message_id or bad.error_code != 48 or event.action == null) return error.UnexpectedSaltRepair;
+                retry_ping = true;
+            },
+            .bad_msg_notification => return error.ServerRejectedPing,
+            else => return error.UnexpectedServiceMessage,
+        };
+        if (retry_ping and correlation.matched) return error.ConflictingPingResult;
+        // All borrowed events are consumed before the send scratch is overwritten.
+        if (session.ackIds().len != 0) {
+            const count = session.ackIds().len;
+            const body = try service.encodeAck(session.ackIds(), &state.buffers.body, .{});
+            const header = try session.allocateSend(try wallTime(io), false);
+            try sendEncryptedBody(io, loop, tcp, state, header, body, deadline);
+            try session.commitAcks(count);
+        }
+        if (correlation.matched) return;
+        if (retry_ping) {
+            if (retries == 2) return error.RepairLimit;
+            retries += 1;
+            correlation = try sendPing(io, loop, tcp, state, ping_id, deadline);
+        }
+    }
+    return error.PongMessageLimit;
+}
+
+fn sendPing(io: std.Io, loop: *Loop, tcp: mox.net.Tcp(Loop), state: *ProbeState, ping_id: u64, deadline: u64) !pong_check.Correlation {
+    const header = try state.session.?.allocateSend(try wallTime(io), false);
+    const body = try service.encode(.{ .ping = ping_id }, &state.buffers.body, .{});
+    try sendEncryptedBody(io, loop, tcp, state, header, body, deadline);
+    return .{ .message_id = header.message_id.value, .ping_id = ping_id };
+}
+
+fn sendEncryptedBody(io: std.Io, loop: *Loop, tcp: mox.net.Tcp(Loop), state: *ProbeState, header: zmt.mtproto.encrypted.Header, body: []const u8, deadline: u64) !void {
+    const key = if (state.auth_key) |*key| key else return error.MissingAuthKey;
+    try io.randomSecure(&state.buffers.padding);
+    defer std.crypto.secureZero(u8, &state.buffers.padding);
+    const packet = try zmt.mtproto.encrypted.encode(.{
+        .auth_key_id = key.id,
+        .header = header,
+        .body = body,
+    }, &key.bytes, .client_to_server, &state.buffers.padding, &state.buffers.envelope);
+    const frame = try zmt.transport.abridged.encodeFrame(packet, &state.buffers.send, max_frame_bytes);
+    const id = try tcp.sendAll(frame, .{ .deadline = deadline });
+    state.tracker.expectOperation(asLifecycleId(id), .send, frame.len);
+    try waitOperation(loop, &state.tracker, id, .send, deadline, frame.len);
+    std.crypto.secureZero(u8, &state.buffers.send);
+    std.crypto.secureZero(u8, &state.buffers.envelope);
+}
+
+fn readEncryptedEnvelope(loop: *Loop, tcp: mox.net.Tcp(Loop), state: *ProbeState, validation: zmt.mtproto.encrypted.Validation, deadline: u64) !zmt.mtproto.encrypted.View {
+    const key = if (state.auth_key) |*key| key else return error.MissingAuthKey;
+    const packet = try readFrame(loop, tcp, state, deadline);
+    return zmt.mtproto.encrypted.decode(packet, &key.bytes, key.id, &state.buffers.envelope, validation);
 }
 
 fn recvExact(loop: *Loop, tcp: mox.net.Tcp(Loop), tracker: *lifecycle.Tracker, output: []u8, deadline: u64) !void {

@@ -4,7 +4,7 @@ An allocation-free library foundation for Telegram MTProto 2.0. It provides boun
 
 The crypto module includes SHA-1/SHA-256, AES-256-IGE, RSA_PAD and public-key fingerprints, `pq` factorization bounded to unsigned 64-bit inputs, checked DH using Telegram's published prime, and handshake/MTProto 2.0 key derivation. Fixed vectors cover the cryptographic operations independently of the socket backend.
 
-The client handshake negotiates a permanent authorization key, and the allocation-free message codec handles authenticated MTProto 2.0 encrypted envelopes. Synthetic handshake and ciphertext vectors and the optional TCP loopback are tested locally. The opt-in probe exercises anonymous auth-key negotiation against a production DC; encrypted RPC, account authorization, and updates remain unimplemented.
+The client handshake negotiates a permanent authorization key, and the message codec handles authenticated MTProto 2.0 encrypted envelopes. The bounded client session tracks replay, sequence numbers, and service acknowledgments. The opt-in probe exercises anonymous auth-key negotiation and encrypted ping/pong against a production DC.
 
 ## Installation
 
@@ -33,7 +33,15 @@ zig build build-auth-key-probe -Dwith-mox=true -Dwith-auth-probe=true
 zig build run-auth-key-probe -Dwith-mox=true -Dwith-auth-probe=true
 ```
 
-Running this command makes a live connection to Telegram production. Do not run it as part of tests or CI without explicit approval. The executable has a single fixed endpoint/DC, bounded I/O and handshake attempts, and no retry after an accepted send fails. This is a narrow bootstrap probe, not a complete client: it does not implement encrypted MTProto RPC, user/bot authentication, CDN key handling, retries, or production service hardening. Only the official production main RSA key is pinned; it does not authenticate CDN keys. The probe clears the negotiated key before exiting and does not persist it.
+To continue on the same connection with a bounded encrypted ping/pong exchange:
+
+```sh
+zig build run-encrypted-ping-probe -Dwith-mox=true -Dwith-auth-probe=true
+```
+
+The ping probe uses a fresh random session, checks the authenticated reply and both pong correlation IDs, and sends any required service acknowledgments. It does not authenticate an account or call an API method.
+
+Both run steps make a live connection to Telegram production. Each uses bounded I/O and handshake attempts. The ping probe retries only a correlated salt rejection and stops on a message-time rejection or a failed send. Trust is limited to the pinned official main-DC RSA key. The probe clears the negotiated key during cleanup and keeps it in memory for the lifetime of the connection.
 
 ## Usage
 
@@ -61,6 +69,15 @@ const frame = try zmtproto.transport.intermediate.encodeFrame(
     1024,
 );
 ```
+
+The pinned subset in `schema/selected_api.tl` generates `api.InputUser`, `api.UsersGetUsers`, and `api.ImportBotAuthorization`. Request codecs borrow strings and use caller storage for vectors; this subset does not decode `User`, `auth.Authorization`, or `Updates` responses and does not provide an RPC dispatcher. Regeneration and its checks run offline:
+
+```sh
+zig build generate-api
+zig build check-generated test-codegen
+```
+
+`mtproto.client_session.State(replay_capacity, sent_capacity, ack_capacity)` keeps bounded message-ID, sent-request, and acknowledgment state without owning an auth key or socket. Initialize it with the negotiated salt, a fresh random nonzero session ID, server time, and local time. Allocate outbound headers with `allocateSend`; after authenticated decryption, call `receiveAuthenticated`. Consume the borrowed events before reusing decryption storage. Send queued `ackIds` with `service.encodeAck`, and call `commitAcks` only after a successful send. Salt and time repair events identify the rejected send so the caller can decide how to recover. If the corrected clock cannot produce a valid increasing message ID, `allocateSend` returns `ClockResetRequired` and the caller must establish a fresh session before retrying. Unsupported service constructors and nested containers fail explicitly.
 
 `auth.tl.encode` and `auth.tl.decode` handle the auth-key exchange objects, including `req_pq_multi`, `resPQ`, the RSA/DH requests and inner data, and the three DH results. Integer fields use TL little-endian order; `pq`, `p`, `q`, DH public values, and primes are unsigned big-endian byte strings. Decoded byte strings borrow the input; `resPQ` fingerprints use a caller-supplied `[]u64`. Parsing supports explicit byte and vector limits. Use `decodePrefix` only when parsing inner data followed by separately checked random padding.
 

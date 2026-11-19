@@ -1,0 +1,238 @@
+//! Allocation-free session bookkeeping. Encryption, entropy and I/O belong to the caller.
+const std = @import("std");
+const ids = @import("message_id.zig");
+const session = @import("session.zig");
+const encrypted = @import("encrypted.zig");
+pub const service = @import("service.zig");
+pub const Time = ids.Time;
+pub const Error = service.Error || ids.Error || error{
+    InvalidSession,
+    InvalidSalt,
+    InvalidSequence,
+    InvalidMessageId,
+    Replay,
+    TooOld,
+    AckCapacity,
+    EventCapacity,
+    InvalidAckCount,
+    UncorrelatedRepair,
+    InvalidRepair,
+    ClockResetRequired,
+};
+pub const Sent = struct { message_id: u64, sequence_no: i32 };
+pub const Repair = union(enum) {
+    salt: struct { sent: Sent, server_salt: u64 },
+    time: struct { sent: Sent, offset_ns: i64 },
+    new_session: struct { first_msg_id: u64, server_salt: u64 },
+};
+pub const Event = struct {
+    message_id: u64,
+    sequence_no: i32,
+    message: service.Message,
+    action: ?Repair = null,
+};
+
+/// Retains the largest N authenticated IDs, accepting unseen IDs within that window.
+/// Capacities are compile-time bounds; transactional receive uses one stack copy of State.
+pub fn State(comptime replay_capacity: usize, comptime sent_capacity: usize, comptime ack_capacity: usize) type {
+    if (replay_capacity == 0 or sent_capacity == 0 or ack_capacity == 0) @compileError("session capacities must be nonzero");
+    return struct {
+        const Self = @This();
+        session_id: u64,
+        salt: u64,
+        offset_ns: i64,
+        generator: ids.Generator = .{},
+        sequence: session.SequenceCounter = .{},
+        replay: [replay_capacity]u64 = undefined,
+        replay_len: usize = 0,
+        sent: [sent_capacity]Sent = undefined,
+        sent_len: usize = 0,
+        sent_next: usize = 0,
+        acks: [ack_capacity]u64 = undefined,
+        ack_len: usize = 0,
+        limits: service.Limits = .{},
+
+        pub fn init(session_id: u64, salt: u64, server_time: u32, local_now: Time) Error!Self {
+            if (session_id == 0) return error.InvalidSession;
+            const local = try timeNs(local_now);
+            const server: i64 = @as(i64, server_time) * 1_000_000_000;
+            return .{ .session_id = session_id, .salt = salt, .offset_ns = std.math.sub(i64, server, local) catch return error.Overflow };
+        }
+        pub fn serverNow(self: *const Self, now: Time) Error!Time {
+            const ns = std.math.add(i64, try timeNs(now), self.offset_ns) catch return error.Overflow;
+            if (ns < 0 or @divTrunc(ns, 1_000_000_000) > std.math.maxInt(u32)) return error.Overflow;
+            return .{ .unix_seconds = @intCast(@divTrunc(ns, 1_000_000_000)), .nanoseconds = @intCast(@mod(ns, 1_000_000_000)) };
+        }
+        /// Allocates and tracks ID + seq atomically. Ping and msgs_ack use content=false.
+        /// Tracking is last-N sends; callers must not silently discard an allocated send.
+        pub fn allocateSend(self: *Self, now: Time, content: bool) Error!encrypted.Header {
+            var generator = self.generator;
+            var sequence = self.sequence;
+            const server_now = try self.serverNow(now);
+            const id = try generator.next(server_now);
+            // A corrected clock cannot make previously allocated future IDs valid.
+            // Keep the old state so the caller can establish a fresh session explicitly.
+            if ((id.value >> 32) > @as(u64, server_now.unix_seconds) + 30) return error.ClockResetRequired;
+            const seq = try sequence.next(content);
+            self.generator = generator;
+            self.sequence = sequence;
+            self.sent[self.sent_next] = .{ .message_id = id.value, .sequence_no = seq };
+            self.sent_next = (self.sent_next + 1) % sent_capacity;
+            self.sent_len = @min(self.sent_len + 1, sent_capacity);
+            return .{ .server_salt = self.salt, .session_id = self.session_id, .message_id = id, .sequence_no = seq };
+        }
+        pub fn ackIds(self: *const Self) []const u64 {
+            return self.acks[0..self.ack_len];
+        }
+        /// Commit only after the corresponding encoded ack has been sent successfully.
+        pub fn commitAcks(self: *Self, count: usize) Error!void {
+            if (count > self.ack_len) return error.InvalidAckCount;
+            std.mem.copyForwards(u64, self.acks[0 .. self.ack_len - count], self.acks[count..self.ack_len]);
+            self.ack_len -= count;
+        }
+        fn knownSent(self: *const Self, id: u64, seq: ?i32) ?Sent {
+            for (self.sent[0..self.sent_len]) |s| if (s.message_id == id and (seq == null or s.sequence_no == seq.?)) return s;
+            return null;
+        }
+        fn checkReplay(self: *const Self, id: u64) Error!void {
+            for (self.replay[0..self.replay_len]) |old| if (old == id) return error.Replay;
+            if (self.replay_len != 0 and id < self.replay[0]) return error.TooOld;
+        }
+        fn insertReplay(self: *Self, id: u64) void {
+            if (self.replay_len == replay_capacity) {
+                if (id < self.replay[0]) return;
+                std.mem.copyForwards(u64, self.replay[0 .. replay_capacity - 1], self.replay[1..]);
+                self.replay_len -= 1;
+            }
+            var index = self.replay_len;
+            while (index > 0 and self.replay[index - 1] > id) : (index -= 1) self.replay[index] = self.replay[index - 1];
+            self.replay[index] = id;
+            self.replay_len += 1;
+        }
+        fn actionFor(self: *const Self, message: service.Message, id: u64, now: Time) Error!?Repair {
+            return switch (message) {
+                .bad_server_salt => |b| blk: {
+                    if (b.error_code != 48) return error.InvalidRepair;
+                    const sent = self.knownSent(b.bad_msg_id, b.bad_msg_seqno) orelse return error.UncorrelatedRepair;
+                    break :blk .{ .salt = .{ .sent = sent, .server_salt = b.new_server_salt } };
+                },
+                .new_session_created => |n| blk: {
+                    _ = self.knownSent(n.first_msg_id, null) orelse return error.UncorrelatedRepair;
+                    break :blk .{ .new_session = .{ .first_msg_id = n.first_msg_id, .server_salt = n.server_salt } };
+                },
+                .bad_msg_notification => |b| blk: {
+                    if (b.error_code != 16 and b.error_code != 17) break :blk null;
+                    const sent = self.knownSent(b.bad_msg_id, b.bad_msg_seqno) orelse return error.UncorrelatedRepair;
+                    const server_ns: i64 = @as(i64, @intCast(id >> 32)) * 1_000_000_000 + @as(i64, @intCast((@as(u128, @as(u32, @truncate(id))) * 1_000_000_000) >> 32));
+                    const offset = std.math.sub(i64, server_ns, try timeNs(now)) catch return error.Overflow;
+                    break :blk .{ .time = .{ .sent = sent, .offset_ns = offset } };
+                },
+                else => null,
+            };
+        }
+        fn validateMeta(id: u64, seq: i32, message: service.Message, server_now: Time, allow_time_repair: bool) Error!void {
+            ids.validateParity(.{ .value = id }, .server) catch return error.InvalidMessageId;
+            if (seq < 0) return error.InvalidSequence;
+            const content = seq & 1 != 0;
+            switch (message) {
+                .new_session_created => if (!content) return error.InvalidSequence,
+                .ping, .msgs_ack, .msg_container, .bad_msg_notification, .bad_server_salt => if (content) return error.InvalidSequence,
+                .pong => {
+                    if (content) return error.InvalidSequence;
+                    if (id & 3 != 1) return error.InvalidMessageId;
+                },
+            }
+            const seconds = id >> 32;
+            if (!allow_time_repair and (seconds > @as(u64, server_now.unix_seconds) + 30 or seconds + 300 < server_now.unix_seconds)) return error.InvalidMessageId;
+        }
+        fn queueAck(self: *Self, id: u64) Error!void {
+            for (self.ackIds()) |old| if (old == id) return;
+            if (self.ack_len == ack_capacity) return error.AckCapacity;
+            self.acks[self.ack_len] = id;
+            self.ack_len += 1;
+        }
+        fn replacementSalt(action: ?Repair) ?u64 {
+            if (action) |a| return switch (a) {
+                .salt => |s| s.server_salt,
+                .new_session => |n| n.server_salt,
+                .time => null,
+            };
+            return null;
+        }
+        fn applyTimeRepair(self: *Self, action: ?Repair) void {
+            if (action) |a| switch (a) {
+                .time => |t| self.offset_ns = t.offset_ns,
+                else => {},
+            };
+        }
+        /// Call only with an authenticated encrypted.decode result. Decode with expected_session
+        /// set and expected_salt=null so this layer can validate correlated salt repairs. The
+        /// encrypted decoder retains its time window; a correlated time-repair notification outside
+        /// that window requires caller-supplied broader bounds, with repair correlation still here.
+        /// No state changes on any error. Output events borrow view.body; on error ignore output.
+        /// Unsupported constructors are rejected explicitly. No automatic RPC replay is performed.
+        pub fn receiveAuthenticated(self: *Self, view: encrypted.View, now: Time, events: []Event) Error![]Event {
+            if (view.header.session_id != self.session_id) return error.InvalidSession;
+            const server_now = try self.serverNow(now);
+            const message = try service.decode(view.body, self.limits);
+            const outer_id = view.header.message_id.value;
+            const outer_seq = view.header.sequence_no;
+            const action = try self.actionFor(message, outer_id, now);
+            const time_repair = if (action) |a| a == .time else false;
+            try validateMeta(outer_id, outer_seq, message, server_now, time_repair);
+            try self.checkReplay(outer_id);
+            var next = self.*;
+            var replacement_salt = replacementSalt(action);
+            var count: usize = 0;
+            switch (message) {
+                .msg_container => |container| {
+                    if (events.len < container.count) return error.EventCapacity;
+                    var it = container.iterator();
+                    while (try it.next()) |entry| {
+                        if (entry.message_id >= outer_id) return error.InvalidMessageId;
+                        if (entry.sequence_no > outer_seq) return error.InvalidSequence;
+                        // Validate each ID against the pre-container window, independent of wire order.
+                        try self.checkReplay(entry.message_id);
+                        for (events[0..count]) |previous| if (previous.message_id == entry.message_id) return error.Replay;
+                        const inner_message = try service.decode(entry.body, self.limits);
+                        const inner_action = try self.actionFor(inner_message, entry.message_id, now);
+                        // Time repair inside containers must also satisfy the outer timestamp window.
+                        try validateMeta(entry.message_id, entry.sequence_no, inner_message, server_now, false);
+                        if (replacementSalt(inner_action)) |candidate| {
+                            if (replacement_salt) |existing| {
+                                if (existing != candidate) return error.InvalidRepair;
+                            } else replacement_salt = candidate;
+                        }
+                        events[count] = .{ .message_id = entry.message_id, .sequence_no = entry.sequence_no, .message = inner_message, .action = inner_action };
+                        count += 1;
+                        if (entry.sequence_no & 1 != 0) try next.queueAck(entry.message_id);
+                        next.applyTimeRepair(inner_action);
+                    }
+                },
+                else => {
+                    if (events.len == 0) return error.EventCapacity;
+                    events[0] = .{ .message_id = outer_id, .sequence_no = outer_seq, .message = message, .action = action };
+                    count = 1;
+                    if (outer_seq & 1 != 0) try next.queueAck(outer_id);
+                    next.applyTimeRepair(action);
+                },
+            }
+            if (view.header.server_salt != self.salt and view.header.server_salt != replacement_salt) return error.InvalidSalt;
+            if (replacement_salt) |replacement| next.salt = replacement;
+            if (message == .msg_container) {
+                for (events[0..count]) |event| next.insertReplay(event.message_id);
+            }
+            next.insertReplay(outer_id);
+            self.* = next;
+            return events[0..count];
+        }
+    };
+}
+fn timeNs(time: Time) Error!i64 {
+    if (time.nanoseconds >= 1_000_000_000) return error.InvalidNanoseconds;
+    return @as(i64, time.unix_seconds) * 1_000_000_000 + time.nanoseconds;
+}
+
+test {
+    _ = @import("client_session_test.zig");
+}

@@ -1,5 +1,10 @@
 const std = @import("std");
 
+test {
+    _ = @import("probe_ping.zig");
+    _ = @import("probe_wire.zig");
+}
+
 pub const Id = struct { index: u32, generation: u64 };
 pub const Handle = struct { index: u32, generation: u64 };
 pub const Kind = enum { connect, send, recv };
