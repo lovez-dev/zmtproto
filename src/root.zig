@@ -14,4 +14,5 @@ test {
     _ = auth;
     _ = api;
     _ = @import("api_test.zig");
+    _ = @import("api/response_test.zig");
 }

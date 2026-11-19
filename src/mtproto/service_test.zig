@@ -74,3 +74,25 @@ test "unsupported constructors and malformed lengths, nesting and trailing data 
     put(i32, &count_only, 4, -1);
     try std.testing.expectError(error.InvalidLength, service.decode(&count_only, .{}));
 }
+
+test "rpc_result embeds an opaque object without a TL bytes header" {
+    const golden = [_]u8{
+        0x01, 0x6d, 0x5c, 0xf3, 0x08, 0x07, 0x06, 0x05,
+        0x04, 0x03, 0x02, 0x01, 0xb5, 0x75, 0x72, 0x99,
+    };
+    const decoded = (try service.decode(&golden, .{})).rpc_result;
+    try std.testing.expectEqual(@as(u64, 0x0102030405060708), decoded.request_message_id);
+    try std.testing.expectEqual(@intFromPtr(golden[12..].ptr), @intFromPtr(decoded.result.ptr));
+    var output: [16]u8 = @splat(0xa5);
+    const encoded = try service.encode(.{ .rpc_result = decoded }, &output, .{});
+    try std.testing.expectEqualSlices(u8, &golden, encoded);
+    try std.testing.expectError(error.InvalidBodyLength, service.decode(golden[0..12], .{}));
+    try std.testing.expectError(error.LengthLimit, service.decode(&golden, .{ .max_body_bytes = 15 }));
+
+    @memset(&output, 0xa5);
+    try std.testing.expectError(error.NoSpace, service.encode(.{ .rpc_result = decoded }, output[0..15], .{}));
+    for (output) |byte| try std.testing.expectEqual(@as(u8, 0xa5), byte);
+    try std.testing.expectError(error.InvalidBodyLength, service.encode(.{ .rpc_result = .{ .request_message_id = 4, .result = &.{} } }, &output, .{}));
+    try std.testing.expectError(error.InvalidBodyLength, service.encode(.{ .rpc_result = .{ .request_message_id = 4, .result = &.{ 1, 2, 3, 4, 5 } } }, &output, .{}));
+    try std.testing.expectError(error.OverlappingBuffers, service.encode(.{ .rpc_result = .{ .request_message_id = 4, .result = output[12..] } }, &output, .{}));
+}

@@ -12,11 +12,14 @@ pub const Constructor = enum(u32) {
     bad_msg_notification = 0xa7eff811,
     bad_server_salt = 0xedab447b,
     msg_container = 0x73f1f8dc,
+    rpc_result = 0xf35c6d01,
 };
 pub const Pong = struct { msg_id: u64, ping_id: u64 };
 pub const NewSession = struct { first_msg_id: u64, unique_id: u64, server_salt: u64 };
 pub const BadMessage = struct { bad_msg_id: u64, bad_msg_seqno: i32, error_code: i32 };
 pub const BadSalt = struct { bad_msg_id: u64, bad_msg_seqno: i32, error_code: i32, new_server_salt: u64 };
+/// The boxed result object borrows the remaining body bytes, with no bytes/string prefix.
+pub const RpcResult = struct { request_message_id: u64, result: []const u8 };
 pub const Ids = struct {
     bytes: []const u8,
     pub fn count(self: Ids) usize {
@@ -60,6 +63,7 @@ pub const Message = union(Constructor) {
     bad_msg_notification: BadMessage,
     bad_server_salt: BadSalt,
     msg_container: Container,
+    rpc_result: RpcResult,
 };
 
 pub fn decode(body: []const u8, limits: Limits) Error!Message {
@@ -83,6 +87,13 @@ fn decodeObject(body: []const u8, limits: Limits, inner: bool) Error!Message {
         .new_session_created => .{ .new_session_created = .{ .first_msg_id = try r.readInt(u64), .unique_id = try r.readInt(u64), .server_salt = try r.readInt(u64) } },
         .bad_msg_notification => .{ .bad_msg_notification = .{ .bad_msg_id = try r.readInt(u64), .bad_msg_seqno = try r.readInt(i32), .error_code = try r.readInt(i32) } },
         .bad_server_salt => .{ .bad_server_salt = .{ .bad_msg_id = try r.readInt(u64), .bad_msg_seqno = try r.readInt(i32), .error_code = try r.readInt(i32), .new_server_salt = try r.readInt(u64) } },
+        .rpc_result => blk: {
+            const request_message_id = try r.readInt(u64);
+            const result = body[r.position..];
+            if (result.len < 4 or result.len % 4 != 0) return error.InvalidBodyLength;
+            r.position = body.len;
+            break :blk .{ .rpc_result = .{ .request_message_id = request_message_id, .result = result } };
+        },
         .msg_container => blk: {
             if (inner) return error.NestedContainer;
             const count = try r.readInt(i32);
@@ -113,6 +124,7 @@ pub fn encode(message: Message, output: []u8, limits: Limits) Error![]const u8 {
     const borrowed: []const u8 = switch (message) {
         .msgs_ack => |ids| ids.bytes,
         .msg_container => |container| container.bytes,
+        .rpc_result => |rpc| rpc.result,
         else => &.{},
     };
     if (overlaps(output, borrowed)) return error.OverlappingBuffers;
@@ -124,6 +136,10 @@ pub fn encode(message: Message, output: []u8, limits: Limits) Error![]const u8 {
             if (ids.bytes.len % 8 != 0) return error.InvalidLength;
             if (ids.count() > limits.max_ack_ids or ids.count() > std.math.maxInt(i32)) return error.LengthLimit;
             break :blk std.math.add(usize, 12, ids.bytes.len) catch return error.LengthLimit;
+        },
+        .rpc_result => |rpc| blk: {
+            if (rpc.result.len < 4 or rpc.result.len % 4 != 0) return error.InvalidBodyLength;
+            break :blk std.math.add(usize, 12, rpc.result.len) catch return error.LengthLimit;
         },
         .msg_container => |c| blk: {
             if (c.count > @min(limits.max_container_messages, 1024)) return error.LengthLimit;
@@ -167,6 +183,10 @@ pub fn encode(message: Message, output: []u8, limits: Limits) Error![]const u8 {
         .msg_container => |c| {
             try w.writeInt(u32, c.count);
             @memcpy(output[w.position..length], c.bytes);
+        },
+        .rpc_result => |rpc| {
+            try w.writeInt(u64, rpc.request_message_id);
+            @memcpy(output[w.position..length], rpc.result);
         },
     }
     return output[0..length];

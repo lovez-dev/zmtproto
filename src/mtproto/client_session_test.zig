@@ -208,6 +208,25 @@ test "conflicting container salt proposals are rejected before commit" {
     try std.testing.expectEqual(@as(u64, 8), state.salt);
 }
 
+test "RPC results require content sequence numbers and reply ID parity" {
+    var state = try S.init(9, 7, 1000, t0);
+    const sent = try state.allocateSend(t0, true);
+    var body: [16]u8 = undefined;
+    const result = try service.encode(.{ .rpc_result = .{
+        .request_message_id = sent.message_id.value,
+        .result = &.{ 0xb5, 0x75, 0x72, 0x99 },
+    } }, &body, .{});
+    const base = @as(u64, 1000) << 32;
+    var events: [1]client.Event = undefined;
+    try std.testing.expectError(error.InvalidSequence, state.receiveAuthenticated(view(base + 1, 0, 7, result), t0, &events));
+    try std.testing.expectError(error.InvalidMessageId, state.receiveAuthenticated(view(base + 3, 1, 7, result), t0, &events));
+    try std.testing.expectEqual(@as(usize, 0), state.replay_len);
+    try std.testing.expectEqual(@as(usize, 0), state.ackIds().len);
+    const received = try state.receiveAuthenticated(view(base + 1, 1, 7, result), t0, &events);
+    try std.testing.expectEqual(sent.message_id.value, received[0].message.rpc_result.request_message_id);
+    try std.testing.expectEqualSlices(u64, &.{base + 1}, state.ackIds());
+}
+
 test "correlated time correction cannot force a future outgoing ID" {
     var state = try S.init(9, 7, 1000, t0);
     const sent = try state.allocateSend(t0, false);

@@ -24,6 +24,15 @@ pub fn build(b: *std.Build) void {
     const session_tests = b.addTest(.{ .root_module = session_tests_module });
     const run_session_tests = b.addRunArtifact(session_tests);
     test_step.dependOn(&run_session_tests.step);
+    const rpc_tests_module = b.createModule(.{
+        .root_source_file = b.path("tests/rpc_session.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zmtproto", .module = module }},
+    });
+    const rpc_tests = b.addTest(.{ .root_module = rpc_tests_module });
+    const run_rpc_tests = b.addRunArtifact(rpc_tests);
+    test_step.dependOn(&run_rpc_tests.step);
 
     const codegen_module = b.createModule(.{
         .root_source_file = b.path("tools/tl_codegen.zig"),

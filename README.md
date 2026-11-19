@@ -70,14 +70,34 @@ const frame = try zmtproto.transport.intermediate.encodeFrame(
 );
 ```
 
-The pinned subset in `schema/selected_api.tl` generates `api.InputUser`, `api.UsersGetUsers`, and `api.ImportBotAuthorization`. Request codecs borrow strings and use caller storage for vectors; this subset does not decode `User`, `auth.Authorization`, or `Updates` responses and does not provide an RPC dispatcher. Regeneration and its checks run offline:
+The pinned subset in `schema/selected_api.tl` generates `api.InputUser`, `api.UsersGetUsers`, and `api.ImportBotAuthorization` request codecs, plus `api.User`, `api.UsersGetUsersResult`, and `api.Authorization` response decoders. Regeneration and its checks run offline:
 
 ```sh
 zig build generate-api
 zig build check-generated test-codegen
 ```
 
+Pass the `.completed.success` bytes of a matched `users.getUsers` reply to `api.UsersGetUsersResult.decode`. For `auth.importBotAuthorization`, call `api.Authorization.decode` and handle both `.authorization` and `.authorization_sign_up_required`.
+
+```zig
+const users = try zmtproto.api.UsersGetUsersResult.decode(result_bytes, .{});
+var entries = users.iterator();
+while (try entries.next()) |user| {
+    const id = switch (user) {
+        .user => |profile| profile.id,
+        .user_empty => |empty| empty.id,
+    };
+    std.debug.print("User ID: {d}\n", .{id});
+}
+```
+
+Response decoders take `api.ResponseLimits` and borrow strings, bytes, and vectors from the input. Keep plaintext storage unchanged while using a decoded value or iterator. Vectors validate all elements before returning and decode elements again as the iterator advances. See [schema/provenance.md](schema/provenance.md) for the supported constructors. This subset does not decode `Updates` or unwrap `gzip_packed` replies.
+
 `mtproto.client_session.State(replay_capacity, sent_capacity, ack_capacity)` keeps bounded message-ID, sent-request, and acknowledgment state without owning an auth key or socket. Initialize it with the negotiated salt, a fresh random nonzero session ID, server time, and local time. Allocate outbound headers with `allocateSend`; after authenticated decryption, call `receiveAuthenticated`. Consume the borrowed events before reusing decryption storage. Send queued `ackIds` with `service.encodeAck`, and call `commitAcks` only after a successful send. Salt and time repair events identify the rejected send so the caller can decide how to recover. If the corrected clock cannot produce a valid increasing message ID, `allocateSend` returns `ClockResetRequired` and the caller must establish a fresh session before retrying. Unsupported service constructors and nested containers fail explicitly.
+
+`mtproto.rpc_session.State(replay_capacity, sent_capacity, ack_capacity, request_capacity)` combines session validation with bounded RPC correlation. Use `allocateRequest(local_now, monotonic_now, deadline)` for a content-related request header. Receive authenticated packets with `receiveAuthenticated(view, local_now, monotonic_now, scratch, events)`: service events carry `response=null`, matched replies carry `.completed`, and unknown, duplicate or retired replies carry `.unmatched`. Successful results are opaque borrowed TL objects; `rpc_error` exposes its signed code and a bounded borrowed message. Consume them before reusing plaintext storage. Session replay/ACK state and request completion commit together only after the entire packet succeeds.
+
+RPC deadlines are absolute caller-supplied monotonic ticks, with expiration at `now >= deadline`. `nextDeadline` supplies the next timer deadline; call `expire(now, ids)` to retrieve expired request IDs. A reply at or after its deadline is unmatched and leaves its timeout pending until `expire` reports it. `cancel(id, now)` stops a local wait. Neither cancellation nor expiration stops an in-flight send or remote execution, and neither resends a request. A late RPC result still requires its normal session ACK. Send completion, cancellation, socket closure and buffer lifetimes remain the caller's responsibility. Reserve send capacity before allocating a header where possible; if its send cannot be submitted, abandon the session rather than leaving a gap in the content sequence. The separate `mtproto.rpc.Tracker(capacity)` is available for callers that already manage their own session state. All request IDs must increase for one tracker lifetime; initialize a new tracker for a fresh session. The RPC layer exposes successful results as bytes for application decoding.
 
 `auth.tl.encode` and `auth.tl.decode` handle the auth-key exchange objects, including `req_pq_multi`, `resPQ`, the RSA/DH requests and inner data, and the three DH results. Integer fields use TL little-endian order; `pq`, `p`, `q`, DH public values, and primes are unsigned big-endian byte strings. Decoded byte strings borrow the input; `resPQ` fingerprints use a caller-supplied `[]u64`. Parsing supports explicit byte and vector limits. Use `decodePrefix` only when parsing inner data followed by separately checked random padding.
 

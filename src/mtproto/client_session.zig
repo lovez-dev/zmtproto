@@ -136,6 +136,10 @@ pub fn State(comptime replay_capacity: usize, comptime sent_capacity: usize, com
             const content = seq & 1 != 0;
             switch (message) {
                 .new_session_created => if (!content) return error.InvalidSequence,
+                .rpc_result => {
+                    if (!content) return error.InvalidSequence;
+                    if (id & 3 != 1) return error.InvalidMessageId;
+                },
                 .ping, .msgs_ack, .msg_container, .bad_msg_notification, .bad_server_salt => if (content) return error.InvalidSequence,
                 .pong => {
                     if (content) return error.InvalidSequence;
