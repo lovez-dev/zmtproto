@@ -3,7 +3,7 @@ const zmtproto = @import("zmtproto");
 const abridged = zmtproto.transport.abridged;
 const intermediate = zmtproto.transport.intermediate;
 
-pub const Kind = enum { abridged, intermediate };
+pub const Kind = zmtproto.transport.receive.Kind;
 pub const Error = error{FrameTooLarge} || abridged.Error || intermediate.Error || mox.Error;
 
 /// A thin completion-driven TCP adapter. The caller owns the loop and buffers.

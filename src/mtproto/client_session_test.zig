@@ -15,6 +15,20 @@ fn view(message_id: u64, sequence_no: i32, salt: u64, body: []const u8) encrypte
 const S = client.State(3, 4, 4);
 const t0 = ids.Time{ .unix_seconds = 1000, .nanoseconds = 125_000_000 };
 
+test "receive rejects overlapping expansion storage before modifying session state" {
+    var state = try S.init(9, 7, 1000, t0);
+    // Deep comparisons must not read unused undefined capacity slots.
+    @memset(&state.replay, 0);
+    @memset(&state.sent, .{ .message_id = 0, .sequence_no = 0 });
+    @memset(&state.acks, 0);
+    var body = [_]u8{ 0x7e, 0xaf, 0x17, 0xe3 };
+    var events: [1]client.Event = undefined;
+    const packet = view((@as(u64, 1000) << 32) | 3, 1, 7, &body);
+    const saved = state;
+    try std.testing.expectError(error.OverlappingBuffers, state.receiveAuthenticatedWithStorage(packet, t0, &body, &events));
+    try std.testing.expectEqualDeep(saved, state);
+}
+
 test "send allocation uses nanoseconds, noncontent ping and atomic overflow" {
     var state = try S.init(9, 7, 1000, t0);
     const ping = try state.allocateSend(t0, false);

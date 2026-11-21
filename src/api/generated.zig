@@ -4,6 +4,9 @@ const std = @import("std");
 const tl = @import("../tl/root.zig");
 const response = @import("response_tl.zig");
 pub const connection = @import("connection.zig");
+pub const messages = @import("messages.zig");
+pub const updates = @import("updates.zig");
+pub const update_sync = @import("update_sync.zig");
 pub const default_string_limit: usize = 4096;
 
 pub const InputUser = union(enum) {

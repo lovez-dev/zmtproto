@@ -4,8 +4,9 @@ const ids = @import("message_id.zig");
 const session = @import("session.zig");
 const encrypted = @import("encrypted.zig");
 pub const service = @import("service.zig");
+pub const incoming = @import("incoming.zig");
 pub const Time = ids.Time;
-pub const Error = service.Error || ids.Error || error{
+pub const Error = incoming.Error || ids.Error || error{
     InvalidSession,
     InvalidSalt,
     InvalidSequence,
@@ -28,7 +29,7 @@ pub const Repair = union(enum) {
 pub const Event = struct {
     message_id: u64,
     sequence_no: i32,
-    message: service.Message,
+    message: incoming.Message,
     action: ?Repair = null,
 };
 
@@ -51,6 +52,7 @@ pub fn State(comptime replay_capacity: usize, comptime sent_capacity: usize, com
         acks: [ack_capacity]u64 = undefined,
         ack_len: usize = 0,
         limits: service.Limits = .{},
+        incoming_options: incoming.Options = .{},
 
         pub fn init(session_id: u64, salt: u64, server_time: u32, local_now: Time) Error!Self {
             if (session_id == 0) return error.InvalidSession;
@@ -109,7 +111,7 @@ pub fn State(comptime replay_capacity: usize, comptime sent_capacity: usize, com
             self.replay[index] = id;
             self.replay_len += 1;
         }
-        fn actionFor(self: *const Self, message: service.Message, id: u64, now: Time) Error!?Repair {
+        fn actionFor(self: *const Self, message: incoming.Message, id: u64, now: Time) Error!?Repair {
             return switch (message) {
                 .bad_server_salt => |b| blk: {
                     if (b.error_code != 48) return error.InvalidRepair;
@@ -130,7 +132,7 @@ pub fn State(comptime replay_capacity: usize, comptime sent_capacity: usize, com
                 else => null,
             };
         }
-        fn validateMeta(id: u64, seq: i32, message: service.Message, server_now: Time, allow_time_repair: bool) Error!void {
+        fn validateMeta(id: u64, seq: i32, message: incoming.Message, server_now: Time, allow_time_repair: bool) Error!void {
             ids.validateParity(.{ .value = id }, .server) catch return error.InvalidMessageId;
             if (seq < 0) return error.InvalidSequence;
             const content = seq & 1 != 0;
@@ -139,6 +141,12 @@ pub fn State(comptime replay_capacity: usize, comptime sent_capacity: usize, com
                 .rpc_result => {
                     if (!content) return error.InvalidSequence;
                     if (id & 3 != 1) return error.InvalidMessageId;
+                },
+                .updates => {
+                    if (!content) return error.InvalidSequence;
+                    // An API Updates envelope does not establish whether the
+                    // server emitted it in response to an earlier client send.
+                    // Both server residues are valid; RPC correlation stays separate.
                 },
                 .ping, .msgs_ack, .msg_container, .bad_msg_notification, .bad_server_salt => if (content) return error.InvalidSequence,
                 .pong => {
@@ -176,9 +184,17 @@ pub fn State(comptime replay_capacity: usize, comptime sent_capacity: usize, com
         /// No state changes on any error. Output events borrow view.body; on error ignore output.
         /// Unsupported constructors are rejected explicitly. No automatic RPC replay is performed.
         pub fn receiveAuthenticated(self: *Self, view: encrypted.View, now: Time, events: []Event) Error![]Event {
+            return self.receiveAuthenticatedWithStorage(view, now, &.{}, events);
+        }
+
+        /// Decompression storage must be disjoint from plaintext, state and events.
+        /// Consume returned views before reusing plaintext or decompression storage.
+        pub fn receiveAuthenticatedWithStorage(self: *Self, view: encrypted.View, now: Time, storage: []u8, events: []Event) Error![]Event {
             if (view.header.session_id != self.session_id) return error.InvalidSession;
+            if (incoming.overlaps(view.body, storage)) return error.OverlappingBuffers;
             const server_now = try self.serverNow(now);
-            const message = try service.decode(view.body, self.limits);
+            var decoder: incoming.Decoder = .{ .storage = storage, .limits = self.limits, .options = self.incoming_options };
+            const message = try decoder.decode(view.body, false);
             const outer_id = view.header.message_id.value;
             const outer_seq = view.header.sequence_no;
             const action = try self.actionFor(message, outer_id, now);
@@ -198,7 +214,7 @@ pub fn State(comptime replay_capacity: usize, comptime sent_capacity: usize, com
                         // Validate each ID against the pre-container window, independent of wire order.
                         try self.checkReplay(entry.message_id);
                         for (events[0..count]) |previous| if (previous.message_id == entry.message_id) return error.Replay;
-                        const inner_message = try service.decode(entry.body, self.limits);
+                        const inner_message = try decoder.decode(entry.body, true);
                         const inner_action = try self.actionFor(inner_message, entry.message_id, now);
                         // Time repair inside containers must also satisfy the outer timestamp window.
                         try validateMeta(entry.message_id, entry.sequence_no, inner_message, server_now, false);

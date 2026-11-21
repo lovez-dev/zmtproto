@@ -63,7 +63,7 @@ pub fn authKeyAuxHash(auth_key: *const [256]u8) [8]u8 {
 pub const DhResult = enum(u8) { ok = 1, retry = 2, fail = 3 };
 
 pub fn newNonceHash(new_nonce: [32]u8, result: DhResult, aux_hash: [8]u8) [16]u8 {
-    const tag = [_]u8{@backingInt(result)};
+    const tag = [_]u8{@intFromEnum(result)};
     var digest = hash.sha1(&.{ &new_nonce, &tag, &aux_hash });
     defer std.crypto.secureZero(u8, &digest);
     return digest[4..20].*;

@@ -3,7 +3,7 @@ const std = @import("std");
 const tl = @import("tl.zig");
 const crypto = @import("../crypto/root.zig");
 
-pub const Error = tl.Error || crypto.factor.Error || crypto.rsa.Error || crypto.dh.Error || std.Io.RandomSecureError || error{
+pub const Error = tl.Error || crypto.factor.Error || crypto.rsa.Error || crypto.dh.Error || error{
     InvalidState,
     InvalidDc,
     NonceMismatch,
@@ -71,12 +71,12 @@ pub const Handshake = struct {
     }
 
     /// `dc` is the signed wire DC identifier, including any test or media adjustment.
-    pub fn start(self: *Handshake, io: std.Io, dc: i32) Error!Packet {
+    pub fn start(self: *Handshake, dc: i32) Error!Packet {
         if (self.phase != .idle) return error.InvalidState;
         errdefer self.clear();
         if (dc == 0) return error.InvalidDc;
         var nonce: [16]u8 = undefined;
-        try io.randomSecure(&nonce);
+        std.crypto.random.bytes(&nonce);
         self.nonce = std.mem.readInt(u128, &nonce, .little);
         self.dc = dc;
         const packet = try Packet.init(.{ .req_pq_multi = .{ .nonce = self.nonce } });
@@ -87,30 +87,30 @@ pub const Handshake = struct {
     /// Consumes a plain envelope's exact TL body. Packets contain only TL bodies.
     /// The caller manages connection framing, message IDs, timeouts, and the DC's trusted RSA keys.
     /// On success the returned key is the caller's to protect and erase. No slices borrow `body`.
-    pub fn receive(self: *Handshake, io: std.Io, body: []const u8, trusted_keys: []const crypto.rsa.PublicKey) Error!Step {
+    pub fn receive(self: *Handshake, body: []const u8, trusted_keys: []const crypto.rsa.PublicKey) Error!Step {
         errdefer self.clear();
         var fingerprints: [64]u64 = undefined;
         const object = try tl.decode(body, &fingerprints, .{ .bytes = max_dh_answer });
         return switch (self.phase) {
             .idle => error.InvalidState,
             .pq => switch (object) {
-                .res_pq => |pq| .{ .send = try self.handlePq(io, pq, trusted_keys) },
+                .res_pq => |pq| .{ .send = try self.handlePq(pq, trusted_keys) },
                 else => error.UnexpectedConstructor,
             },
             .server_dh => switch (object) {
-                .server_dh_params_ok => |answer| .{ .send = try self.handleServerDh(io, answer) },
+                .server_dh_params_ok => |answer| .{ .send = try self.handleServerDh(answer) },
                 else => error.UnexpectedConstructor,
             },
             .dh_result => switch (object) {
-                .dh_gen_ok => |result| self.handleResult(io, .ok, result.nonce, result.server_nonce, result.new_nonce_hash1),
-                .dh_gen_retry => |result| self.handleResult(io, .retry, result.nonce, result.server_nonce, result.new_nonce_hash2),
-                .dh_gen_fail => |result| self.handleResult(io, .fail, result.nonce, result.server_nonce, result.new_nonce_hash3),
+                .dh_gen_ok => |result| self.handleResult(.ok, result.nonce, result.server_nonce, result.new_nonce_hash1),
+                .dh_gen_retry => |result| self.handleResult(.retry, result.nonce, result.server_nonce, result.new_nonce_hash2),
+                .dh_gen_fail => |result| self.handleResult(.fail, result.nonce, result.server_nonce, result.new_nonce_hash3),
                 else => error.UnexpectedConstructor,
             },
         };
     }
 
-    fn handlePq(self: *Handshake, io: std.Io, response: tl.ResPq, trusted_keys: []const crypto.rsa.PublicKey) Error!Packet {
+    fn handlePq(self: *Handshake, response: tl.ResPq, trusted_keys: []const crypto.rsa.PublicKey) Error!Packet {
         if (response.nonce != self.nonce) return error.NonceMismatch;
         const key, const fingerprint = for (trusted_keys) |*key| {
             const fingerprint = try key.fingerprint();
@@ -121,10 +121,10 @@ pub const Handshake = struct {
         var q_buf: [8]u8 = undefined;
         std.mem.writeInt(u64, &p_buf, factors.p, .big);
         std.mem.writeInt(u64, &q_buf, factors.q, .big);
-        const p = std.mem.trimStart(u8, &p_buf, &.{0});
-        const q = std.mem.trimStart(u8, &q_buf, &.{0});
+        const p = std.mem.trimLeft(u8, &p_buf, &.{0});
+        const q = std.mem.trimLeft(u8, &q_buf, &.{0});
         self.server_nonce = response.server_nonce;
-        try io.randomSecure(&self.new_nonce);
+        std.crypto.random.bytes(&self.new_nonce);
 
         var inner: [144]u8 = undefined;
         defer std.crypto.secureZero(u8, &inner);
@@ -139,11 +139,11 @@ pub const Handshake = struct {
         } }, &inner);
         var pad_storage: [192]u8 = undefined;
         const padding = pad_storage[0 .. 192 - data.len];
-        try io.randomSecure(padding);
+        std.crypto.random.bytes(padding);
         var temp_key: [32]u8 = undefined;
         defer std.crypto.secureZero(u8, &temp_key);
         const encrypted = for (0..32) |_| {
-            try io.randomSecure(&temp_key);
+            std.crypto.random.bytes(&temp_key);
             break crypto.rsa.encryptAttempt(data, padding, temp_key, key) catch |err| switch (err) {
                 error.RetryWithNewKey => continue,
                 else => return err,
@@ -161,7 +161,7 @@ pub const Handshake = struct {
         return packet;
     }
 
-    fn handleServerDh(self: *Handshake, io: std.Io, response: tl.ServerDhParamsOk) Error!Packet {
+    fn handleServerDh(self: *Handshake, response: tl.ServerDhParamsOk) Error!Packet {
         try self.checkNonces(response.nonce, response.server_nonce);
         const len = response.encrypted_answer.len;
         if (len < 32 or len > max_dh_answer or len % 16 != 0) return error.InvalidServerDhAnswer;
@@ -185,16 +185,16 @@ pub const Handshake = struct {
         try self.params.validatePublic(answer.g_a);
         @memcpy(self.peer_public[256 - answer.g_a.len ..], answer.g_a);
         self.server_time = answer.server_time;
-        return self.sendClientDh(io, 0);
+        return self.sendClientDh(0);
     }
 
-    fn sendClientDh(self: *Handshake, io: std.Io, retry_id: u64) Error!Packet {
+    fn sendClientDh(self: *Handshake, retry_id: u64) Error!Packet {
         if (self.dh_attempts == max_dh_attempts) return error.RetryLimit;
         self.dh_attempts += 1;
         var secret: [256]u8 = undefined;
         defer std.crypto.secureZero(u8, &secret);
         const public = for (0..8) |_| {
-            try io.randomSecure(&secret);
+            std.crypto.random.bytes(&secret);
             break self.params.publicValue(&secret) catch |err| switch (err) {
                 error.NullExponent, error.UnsafePublicValue => continue,
                 else => return err,
@@ -207,12 +207,12 @@ pub const Handshake = struct {
             .nonce = self.nonce,
             .server_nonce = self.server_nonce,
             .retry_id = retry_id,
-            .g_b = std.mem.trimStart(u8, &public, &.{0}),
+            .g_b = std.mem.trimLeft(u8, &public, &.{0}),
         } }, plain[20..]);
         plain[0..20].* = crypto.hash.sha1(&.{data});
         const end = 20 + data.len;
         const aligned = std.mem.alignForward(usize, end, 16);
-        if (aligned > end) try io.randomSecure(plain[end..aligned]);
+        if (aligned > end) std.crypto.random.bytes(plain[end..aligned]);
         var material = self.aesMaterial();
         defer material.clear();
         try crypto.ige.encrypt(plain[0..aligned], plain[0..aligned], material.key, material.iv);
@@ -225,7 +225,7 @@ pub const Handshake = struct {
         return packet;
     }
 
-    fn handleResult(self: *Handshake, io: std.Io, result: crypto.kdf.DhResult, nonce: u128, server_nonce: u128, result_hash: u128) Error!Step {
+    fn handleResult(self: *Handshake, result: crypto.kdf.DhResult, nonce: u128, server_nonce: u128, result_hash: u128) Error!Step {
         try self.checkNonces(nonce, server_nonce);
         const aux = crypto.kdf.authKeyAuxHash(&self.candidate);
         const expected = crypto.kdf.newNonceHash(self.new_nonce, result, aux);
@@ -236,7 +236,7 @@ pub const Handshake = struct {
             .fail => return error.ServerRejectedDh,
             .retry => {
                 std.crypto.secureZero(u8, &self.candidate);
-                return .{ .send = try self.sendClientDh(io, std.mem.readInt(u64, &aux, .little)) };
+                return .{ .send = try self.sendClientDh(std.mem.readInt(u64, &aux, .little)) };
             },
             .ok => {
                 const key: AuthKey = .{

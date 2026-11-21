@@ -67,13 +67,20 @@ pub const Message = union(Constructor) {
 };
 
 pub fn decode(body: []const u8, limits: Limits) Error!Message {
-    return decodeObject(body, limits, false);
+    return decodeObject(body, limits, false, true);
 }
-fn decodeObject(body: []const u8, limits: Limits, inner: bool) Error!Message {
+
+/// Validates the outer service object and all container entry boundaries. The
+/// caller must decode every child before accepting a packet containing API data.
+pub fn decodeEnvelope(body: []const u8, limits: Limits) Error!Message {
+    return decodeObject(body, limits, false, false);
+}
+
+fn decodeObject(body: []const u8, limits: Limits, inner: bool, validate_children: bool) Error!Message {
     if (body.len < 4 or body.len % 4 != 0) return error.InvalidBodyLength;
     if (body.len > limits.max_body_bytes) return error.LengthLimit;
     var r: tl.Reader = .{ .input = body };
-    const tag = std.enums.fromInt(Constructor, try r.readInt(u32)) orelse return error.UnsupportedConstructor;
+    const tag = std.meta.intToEnum(Constructor, try r.readInt(u32)) catch return error.UnsupportedConstructor;
     const result: Message = switch (tag) {
         .ping => .{ .ping = try r.readInt(u64) },
         .pong => .{ .pong = .{ .msg_id = try r.readInt(u64), .ping_id = try r.readInt(u64) } },
@@ -102,7 +109,9 @@ fn decodeObject(body: []const u8, limits: Limits, inner: bool) Error!Message {
             if (n > @min(limits.max_container_messages, 1024)) return error.LengthLimit;
             const container: Container = .{ .count = n, .bytes = body[r.position..] };
             var it = container.iterator();
-            while (try it.next()) |entry| _ = try decodeObject(entry.body, limits, true);
+            while (try it.next()) |entry| {
+                if (validate_children) _ = try decodeObject(entry.body, limits, true, true);
+            }
             if (it.bytes.len != 0) return error.TrailingData;
             r.position = body.len;
             break :blk .{ .msg_container = container };
@@ -144,7 +153,7 @@ pub fn encode(message: Message, output: []u8, limits: Limits) Error![]const u8 {
         .msg_container => |c| blk: {
             if (c.count > @min(limits.max_container_messages, 1024)) return error.LengthLimit;
             var it = c.iterator();
-            while (try it.next()) |entry| _ = try decodeObject(entry.body, limits, true);
+            while (try it.next()) |entry| _ = try decodeObject(entry.body, limits, true, true);
             if (it.bytes.len != 0) return error.TrailingData;
             break :blk std.math.add(usize, 8, c.bytes.len) catch return error.LengthLimit;
         },
@@ -152,7 +161,7 @@ pub fn encode(message: Message, output: []u8, limits: Limits) Error![]const u8 {
     if (length > limits.max_body_bytes) return error.LengthLimit;
     if (output.len < length) return error.NoSpace;
     var w: tl.Writer = .{ .output = output[0..length] };
-    try w.writeInt(u32, @backingInt(message));
+    try w.writeInt(u32, @intFromEnum(std.meta.activeTag(message)));
     switch (message) {
         .ping => |id| try w.writeInt(u64, id),
         .pong => |p| {
@@ -200,7 +209,7 @@ pub fn encodeAck(ids: []const u64, output: []u8, limits: Limits) Error![]const u
     if (length > limits.max_body_bytes) return error.LengthLimit;
     if (output.len < length) return error.NoSpace;
     var w: tl.Writer = .{ .output = output[0..length] };
-    try w.writeInt(u32, @backingInt(Constructor.msgs_ack));
+    try w.writeInt(u32, @intFromEnum(Constructor.msgs_ack));
     try w.writeInt(u32, tl.vector_constructor);
     try w.writeInt(i32, @intCast(ids.len));
     for (ids) |id| try w.writeInt(u64, id);

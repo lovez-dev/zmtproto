@@ -15,4 +15,7 @@ test {
     _ = api;
     _ = @import("api_test.zig");
     _ = @import("api/response_test.zig");
+    _ = @import("api/messages_test.zig");
+    _ = @import("api/updates_test.zig");
+    _ = api.update_sync;
 }

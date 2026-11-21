@@ -1,5 +1,11 @@
 const std = @import("std");
 
+comptime {
+    if (!std.mem.eql(u8, @import("builtin").zig_version_string, "0.14.1")) {
+        @compileError("zmtproto requires Zig 0.14.1");
+    }
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -72,14 +78,31 @@ pub fn build(b: *std.Build) void {
     const run_codegen_tests = b.addRunArtifact(codegen_tests);
     run_codegen_tests.setCwd(b.path("."));
     run_codegen_tests.addFileInput(b.path("schema/selected_api.tl"));
+    run_codegen_tests.addFileInput(b.path("schema/message_updates.tl"));
+    run_codegen_tests.addFileInput(b.path("schema/update_sync.tl"));
     run_codegen_tests.addFileInput(b.path("src/api/generated.zig"));
     b.step("test-codegen", "Run offline schema generator regressions").dependOn(&run_codegen_tests.step);
 
+    const echo_flow_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("examples/bot_echo/flow.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zmtproto", .module = module }},
+    }) });
+    test_step.dependOn(&b.addRunArtifact(echo_flow_tests).step);
+    const recovery_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("examples/bot_echo/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zmtproto", .module = module }},
+    }) });
+    test_step.dependOn(&b.addRunArtifact(recovery_tests).step);
+
     if (with_mox) {
-        const mox = b.dependency("mox", .{ .target = target, .optimize = optimize });
+        const mox = b.lazyDependency("mox", .{ .target = target, .optimize = optimize }) orelse return;
         const mox_io = mox.module("mox_io");
         const mox_module = b.addModule("zmtproto_mox", .{
-            .root_source_file = b.path("src/transport/mox_tcp.zig"),
+            .root_source_file = b.path("src/mox.zig"),
             .target = target,
             .optimize = optimize,
         });
@@ -109,6 +132,62 @@ pub fn build(b: *std.Build) void {
         const io_test_artifact = b.addTest(.{ .root_module = io_tests });
         const run_io_tests = b.addRunArtifact(io_test_artifact);
         test_step.dependOn(&run_io_tests.step);
+        const driver_tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/mox_client.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "zmtproto", .module = module },
+                .{ .name = "zmtproto_mox", .module = mox_module },
+                .{ .name = "mox_io", .module = mox_io },
+            },
+        }) });
+        const run_driver_tests = b.addRunArtifact(driver_tests);
+        test_step.dependOn(&run_driver_tests.step);
+        const runtime_tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/bot_echo/runtime.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "zmtproto", .module = module },
+                .{ .name = "zmtproto_mox", .module = mox_module },
+                .{ .name = "mox_io", .module = mox_io },
+            },
+        }) });
+        test_step.dependOn(&b.addRunArtifact(runtime_tests).step);
+
+        const bot_echo = b.addExecutable(.{ .name = "bot-echo", .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/bot_echo.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "zmtproto", .module = module },
+                .{ .name = "zmtproto_mox", .module = mox_module },
+                .{ .name = "mox_io", .module = mox_io },
+            },
+        }) });
+        const process_fixture = b.addExecutable(.{ .name = "bot-process-fixture", .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/bot_echo/process_fixture.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "zmtproto", .module = module },
+                .{ .name = "zmtproto_mox", .module = mox_module },
+                .{ .name = "mox_io", .module = mox_io },
+            },
+        }) });
+        const process_checks = b.addSystemCommand(&.{if (b.graph.host.result.os.tag == .windows) "python" else "python3"});
+        process_checks.addFileArg(b.path("scripts/test-process-lifecycle.py"));
+        process_checks.addArtifactArg(process_fixture);
+        process_checks.addArtifactArg(bot_echo);
+        process_checks.setCwd(b.path("."));
+        process_checks.has_side_effects = true;
+        b.step("test-process-lifecycle", "Run bounded offline child-process lifecycle checks (Python 3 required)").dependOn(&process_checks.step);
+
+        b.step("build-bot-echo", "Build the private text Bot example").dependOn(&b.addInstallArtifact(bot_echo, .{}).step);
+        const run_echo = b.addRunArtifact(bot_echo);
+        if (b.args) |args| run_echo.addArgs(args);
+        b.step("run-bot-echo", "Run the private text Bot example; defaults to listen mode").dependOn(&run_echo.step);
 
         if (with_auth_probe) {
             const probe_module = b.createModule(.{
@@ -118,18 +197,12 @@ pub fn build(b: *std.Build) void {
                 .imports = &.{
                     .{ .name = "mox_io", .module = mox_io },
                     .{ .name = "zmtproto", .module = module },
+                    .{ .name = "zmtproto_mox", .module = mox_module },
                 },
             });
             const probe = b.addExecutable(.{ .name = "auth-key-probe", .root_module = probe_module });
-            const lifecycle_module = b.createModule(.{
-                .root_source_file = b.path("tools/probe_lifecycle.zig"),
-                .target = target,
-                .optimize = optimize,
-            });
-            const lifecycle_tests = b.addTest(.{ .root_module = lifecycle_module });
-            const run_lifecycle_tests = b.addRunArtifact(lifecycle_tests);
             const offline_probe_step = b.step("test-auth-probe-offline", "Run socket-free probe tests");
-            offline_probe_step.dependOn(&run_lifecycle_tests.step);
+            offline_probe_step.dependOn(&run_driver_tests.step);
             const bot_tests = b.addTest(.{ .root_module = b.createModule(.{
                 .root_source_file = b.path("tools/probe_bot_test.zig"),
                 .target = target,
@@ -147,7 +220,7 @@ pub fn build(b: *std.Build) void {
             b.step("run-encrypted-ping-probe", "Run an opt-in anonymous handshake and encrypted ping/pong").dependOn(&run_ping_probe.step);
             const run_bot_probe = b.addRunArtifact(probe);
             run_bot_probe.addArg("--bot-self");
-            b.step("run-bot-self-probe", "Authorize a bot and query its identity on production DC 2").dependOn(&run_bot_probe.step);
+            b.step("run-bot-self-probe", "Authorize a bot and query its identity on the selected production DC").dependOn(&run_bot_probe.step);
         }
     } else if (with_auth_probe) {
         @panic("-Dwith-auth-probe=true requires -Dwith-mox=true");

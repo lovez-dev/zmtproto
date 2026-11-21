@@ -55,8 +55,9 @@ pub const Object = union(Tag) {
 fn fieldsSize(value: anytype) Error!usize {
     var size: usize = 4;
     const info = @typeInfo(@TypeOf(value)).@"struct";
-    inline for (info.field_names, 0..) |field_name, index| {
-        const field_type = info.field_types[index];
+    inline for (info.fields) |field| {
+        const field_name = field.name;
+        const field_type = field.type;
         const v = @field(value, field_name);
         if (field_type == []const u8) {
             if (v.len > 0xffffff) return error.InvalidLength;
@@ -82,12 +83,13 @@ pub fn encode(object: Object, output: []u8) Error![]const u8 {
     };
     if (output.len < size) return error.NoSpace;
     var writer: tl.Writer = .{ .output = output[0..size] };
-    try writer.writeInt(u32, @backingInt(object));
+    try writer.writeInt(u32, @intFromEnum(std.meta.activeTag(object)));
     switch (object) {
         inline else => |value| {
             const info = @typeInfo(@TypeOf(value)).@"struct";
-            inline for (info.field_names, 0..) |field_name, index| {
-                const field_type = info.field_types[index];
+            inline for (info.fields) |field| {
+                const field_name = field.name;
+                const field_type = field.type;
                 const v = @field(value, field_name);
                 if (field_type == []const u8) {
                     try writer.writeBytes(v);
@@ -105,8 +107,9 @@ pub fn encode(object: Object, output: []u8) Error![]const u8 {
 fn readFields(comptime T: type, reader: *tl.Reader, fingerprints: []u64, limits: Limits) Error!T {
     var value: T = undefined;
     const info = @typeInfo(T).@"struct";
-    inline for (info.field_names, 0..) |field_name, index| {
-        const field_type = info.field_types[index];
+    inline for (info.fields) |field| {
+        const field_name = field.name;
+        const field_type = field.type;
         @field(value, field_name) = if (field_type == []const u8)
             try reader.readBytes(limits.bytes)
         else if (field_type == []const u64)
@@ -125,7 +128,7 @@ pub const Decoded = struct { object: Object, consumed: usize };
 pub fn decodePrefix(input: []const u8, fingerprints: []u64, limits: Limits) Error!Decoded {
     var reader: tl.Reader = .{ .input = input };
     const raw_tag = try reader.readInt(u32);
-    const tag = std.enums.fromInt(Tag, raw_tag) orelse return error.UnexpectedConstructor;
+    const tag = std.meta.intToEnum(Tag, raw_tag) catch return error.UnexpectedConstructor;
     const object: Object = switch (tag) {
         inline else => |known_tag| blk: {
             const name = @tagName(known_tag);

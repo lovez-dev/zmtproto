@@ -94,7 +94,7 @@ test "probe authorizes then requests self and validates both decoded identities"
 }
 
 test "bot credentials are validated before opening the probe connection" {
-    var env = std.process.Environ.Map.init(std.testing.allocator);
+    var env = std.process.EnvMap.init(std.testing.allocator);
     defer env.deinit();
     try std.testing.expectError(error.MissingApiId, bot.Credentials.fromEnvironment(&env));
     try env.put("ZMTPROTO_API_ID", "-1");

@@ -17,6 +17,10 @@ fn keyBytes() [256]u8 {
 }
 
 fn receive(state: anytype, key: *const [256]u8, id: u64, sequence: i32, body: []const u8, ticks: u64, plaintext: []u8, scratch: []zmt.mtproto.client_session.Event, output: []rpc_session.Event) ![]rpc_session.Event {
+    return receiveWithStorage(state, key, id, sequence, body, ticks, plaintext, &.{}, scratch, output);
+}
+
+fn receiveWithStorage(state: anytype, key: *const [256]u8, id: u64, sequence: i32, body: []const u8, ticks: u64, plaintext: []u8, storage: []u8, scratch: []zmt.mtproto.client_session.Event, output: []rpc_session.Event) ![]rpc_session.Event {
     var ciphertext: [1024]u8 = undefined;
     const wire = try encrypted.encode(.{
         .auth_key_id = zmt.crypto.kdf.authKeyId(key),
@@ -28,7 +32,7 @@ fn receive(state: anytype, key: *const [256]u8, id: u64, sequence: i32, body: []
         .server_time = 1000,
         .expected_session = 9,
     });
-    return state.receiveAuthenticated(view, now, ticks, scratch, output);
+    return state.receiveAuthenticatedWithStorage(view, now, ticks, storage, scratch, output);
 }
 
 fn entry(output: []u8, id: u64, sequence: i32, body: []const u8) usize {
@@ -242,4 +246,216 @@ test "request capacity and deadline failures do not consume sequence or ID" {
     try std.testing.expectEqual(first.message_id.value, state.session.generator.last.?.value);
     try std.testing.expectEqual(@as(u32, 1), state.session.sequence.content_count);
     try std.testing.expectEqual(@as(usize, 1), state.pendingCount());
+}
+
+test "encrypted send RPC exposes a decoded short sent update" {
+    var key = keyBytes();
+    defer std.crypto.secureZero(u8, &key);
+    var state = try RpcSession.init(9, 7, 1000, now);
+    const header = try state.allocateRequest(now, 0, 100);
+    const sent = [_]u8{
+        1,  0xe1, 0x15, 0x90, 2,    0, 0, 0,
+        42, 0,    0,    0,    10,   0, 0, 0,
+        1,  0,    0,    0,    0xe8, 3, 0, 0,
+    };
+    var body: [36]u8 = undefined;
+    const reply = try result(header.message_id.value, &sent, &body);
+    var plaintext: [1024]u8 = undefined;
+    defer std.crypto.secureZero(u8, &plaintext);
+    var scratch: [1]zmt.mtproto.client_session.Event = undefined;
+    var output: [1]rpc_session.Event = undefined;
+    const events = try receive(&state, &key, base + 1, 1, reply, 1, &plaintext, &scratch, &output);
+    const update = (try zmt.api.messages.Updates.decode(events[0].response.?.completed.success, .{})).short_sent_message;
+    try std.testing.expect(update.out);
+    try std.testing.expectEqual(@as(i32, 42), update.id);
+    try std.testing.expectEqual(@as(i32, 10), update.pts);
+    try std.testing.expectEqual(@as(i32, 1), update.pts_count);
+    try std.testing.expectEqual(@as(usize, 0), state.pendingCount());
+    try std.testing.expectEqualSlices(u64, &.{base + 1}, state.session.ackIds());
+}
+
+fn compressedObject(body: []const u8, output: []u8) ![]const u8 {
+    var compressed: [768]u8 = undefined;
+    var source = std.io.fixedBufferStream(body);
+    var target = std.io.fixedBufferStream(&compressed);
+    try std.compress.gzip.store.compress(source.reader(), target.writer());
+    var writer: zmt.tl.Writer = .{ .output = output };
+    try writer.writeInt(u32, 0x3072cfa1);
+    try writer.writeBytes(target.getWritten());
+    return writer.written();
+}
+
+const short_push = [_]u8{
+    0xf8, 0xc7, 0x3b, 0x31, 0, 0, 0, 0, 42,   0,   0,   0,
+    100,  0,    0,    0,    0, 0, 0, 0, 2,    'h', 'i', 0,
+    10,   0,    0,    0,    1, 0, 0, 0, 0xe8, 3,   0,   0,
+};
+
+fn definedState() !RpcSession {
+    var state = try RpcSession.init(9, 7, 1000, now);
+    // Only comparison fixtures initialize capacity beyond the live prefixes.
+    @memset(&state.session.replay, 0);
+    @memset(&state.session.sent, .{ .message_id = 0, .sequence_no = 0 });
+    @memset(&state.session.acks, 0);
+    @memset(&state.requests.slots, .{ .id = 0, .deadline = 0 });
+    return state;
+}
+
+test "compressed encrypted containers route RPC results and pushes and ACK their server IDs" {
+    var key = keyBytes();
+    defer std.crypto.secureZero(u8, &key);
+    var state = try RpcSession.init(9, 7, 1000, now);
+    const request = try state.allocateRequest(now, 0, 100);
+    var packed_result: [128]u8 = undefined;
+    const packed_truth = try compressedObject(&truth, &packed_result);
+    var rpc_storage: [144]u8 = undefined;
+    const rpc_body = try result(request.message_id.value, packed_truth, &rpc_storage);
+    var packed_push: [128]u8 = undefined;
+    const push_body = try compressedObject(&short_push, &packed_push);
+    var container: [512]u8 = undefined;
+    std.mem.writeInt(u32, container[0..4], 0x73f1f8dc, .little);
+    std.mem.writeInt(i32, container[4..8], 2, .little);
+    var end: usize = 8;
+    end += entry(container[end..], base + 1, 1, rpc_body);
+    end += entry(container[end..], base + 7, 3, push_body);
+    var compressed: [768]u8 = undefined;
+    const body = try compressedObject(container[0..end], &compressed);
+    var plaintext: [1024]u8 = undefined;
+    var expanded: [1024]u8 = undefined;
+    var scratch: [2]zmt.mtproto.client_session.Event = undefined;
+    var output: [2]rpc_session.Event = undefined;
+    const got = try receiveWithStorage(&state, &key, base + 13, 4, body, 1, &plaintext, &expanded, &scratch, &output);
+    try std.testing.expectEqual(@as(usize, 2), got.len);
+    try std.testing.expectEqualSlices(u8, &truth, got[0].response.?.completed.success);
+    try std.testing.expect(got[1].response == null);
+    try std.testing.expectEqualStrings("hi", got[1].message.message.updates.short_message.message);
+    try std.testing.expectEqual(@as(usize, 0), state.pendingCount());
+    try std.testing.expectEqualSlices(u64, &.{ base + 1, base + 7 }, state.session.ackIds());
+    // All inner views came from expansion storage, not the encrypted plaintext.
+    @memset(&plaintext, 0);
+    try std.testing.expectEqualStrings("hi", got[1].message.message.updates.short_message.message);
+    try std.testing.expectError(error.Replay, receiveWithStorage(&state, &key, base + 13, 4, body, 2, &plaintext, &expanded, &scratch, &output));
+}
+
+test "mixed packet decoding errors preserve RPC completion, replay, salt and ACK state" {
+    var key = keyBytes();
+    var state = try definedState();
+    const request = try state.allocateRequest(now, 0, 100);
+    var rpc_storage: [32]u8 = undefined;
+    const rpc_body = try result(request.message_id.value, &truth, &rpc_storage);
+    var container: [512]u8 = undefined;
+    std.mem.writeInt(u32, container[0..4], 0x73f1f8dc, .little);
+    std.mem.writeInt(i32, container[4..8], 2, .little);
+    var end: usize = 8;
+    end += entry(container[end..], base + 1, 1, rpc_body);
+    end += entry(container[end..], base + 7, 3, &short_push);
+    var plaintext: [1024]u8 = undefined;
+    var storage: [1024]u8 = undefined;
+    var scratch: [2]zmt.mtproto.client_session.Event = undefined;
+    var output: [2]rpc_session.Event = undefined;
+    const saved = state;
+    const push_offset = 8 + 16 + rpc_body.len + 16;
+    container[push_offset + 5] |= 2; // Unknown flags in a later push.
+    try std.testing.expectError(error.UnknownFlags, receiveWithStorage(&state, &key, base + 13, 4, container[0..end], 1, &plaintext, &storage, &scratch, &output));
+    try std.testing.expectEqualDeep(saved, state);
+    container[push_offset + 5] &= ~@as(u8, 2);
+    var packed_body: [768]u8 = undefined;
+    const body = try compressedObject(container[0..end], &packed_body);
+    try std.testing.expectError(error.DecompressionLimit, receiveWithStorage(&state, &key, base + 13, 4, body, 1, &plaintext, storage[0 .. end - 1], &scratch, &output));
+    try std.testing.expectEqualDeep(saved, state);
+    try std.testing.expectError(error.EventCapacity, receiveWithStorage(&state, &key, base + 13, 4, body, 1, &plaintext, &storage, &scratch, output[0..1]));
+    try std.testing.expectEqualDeep(saved, state);
+    _ = try receiveWithStorage(&state, &key, base + 13, 4, body, 1, &plaintext, &storage, &scratch, &output);
+    try std.testing.expectEqual(@as(usize, 0), state.pendingCount());
+}
+
+test "API updates accept both server message ID residues and require content sequence" {
+    var key = keyBytes();
+    var state = try RpcSession.init(9, 7, 1000, now);
+    var plaintext: [1024]u8 = undefined;
+    var scratch: [1]zmt.mtproto.client_session.Event = undefined;
+    var output: [1]rpc_session.Event = undefined;
+    try std.testing.expectError(error.InvalidMessageId, receive(&state, &key, base + 2, 1, &short_push, 0, &plaintext, &scratch, &output));
+    try std.testing.expectError(error.InvalidSequence, receive(&state, &key, base + 3, 0, &short_push, 0, &plaintext, &scratch, &output));
+    try std.testing.expectEqual(@as(usize, 0), state.session.replay_len);
+    try std.testing.expectEqual(@as(usize, 0), state.session.ackIds().len);
+    _ = try receive(&state, &key, base + 1, 1, &short_push, 0, &plaintext, &scratch, &output);
+    const events = try receive(&state, &key, base + 3, 1, &short_push, 0, &plaintext, &scratch, &output);
+    try std.testing.expect(events[0].response == null);
+    try std.testing.expectEqual(@as(i64, 100), events[0].message.message.updates.short_message.user_id);
+    try std.testing.expectEqualSlices(u64, &.{ base + 1, base + 3 }, state.session.ackIds());
+}
+
+test "fragmented coalesced TCP frames decrypt and dispatch pushes without allocation" {
+    var key = keyBytes();
+    var state = try RpcSession.init(9, 7, 1000, now);
+    var wire: [2048]u8 = undefined;
+    var wire_len: usize = 0;
+    for ([_]u64{ base + 3, base + 7 }, 0..) |id, index| {
+        var ciphertext: [512]u8 = undefined;
+        const encrypted_body = try encrypted.encode(.{
+            .auth_key_id = zmt.crypto.kdf.authKeyId(&key),
+            .header = .{ .server_salt = 7, .session_id = 9, .message_id = .{ .value = id }, .sequence_no = @intCast(index * 2 + 1) },
+            .body = &short_push,
+        }, &key, .server_to_client, &@as([32]u8, @splat(0x81)), &ciphertext);
+        const frame = try zmt.transport.abridged.encodeFrame(encrypted_body, wire[wire_len..], 512);
+        wire_len += frame.len;
+    }
+    // A buffer holds one maximum-size frame; feeding can stop short and resume.
+    var storage: [516]u8 = undefined;
+    var stream = try zmt.transport.receive.Stream.init(.abridged, &storage, 512);
+    var plaintext: [512]u8 = undefined;
+    var scratch: [1]zmt.mtproto.client_session.Event = undefined;
+    var output: [1]rpc_session.Event = undefined;
+    var offset: usize = 0;
+    var received: usize = 0;
+    while (offset < wire_len) {
+        const end = @min(wire_len, offset + if (offset < 4) @as(usize, 1) else @as(usize, 200));
+        offset += try stream.feed(wire[offset..end]);
+        while (try stream.next()) |event| {
+            const view = try encrypted.decode(event.payload, &key, zmt.crypto.kdf.authKeyId(&key), &plaintext, .{ .direction = .server_to_client, .server_time = 1000, .expected_session = 9 });
+            const got = try state.receiveAuthenticated(view, now, 1, &scratch, &output);
+            try std.testing.expectEqualStrings("hi", got[0].message.message.updates.short_message.message);
+            received += 1;
+        }
+    }
+    try stream.finish();
+    try std.testing.expectEqual(@as(usize, 2), received);
+    try std.testing.expectEqualSlices(u64, &.{ base + 3, base + 7 }, state.session.ackIds());
+}
+
+test "compressed container depth and shared expansion budget fail atomically" {
+    var key = keyBytes();
+    var state = try definedState();
+    var first: [128]u8 = undefined;
+    var second: [128]u8 = undefined;
+    const a = try compressedObject(&short_push, &first);
+    const b = try compressedObject(&short_push, &second);
+    var container: [512]u8 = undefined;
+    std.mem.writeInt(u32, container[0..4], 0x73f1f8dc, .little);
+    std.mem.writeInt(i32, container[4..8], 2, .little);
+    var end: usize = 8;
+    end += entry(container[end..], base + 3, 1, a);
+    end += entry(container[end..], base + 7, 3, b);
+    var plaintext: [1024]u8 = undefined;
+    var expansion: [1024]u8 = undefined;
+    var scratch: [2]zmt.mtproto.client_session.Event = undefined;
+    var output: [2]rpc_session.Event = undefined;
+    state.session.incoming_options.max_decompressed_bytes = short_push.len * 2 - 1;
+    const saved = state;
+    try std.testing.expectError(error.DecompressionLimit, receiveWithStorage(&state, &key, base + 13, 4, container[0..end], 0, &plaintext, &expansion, &scratch, &output));
+    try std.testing.expectEqualDeep(saved, state);
+    state.session.incoming_options = .{ .max_gzip_depth = 1 };
+    var packed_container: [768]u8 = undefined;
+    const packed_body = try compressedObject(container[0..end], &packed_container);
+    try std.testing.expectError(error.CompressionDepth, receiveWithStorage(&state, &key, base + 13, 4, packed_body, 0, &plaintext, &expansion, &scratch, &output));
+    try std.testing.expectEqual(@as(usize, 0), state.session.replay_len);
+    // An inner compressed container is still a nested container after expansion.
+    const empty_container = [_]u8{ 0xdc, 0xf8, 0xf1, 0x73, 0, 0, 0, 0 };
+    const hidden = try compressedObject(&empty_container, &first);
+    std.mem.writeInt(i32, container[4..8], 1, .little);
+    end = 8 + entry(container[8..], base + 3, 0, hidden);
+    try std.testing.expectError(error.NestedContainer, receiveWithStorage(&state, &key, base + 13, 0, container[0..end], 0, &plaintext, &expansion, &scratch, &output));
+    try std.testing.expectEqual(@as(usize, 0), state.session.replay_len);
+    try std.testing.expectEqual(@as(usize, 0), state.session.ackIds().len);
 }

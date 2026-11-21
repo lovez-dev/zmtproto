@@ -11,7 +11,7 @@ const server_time: i32 = 1_700_000_000;
 const server_secret: [256]u8 = @splat(0x42);
 
 fn exchangePq(client: *handshake.Handshake) ![32]u8 {
-    const first = try client.start(testing.io, 2);
+    const first = try client.start(2);
     const request = (try tl.decode(first.bytes(), &.{}, .{})).req_pq_multi;
     const fingerprint = try rsa_key.fingerprint();
     var body: [64]u8 = undefined;
@@ -21,7 +21,7 @@ fn exchangePq(client: *handshake.Handshake) ![32]u8 {
         .pq = &.{15},
         .server_public_key_fingerprints = &.{ fingerprint ^ 1, fingerprint },
     } }, &body);
-    const step = try client.receive(testing.io, response, &.{rsa_key});
+    const step = try client.receive(response, &.{rsa_key});
     const dh = (try tl.decode(step.send.bytes(), &.{}, .{})).req_dh_params;
     try testing.expectEqual(request.nonce, dh.nonce);
     try testing.expectEqual(server_nonce, dh.server_nonce);
@@ -87,7 +87,7 @@ fn serverAnswer(client: *handshake.Handshake, new_nonce: [32]u8, kind: ServerAns
         .server_nonce = server_nonce,
         .encrypted_answer = ciphertext[0..length],
     } }, &body);
-    return client.receive(testing.io, response, &.{});
+    return client.receive(response, &.{});
 }
 
 fn derivePeerKey(client: *const handshake.Handshake, new_nonce: [32]u8, packet: *const handshake.Packet, retry_id: u64) ![256]u8 {
@@ -119,7 +119,7 @@ fn finish(client: *handshake.Handshake, new_nonce: [32]u8, peer_key: *const [256
         .fail => .{ .dh_gen_fail = .{ .nonce = client.nonce, .server_nonce = server_nonce, .new_nonce_hash3 = wire_hash } },
     };
     var body: [52]u8 = undefined;
-    return client.receive(testing.io, try tl.encode(reply, &body), &.{});
+    return client.receive(try tl.encode(reply, &body), &.{});
 }
 
 fn expectCleared(client: *const handshake.Handshake) !void {
@@ -155,14 +155,14 @@ test "local MTProto DH exchange handles retry and returns the agreed permanent k
 test "handshake rejects untrusted keys and out-of-order objects" {
     var client: handshake.Handshake = .{};
     defer client.clear();
-    const nonce = (try tl.decode((try client.start(testing.io, 2)).bytes(), &.{}, .{})).req_pq_multi.nonce;
+    const nonce = (try tl.decode((try client.start(2)).bytes(), &.{}, .{})).req_pq_multi.nonce;
     var body: [64]u8 = undefined;
     const pq = try tl.encode(.{ .res_pq = .{ .nonce = nonce, .server_nonce = server_nonce, .pq = &.{15}, .server_public_key_fingerprints = &.{0} } }, &body);
-    try testing.expectError(error.UntrustedServerKey, client.receive(testing.io, pq, &.{rsa_key}));
+    try testing.expectError(error.UntrustedServerKey, client.receive(pq, &.{rsa_key}));
     try expectCleared(&client);
-    _ = try client.start(testing.io, 2);
+    _ = try client.start(2);
     const wrong = try tl.encode(.{ .dh_gen_fail = .{ .nonce = nonce, .server_nonce = server_nonce, .new_nonce_hash3 = 0 } }, &body);
-    try testing.expectError(error.UnexpectedConstructor, client.receive(testing.io, wrong, &.{rsa_key}));
+    try testing.expectError(error.UnexpectedConstructor, client.receive(wrong, &.{rsa_key}));
     try expectCleared(&client);
 }
 

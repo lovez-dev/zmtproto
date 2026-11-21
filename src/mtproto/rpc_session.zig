@@ -48,11 +48,16 @@ pub fn State(comptime replay_capacity: usize, comptime sent_capacity: usize, com
         /// output, state, and plaintext storage must be disjoint. Ignore scratch and
         /// output on error. Returned messages and outcomes borrow view.body until
         /// the caller overwrites its plaintext.
-        /// Service events have response=null; unmatched RPCs are still ACKed normally.
+        /// Service and API-update events have response=null; unmatched RPCs are still ACKed normally.
         pub fn receiveAuthenticated(self: *Self, view: encrypted.View, local_now: client.Time, monotonic_now: u64, scratch: []client.Event, output: []Event) Error![]Event {
+            return self.receiveAuthenticatedWithStorage(view, local_now, monotonic_now, &.{}, scratch, output);
+        }
+
+        /// Expanded payloads retain storage until every returned event is consumed.
+        pub fn receiveAuthenticatedWithStorage(self: *Self, view: encrypted.View, local_now: client.Time, monotonic_now: u64, storage: []u8, scratch: []client.Event, output: []Event) Error![]Event {
             var next_session = self.session;
             var next_requests = self.requests;
-            const messages = try next_session.receiveAuthenticated(view, local_now, scratch);
+            const messages = try next_session.receiveAuthenticatedWithStorage(view, local_now, storage, scratch);
             if (output.len < messages.len) return error.EventCapacity;
             for (messages, output[0..messages.len]) |message, *event| {
                 event.* = .{ .message = message };

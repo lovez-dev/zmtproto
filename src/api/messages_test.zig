@@ -1,0 +1,92 @@
+const std = @import("std");
+const tl = @import("../tl/root.zig");
+const messages = @import("messages.zig");
+
+test "text send request matches independent wire bytes including stable random ID" {
+    var storage: [128]u8 = undefined;
+    var writer: tl.Writer = .{ .output = &storage };
+    const request: messages.SendMessage = .{
+        .peer = .{ .user = .{ .id = 42, .access_hash = -1 } },
+        .message = "Hi",
+        .random_id = 0x0102030405060708,
+        .no_webpage = true,
+        .silent = true,
+    };
+    try request.encode(&writer);
+    const expected = [_]u8{
+        0x62, 0x8f, 0xf4, 0xfe, 34,  0,   0,   0,
+        0x4c, 0xa5, 0xe8, 0xdd, 42,  0,   0,   0,
+        0,    0,    0,    0,    255, 255, 255, 255,
+        255,  255,  255,  255,  2,   'H', 'i', 0,
+        8,    7,    6,    5,    4,   3,   2,   1,
+    };
+    try std.testing.expectEqualSlices(u8, &expected, try writer.written());
+    writer.position = 0;
+    try request.encode(&writer);
+    try std.testing.expectEqualSlices(u8, &expected, try writer.written());
+    writer.position = 0;
+    var invalid = request;
+    invalid.random_id = 0;
+    try std.testing.expectError(error.InvalidLength, invalid.encode(&writer));
+    try std.testing.expectEqual(@as(usize, 0), writer.position);
+    for ([_]messages.InputPeer{ .self, .{ .chat = 3 }, .{ .channel = .{ .id = 4, .access_hash = 5 } } }) |peer| {
+        writer.position = 0;
+        try peer.encode(&writer);
+    }
+}
+
+test "selected sent and incoming short updates validate fields and optional entities" {
+    var storage: [128]u8 = undefined;
+    var w: tl.Writer = .{ .output = &storage };
+    try w.writeInt(u32, 0x9015e101);
+    try w.writeInt(u32, 2 | 128 | (1 << 25));
+    for ([_]i32{ 41, 10, 1, 1000 }) |value| try w.writeInt(i32, value);
+    try w.writeVectorHeader(1);
+    try w.writeInt(u32, 0xbd610bc9);
+    try w.writeInt(i32, 0);
+    try w.writeInt(i32, 2);
+    try w.writeInt(i32, 60);
+    const body = try w.written();
+    const sent = (try messages.Updates.decode(body, .{})).short_sent_message;
+    try std.testing.expect(sent.out);
+    try std.testing.expectEqual(@as(i32, 41), sent.id);
+    try std.testing.expectEqual(@as(i32, 10), sent.pts);
+    try std.testing.expectEqual(@as(?i32, 60), sent.ttl_period);
+    var entities = sent.entities.?.iterator();
+    try std.testing.expectEqual(@as(i32, 2), (try entities.next()).?.message_entity_bold.length);
+    for (0..body.len) |len| try std.testing.expectError(error.EndOfInput, messages.Updates.decode(body[0..len], .{}));
+    try std.testing.expectError(error.LengthLimit, messages.Updates.decode(body, .{ .max_vector_items = 0 }));
+    storage[5] |= 2; // unsupported media bit
+    try std.testing.expectError(error.UnknownFlags, messages.Updates.decode(body, .{}));
+    w.position = 0;
+    try w.writeInt(u32, 0x313bc7f8);
+    try w.writeInt(u32, 2048 | 8192);
+    try w.writeInt(i32, 42);
+    try w.writeInt(i64, 123);
+    try w.writeString("Hi");
+    for ([_]i32{ 11, 1, 1001 }) |value| try w.writeInt(i32, value);
+    try w.writeInt(i64, 456);
+    const incoming = (try messages.Updates.decode(try w.written(), .{})).short_message;
+    try std.testing.expect(!incoming.out and incoming.silent);
+    try std.testing.expectEqual(@as(i64, 123), incoming.user_id);
+    try std.testing.expectEqual(@as(?i64, 456), incoming.via_bot_id);
+    try std.testing.expectEqualStrings("Hi", incoming.message);
+    try std.testing.expect(messages.Updates.decode(&.{ 0x7e, 0xaf, 0x17, 0xe3 }, .{}) catch unreachable == .too_long);
+}
+
+test "updates state and getState have exact wire contracts" {
+    var storage: [32]u8 = undefined;
+    var w: tl.Writer = .{ .output = &storage };
+    try (messages.GetState{}).encode(&w);
+    try std.testing.expectEqualSlices(u8, &.{ 0x2a, 0x88, 0xd4, 0xed }, try w.written());
+    w.position = 0;
+    try w.writeInt(u32, 0xa56c2a3e);
+    for ([_]i32{ 10, 20, 1000, 30, 2 }) |v| try w.writeInt(i32, v);
+    const state = try messages.State.decode(try w.written());
+    try std.testing.expectEqual(@as(i32, 10), state.pts);
+    try std.testing.expectEqual(@as(i32, 20), state.qts);
+    try std.testing.expectEqual(@as(i32, 30), state.seq);
+    for (0..24) |len| try std.testing.expectError(error.EndOfInput, messages.State.decode(storage[0..len]));
+    try w.writeInt(i32, 0);
+    try std.testing.expectError(error.TrailingData, messages.State.decode(try w.written()));
+}
