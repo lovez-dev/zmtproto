@@ -76,6 +76,10 @@ pub fn build(b: *std.Build) void {
         "schema/selected_api.tl",
         "schema/message_updates.tl",
         "schema/update_sync.tl",
+        "schema/channel_sync.tl",
+        "schema/file_upload.tl",
+        "schema/dc_migration.tl",
+        "schema/pfs.tl",
         "src/api/generated.zig",
     }) |input| run_codegen_tests.addFileInput(b.path(input));
     b.step("test-codegen", "Run offline schema generator regressions").dependOn(&run_codegen_tests.step);

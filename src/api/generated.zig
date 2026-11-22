@@ -7,6 +7,9 @@ pub const connection = @import("connection.zig");
 pub const messages = @import("messages.zig");
 pub const updates = @import("updates.zig");
 pub const update_sync = @import("update_sync.zig");
+pub const channel_sync = @import("channel_sync.zig");
+pub const upload = @import("upload.zig");
+pub const dc_migration = @import("dc_migration.zig");
 pub const default_string_limit: usize = 4096;
 
 pub const InputUser = union(enum) {

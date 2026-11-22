@@ -18,5 +18,9 @@ test {
     _ = @import("api/response_test.zig");
     _ = @import("api/messages_test.zig");
     _ = @import("api/updates_test.zig");
+    _ = @import("api/channel_sync_test.zig");
     _ = api.update_sync;
+    _ = api.channel_sync;
+    _ = api.upload;
+    _ = api.dc_migration;
 }

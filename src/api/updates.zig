@@ -253,10 +253,52 @@ pub const Message = union(enum) {
     }
 };
 
+fn skipChatPhoto(reader: *tl.Reader, limits: Limits) Error!void {
+    var r = reader.*;
+    switch (try r.readInt(u32)) {
+        0x37c1011c => {}, // chatPhotoEmpty
+        0x1c6e1c11 => { // chatPhoto
+            const flags = try r.readInt(u32);
+            if (flags & ~@as(u32, 3) != 0) return error.UnknownFlags;
+            _ = try r.readInt(i64); // photo_id
+            if (has(flags, 1)) _ = try r.readBytes(limits.max_blob_bytes);
+            _ = try r.readInt(i32); // dc_id
+        },
+        else => return error.UnexpectedConstructor,
+    }
+    reader.* = r;
+}
+
 pub const Chat = union(enum) {
     empty: i64,
     forbidden: struct { id: i64, title: []const u8 },
     channel_forbidden: struct { flags: u32, id: i64, access_hash: i64, title: []const u8, until_date: ?i32 },
+    channel: struct { flags: u32, flags2: u32, id: i64, access_hash: i64, title: []const u8, date: i32, participants_count: ?i32 },
+
+    /// True for real channels and channel-forbidden placeholders.
+    pub fn isChannel(self: Chat) bool {
+        return switch (self) {
+            .channel, .channel_forbidden => true,
+            else => false,
+        };
+    }
+
+    /// The channel ID when this chat is a channel, otherwise null.
+    pub fn channelId(self: Chat) ?i64 {
+        return switch (self) {
+            .channel => |v| v.id,
+            .channel_forbidden => |v| v.id,
+            else => null,
+        };
+    }
+
+    /// The access hash for a decodable channel, otherwise null.
+    pub fn channelAccessHash(self: Chat) ?i64 {
+        return switch (self) {
+            .channel => |v| if (v.access_hash != 0) v.access_hash else null,
+            else => null,
+        };
+    }
 
     pub fn decodePrefix(reader: *tl.Reader, limits: Limits) Error!Chat {
         var r = reader.*;
@@ -267,6 +309,37 @@ pub const Chat = union(enum) {
                 const flags = try r.readInt(u32);
                 if (flags & ~@as(u32, (1 << 5) | (1 << 8) | (1 << 10) | (1 << 16)) != 0) return error.UnknownFlags;
                 break :blk .{ .channel_forbidden = .{ .flags = flags, .id = try r.readInt(i64), .access_hash = try r.readInt(i64), .title = try r.readString(limits.max_string_bytes), .until_date = if (has(flags, 16)) try r.readInt(i32) else null } };
+            },
+            0x7ad15240 => blk: {
+                // Real channel. Every optional field is validated; nested types
+                // outside the text subset (photo, admin/banned rights, colors)
+                // are skipped with their exact wire shapes.
+                const flags = try r.readInt(u32);
+                const flags_allowed: u32 = (1 << 0) | (1 << 2) | (1 << 5) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 11) | (1 << 12) | (1 << 13) | (1 << 19) | (1 << 20) | (1 << 21) | (1 << 22) | (1 << 23) | (1 << 24) | (1 << 25) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29) | (1 << 30);
+                if (flags & ~flags_allowed != 0) return error.UnknownFlags;
+                // Optional nested objects we cannot decode fail closed rather
+                // than silently misaligning the stream.
+                const unsupported: u32 = (1 << 6) | (1 << 9) | (1 << 14) | (1 << 15) | (1 << 17) | (1 << 18);
+                if (flags & unsupported != 0) return error.UnknownFlags;
+                const flags2 = try r.readInt(u32);
+                if (flags2 & ~@as(u32, (1 << 1) | (1 << 2) | (1 << 3) | (1 << 12) | (1 << 15) | (1 << 16) | (1 << 17) | (1 << 19) | (1 << 21)) != 0) return error.UnknownFlags;
+                // usernames/stories_max_id/color/profile_color/emoji_status and
+                // all flags2 string/int payloads are outside the subset.
+                const unsupported2: u32 = (1 << 0) | (1 << 4) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 13) | (1 << 14) | (1 << 18) | (1 << 20) | (1 << 22);
+                if (flags2 & unsupported2 != 0) return error.UnknownFlags;
+                const id = try r.readInt(i64);
+                const access_hash: i64 = if (has(flags, 13)) try r.readInt(i64) else 0;
+                const title = try r.readString(limits.max_string_bytes);
+                try skipChatPhoto(&r, limits);
+                break :blk .{ .channel = .{
+                    .flags = flags,
+                    .flags2 = flags2,
+                    .id = id,
+                    .access_hash = access_hash,
+                    .title = title,
+                    .date = try r.readInt(i32),
+                    .participants_count = if (has(flags, 17)) try r.readInt(i32) else null,
+                } };
             },
             else => return error.UnexpectedConstructor,
         };
@@ -285,6 +358,11 @@ pub const Update = union(enum) {
     read_messages_contents: struct { messages: Vector(i32), pts: i32, pts_count: i32, date: ?i32 },
     user_typing: struct { user_id: i64, top_msg_id: ?i32, action: enum { typing, cancel } },
     user_status: struct { user_id: i64, status: api.UserStatus },
+    new_channel_message: struct { message: Message, pts: i32, pts_count: i32 },
+    edit_channel_message: struct { message: Message, pts: i32, pts_count: i32 },
+    delete_channel_messages: struct { channel_id: i64, messages: Vector(i32), pts: i32, pts_count: i32 },
+    channel_too_long: struct { channel_id: i64, pts: ?i32 },
+    channel: struct { channel_id: i64 },
 
     pub const NewMessage = struct { message: Message, pts: i32, pts_count: i32 };
 
@@ -318,6 +396,16 @@ pub const Update = union(enum) {
                 } } };
             },
             0xe5bdf8de => .{ .user_status = .{ .user_id = try r.readInt(i64), .status = try api.UserStatus.decodePrefix(&r, limits) } },
+            0x62ba04d9 => .{ .new_channel_message = .{ .message = try Message.decodePrefix(&r, limits), .pts = try r.readInt(i32), .pts_count = try r.readInt(i32) } },
+            0x1b3f4df7 => .{ .edit_channel_message = .{ .message = try Message.decodePrefix(&r, limits), .pts = try r.readInt(i32), .pts_count = try r.readInt(i32) } },
+            0xc32d5b12 => .{ .delete_channel_messages = .{ .channel_id = try r.readInt(i64), .messages = try Vector(i32).decodePrefix(&r, limits), .pts = try r.readInt(i32), .pts_count = try r.readInt(i32) } },
+            0x108d941f => blk: {
+                const flags = try r.readInt(u32);
+                if (flags & ~@as(u32, 1) != 0) return error.UnknownFlags;
+                const channel_id = try r.readInt(i64);
+                break :blk .{ .channel_too_long = .{ .channel_id = channel_id, .pts = if (has(flags, 0)) try r.readInt(i32) else null } };
+            },
+            0x635b4c09 => .{ .channel = .{ .channel_id = try r.readInt(i64) } },
             else => return error.UnexpectedConstructor,
         };
         reader.* = r;
