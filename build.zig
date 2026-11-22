@@ -144,4 +144,8 @@ pub fn build(b: *std.Build) void {
     const run_bot_probe = b.addRunArtifact(probe);
     run_bot_probe.addArg("--bot-self");
     b.step("run-bot-self-probe", "Authorize a bot and query its identity on the selected production DC").dependOn(&run_bot_probe.step);
+
+    const media_probe = ctx.addExe("media-probe", "tools/media_probe.zig", mox_imports);
+    const run_media_probe = b.addRunArtifact(media_probe);
+    b.step("run-media-probe", "Upload one document and send it to the authorized user").dependOn(&run_media_probe.step);
 }

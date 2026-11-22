@@ -264,6 +264,16 @@ zig build run-bot-self-probe -Dwith-mox=true -Dwith-auth-probe=true -Doptimize=R
 
 The bot probe has a 15-second deadline and at most 16 incoming packets per authorization/query request, a 4096-byte frame limit, and 16384 bytes of expansion storage. Gzip expansion verifies checksums, limits the total expanded bytes per packet, and allows at most two nested wrappers. It stops on salt/time rejection, DC migration, other RPC errors, unsupported service messages, or a failed send. It does not reconnect or resend. Diagnostics print error names, phase, and numeric RPC error codes only; reply bodies and credentials are not logged. Probe-owned plaintext, copied credentials, and key storage are erased during cleanup. Environment credentials remain controlled by the parent process; close or clear that environment after use.
 
+### Production media upload probe (opt-in)
+
+An explicitly built and invoked probe uploads one deterministic document to the bot's own DC and sends it to `ZMTPROTO_ALLOWED_USER_ID`. It authorizes a fresh bot session, resolves the peer's access hash through `users.getUsers`, validates each part's size before `upload.saveFilePart`, then submits `messages.sendMedia`. Each frame uses a 272 KiB buffer so a 256 KiB part plus its TL overhead fits; the smaller probe and test clients cannot encode a real media part.
+
+```sh
+zig build run-media-probe -Dwith-mox=true -Dwith-auth-probe=true -Doptimize=ReleaseSafe
+```
+
+The target must be a real Telegram user who has already contacted the bot; an unauthorized or unknown ID cannot receive the document. The server's `rpc_result` is the success signal. A reply containing a media message is outside the pinned `updates` text subset, so the probe reports that decode boundary separately and does not treat it as an upload failure. Re-running `importBotAuthorization` repeatedly triggers Telegram's `HTTP 420 FLOOD_WAIT_*`; wait for the server-supplied cooldown between runs.
+
 ## Testing
 
 Run the dependency-free protocol tests with:
