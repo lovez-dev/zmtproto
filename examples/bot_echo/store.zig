@@ -18,7 +18,11 @@ pub const Store = struct {
     wire: [capacity + 48]u8 = undefined,
 
     pub fn init(self: *Store, path: []const u8, credentials: zmt.auth.bot.Credentials) !void {
-        var dir = try std.fs.cwd().makeOpenPath(path, .{});
+        // `iterate = true` keeps the directory fd a real O_RDONLY handle. Without it
+        // Linux opens it with O_PATH, and fsync on an O_PATH fd returns EBADF, which
+        // Zig maps to unreachable. The parent-directory fsync in save requires a
+        // usable fd.
+        var dir = try std.fs.cwd().makeOpenPath(path, .{ .iterate = true });
         errdefer dir.close();
         const lock = dir.createFile("checkpoint.lock", .{ .truncate = false, .read = true, .lock = .exclusive, .lock_nonblocking = true, .mode = 0o600 }) catch |err| {
             if (err == error.WouldBlock) return error.StateInUse;
