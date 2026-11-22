@@ -1,5 +1,6 @@
 //! Atomic application checkpoint: update cursor and copied reply effects move
 //! together. Network ACKs never imply that an update cursor has been committed.
+
 const std = @import("std");
 const zmt = @import("zmtproto");
 const Flow = @import("flow.zig").Flow;

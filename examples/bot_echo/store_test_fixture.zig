@@ -1,4 +1,5 @@
 //! Filesystem-only fixtures shared by checkpoint and caller tests.
+
 const std = @import("std");
 const builtin = @import("builtin");
 

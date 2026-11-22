@@ -1,5 +1,6 @@
 //! One encrypted checkpoint, protected by a stable advisory lock. A save syncs
 //! the replacement file before rename, then its parent directory on POSIX.
+
 const std = @import("std");
 const builtin = @import("builtin");
 const zmt = @import("zmtproto");

@@ -1,4 +1,5 @@
 //! Allocation-free protocol foundations. All decoded slices borrow caller storage.
+
 pub const tl = @import("tl/root.zig");
 pub const transport = @import("transport/root.zig");
 pub const mtproto = @import("mtproto/root.zig");

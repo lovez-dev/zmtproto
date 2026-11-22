@@ -1,5 +1,6 @@
 //! Socket-free private text echo queue. A reply is attempted once; unknown
 //! outcomes stop processing. No access hash from a min User is retained.
+
 const std = @import("std");
 const zmt = @import("zmtproto");
 const api = zmt.api;

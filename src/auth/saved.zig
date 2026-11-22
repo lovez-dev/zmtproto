@@ -1,5 +1,6 @@
 //! Authorization material that may be persisted by a caller. It never contains
 //! a reusable session ID, sequence counter, transport or pending RPC state.
+
 const std = @import("std");
 const handshake = @import("handshake.zig");
 const crypto = @import("../crypto/root.zig");

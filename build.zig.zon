@@ -1,6 +1,6 @@
 .{
     .name = .zmtproto,
-    .version = "0.0.0",
+    .version = "0.1.0",
     .fingerprint = 0xcf51f43d83ebf977,
     .minimum_zig_version = "0.14.1",
     .dependencies = .{
@@ -15,10 +15,8 @@
         "build.zig.zon",
         "src",
         "schema",
-        "docs",
         "tests",
         "examples",
-        "scripts",
         "tools",
         "README.md",
         "LICENSE",

@@ -1,4 +1,5 @@
 //! Deterministic completion-order tests for cancellation and buffer retirement.
+
 const std = @import("std");
 const mox = @import("mox_io");
 const zmt = @import("zmtproto");

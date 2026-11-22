@@ -1,4 +1,5 @@
-//! Private text echo over MTProto. See docs/usage.md for the explicit reply gate.
+//! Private text echo over MTProto. See the README's Bot example section for the explicit reply gate.
+
 const std = @import("std");
 const mox = @import("mox_io");
 const zmt = @import("zmtproto");

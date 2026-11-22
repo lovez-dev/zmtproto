@@ -1,4 +1,5 @@
 //! Offline RPC acceptance through encrypted envelopes and authenticated session state.
+
 const std = @import("std");
 const zmt = @import("zmtproto");
 const encrypted = zmt.mtproto.encrypted;

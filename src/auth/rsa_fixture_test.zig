@@ -1,4 +1,5 @@
 //! Synthetic RSA fixture for the local handshake peer. Never use it outside tests.
+
 const hex = @import("../crypto/test_support.zig").hex;
 
 pub const modulus = hex(

@@ -1,5 +1,6 @@
 //! Single-connection driver. The caller owns the loop and keeps this instance at
 //! a stable address until close returns. Sends serialize; one receive may overlap.
+
 const std = @import("std");
 const mox = @import("mox_io");
 const zmt = @import("zmtproto");

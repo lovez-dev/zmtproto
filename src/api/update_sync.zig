@@ -1,4 +1,5 @@
 //! Global private-message update sequencing and bounded difference codecs.
+
 const std = @import("std");
 const tl = @import("../tl/root.zig");
 const response = @import("response_tl.zig");

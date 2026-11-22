@@ -1,5 +1,6 @@
 //! Handwritten authentication-key exchange subset of Telegram's MTProto schema.
 //! Source: https://core.telegram.org/mtproto/auth_key
+
 const std = @import("std");
 const tl = @import("../tl/root.zig");
 

@@ -1,5 +1,6 @@
 //! Socket-free identity-only Bot authorization. Credentials retain environment
 //! storage; the caller keeps it valid through encoding and clears copies on exit.
+
 const zmt = @import("../root.zig");
 const std = @import("std");
 const api = zmt.api;

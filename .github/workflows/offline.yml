@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022, macos-14]
+        os: [ubuntu-24.04, windows-2022, macos-15]
         optimize: [Debug, ReleaseSafe]
     steps:
       - name: Check out source
@@ -64,32 +64,6 @@ jobs:
       - name: Check owned Zig source formatting
         run: zig fmt --check build.zig build.zig.zon src tests tools examples --exclude src/api/generated.zig
 
-  powershell-syntax:
-    name: PowerShell syntax
-    runs-on: windows-2022
-    timeout-minutes: 5
-    steps:
-      - name: Check out source
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - name: Parse launcher without executing it
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $tokens = $null
-          $parseErrors = $null
-          $scriptPath = Join-Path (Get-Location) 'scripts/run-bot.ps1'
-          $null = [System.Management.Automation.Language.Parser]::ParseFile(
-              $scriptPath, [ref]$tokens, [ref]$parseErrors)
-          if ($parseErrors.Count -gt 0) {
-              foreach ($parseError in $parseErrors) {
-                  Write-Host ('PowerShell syntax error at line {0}: {1}' -f
-                      $parseError.Extent.StartLineNumber, $parseError.Message)
-              }
-              exit 1
-          }
-
   mox:
     name: Mox (${{ matrix.os }}, ReleaseSafe)
     if: github.event_name == 'workflow_dispatch' && inputs.with_mox
@@ -98,7 +72,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022, macos-14]
+        os: [ubuntu-24.04, windows-2022, macos-15]
     steps:
       - name: Check out source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -111,8 +85,6 @@ jobs:
           use-cache: false
       - name: Show compiler version
         run: zig version
-      - name: Check Python 3 lifecycle interpreter
-        run: ${{ matrix.os == 'windows-2022' && 'python' || 'python3' }} -c "import sys; assert sys.version_info.major == 3, sys.version"
       - name: Run core and native loopback tests
         timeout-minutes: 20
         run: zig build test -Dwith-mox=true -Doptimize=ReleaseSafe

@@ -1,4 +1,5 @@
 //! Authenticated payload decoding with caller-provided decompression storage.
+
 const std = @import("std");
 const tl = @import("../tl/root.zig");
 const service = @import("service.zig");

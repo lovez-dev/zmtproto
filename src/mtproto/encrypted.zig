@@ -1,4 +1,5 @@
 //! MTProto 2.0 authenticated encrypted envelopes.
+
 const std = @import("std");
 const crypto = @import("../crypto/root.zig");
 const message_ids = @import("message_id.zig");

@@ -1,6 +1,6 @@
 const std = @import("std");
 const zmt = @import("zmtproto");
-const bot = @import("probe_bot.zig");
+const bot = zmt.auth.bot;
 
 const credentials: bot.Credentials = .{
     .api_id = 42,

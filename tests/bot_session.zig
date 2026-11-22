@@ -1,6 +1,6 @@
 const std = @import("std");
 const zmt = @import("zmtproto");
-const Flow = @import("bot_probe_flow").Flow;
+const Flow = zmt.auth.bot.Flow;
 
 const auth_result = [_]u8{
     0xd4, 0xc0, 0xa2, 0x2e, 0,  0,    0, 0,
@@ -25,7 +25,7 @@ test "bot initialization, authorization and self query cross encrypted RPC bound
     defer std.crypto.secureZero(u8, &plaintext);
     var scratch: [1]zmt.mtproto.client_session.Event = undefined;
     var output: [1]zmt.mtproto.rpc_session.Event = undefined;
-    const credentials: @import("bot_probe_flow").Credentials = .{ .api_id = 42, .api_hash = "synthetic", .bot_token = "42:synthetic" };
+    const credentials: zmt.auth.bot.Credentials = .{ .api_id = 42, .api_hash = "synthetic", .bot_token = "42:synthetic" };
 
     for ([_][]const u8{ &auth_result, &self_result }, 0..) |result, index| {
         var writer: zmt.tl.Writer = .{ .output = &storage };

@@ -1,4 +1,5 @@
 //! Bounded frame accumulation for raw TCP receives; no allocation or socket state.
+
 const std = @import("std");
 const abridged = @import("abridged.zig");
 const intermediate = @import("intermediate.zig");

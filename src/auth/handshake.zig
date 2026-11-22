@@ -1,4 +1,5 @@
 //! Transport-independent client handshake for a permanent MTProto authorization key.
+
 const std = @import("std");
 const tl = @import("tl.zig");
 const crypto = @import("../crypto/root.zig");

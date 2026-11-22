@@ -1,6 +1,7 @@
 //! Independent reference values computed using Python hashlib, pow, and
 //! cryptography's AES-ECB primitive, following the official Telegram formulas.
 //! Test data is synthetic and contains no Telegram keys or credentials.
+
 const std = @import("std");
 const testing = std.testing;
 const hex = @import("test_support.zig").hex;

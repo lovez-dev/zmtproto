@@ -1,4 +1,5 @@
 //! Allocation-free session bookkeeping. Encryption, entropy and I/O belong to the caller.
+
 const std = @import("std");
 const ids = @import("message_id.zig");
 const session = @import("session.zig");

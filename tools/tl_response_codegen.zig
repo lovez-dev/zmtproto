@@ -1,4 +1,5 @@
 //! Emits borrowed decoders for the response families in the pinned API subset.
+
 const std = @import("std");
 const Writer = std.ArrayList(u8).Writer;
 const eql = std.mem.eql;

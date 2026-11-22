@@ -1,6 +1,7 @@
 //! Fixed-capacity, allocation-free tracker for client RPC requests.
 //! Successful results are borrowed opaque TL object bytes; this module does not
 //! decode results, decompress gzip-packed objects, retry, or depend on transport.
+
 const tl = @import("../tl/root.zig");
 
 /// Maximum TL byte length of a successful rpc_result payload by default.
