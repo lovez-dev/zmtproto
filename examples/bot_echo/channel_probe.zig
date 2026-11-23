@@ -214,7 +214,7 @@ pub fn main() !void {
                                 return error.StateRejected;
                             },
                         };
-                        state = try zmt.api.messages.State.decode(bytes);
+                        state = try zmt.api.messages.State.decode(bytes, .{});
                         std.debug.print("Subscribed at pts {d}, seq {d}, date {d}.\n", .{ state.?.pts, state.?.seq, state.?.date });
                     } else if (diff_request != null and result.request_message_id == diff_request.?) {
                         const bytes = switch (response.completed) {

@@ -9,10 +9,6 @@ const rpc = @import("../mtproto/rpc.zig");
 pub const Error = response.Error || error{ InvalidDc, MigrationNotPermitted };
 const Limits = response.Limits;
 
-fn has(flags: u32, comptime bit: u5) bool {
-    return flags & (@as(u32, 1) << bit) != 0;
-}
-
 /// A DC option as reported by `help.getConfig`. `secret` is present only for
 /// MTProxy endpoints, which this subset does not support.
 pub const DcOption = struct {
@@ -25,19 +21,16 @@ pub const DcOption = struct {
 
     pub fn decodePrefix(reader: *tl.Reader, limits: Limits) Error!DcOption {
         var r = reader.*;
-        if (try r.readInt(u32) != api.constructor_ids.dcOption) return error.UnexpectedConstructor;
-        const flags = try r.readInt(u32);
-        if (flags & ~@as(u32, 0x45f) != 0) return error.UnknownFlags;
-        // MTProxy secrets, TCPO-only and this-port-only endpoints stay out of
-        // this plain-TCP subset; refuse instead of silently ignoring them.
-        if (has(flags, 2) or has(flags, 5) or has(flags, 10)) return error.UnknownFlags;
+        const decoded = try api.full.DcOption.decodePrefix(&r, limits);
+        // Plain TCP connections do not support MTProxy-only endpoints.
+        if (decoded.tcpo_only or decoded.this_port_only or decoded.secret != null) return error.UnknownFlags;
         const value: DcOption = .{
-            .id = try r.readInt(i32),
-            .ip_address = try r.readString(limits.max_string_bytes),
-            .port = try r.readInt(i32),
-            .static = has(flags, 4),
-            .media_only = has(flags, 1),
-            .cdn = has(flags, 3),
+            .id = decoded.id,
+            .ip_address = decoded.ip_address,
+            .port = decoded.port,
+            .static = decoded.static,
+            .media_only = decoded.media_only,
+            .cdn = decoded.cdn,
         };
         if (value.id < 1 or value.id > 5) return error.InvalidDc;
         if (value.port <= 0 or value.port > 65535) return error.InvalidDc;
@@ -82,13 +75,8 @@ pub const ExportedAuthorization = struct {
     bytes: []const u8,
 
     pub fn decode(body: []const u8, limits: Limits) Error!ExportedAuthorization {
-        var r: tl.Reader = .{ .input = body };
-        if (try r.readInt(u32) != api.constructor_ids.@"auth.exportedAuthorization") return error.UnexpectedConstructor;
-        const value: ExportedAuthorization = .{
-            .id = try r.readInt(i64),
-            .bytes = try r.readBytes(limits.max_blob_bytes),
-        };
-        try r.finish();
+        const decoded = try api.full.AuthExportedAuthorization.decode(body, limits);
+        const value: ExportedAuthorization = .{ .id = decoded.id, .bytes = decoded.bytes };
         if (value.id == 0 or value.bytes.len == 0) return error.InvalidDc;
         return value;
     }
@@ -100,8 +88,7 @@ pub const ExportAuthorization = struct {
 
     pub fn encode(self: ExportAuthorization, writer: *tl.Writer) Error!void {
         if (self.dc_id < 1 or self.dc_id > 5) return error.InvalidDc;
-        try writer.writeInt(u32, api.constructor_ids.@"auth.exportAuthorization");
-        try writer.writeInt(i32, self.dc_id);
+        try (api.full.AuthExportAuthorization{ .dc_id = self.dc_id }).encode(writer);
     }
 };
 
@@ -113,9 +100,7 @@ pub const ImportAuthorization = struct {
     pub fn encode(self: ImportAuthorization, writer: *tl.Writer) Error!void {
         if (self.id == 0 or self.bytes.len == 0) return error.InvalidDc;
         if (self.bytes.len > 4096) return error.LengthLimit;
-        try writer.writeInt(u32, api.constructor_ids.@"auth.importAuthorization");
-        try writer.writeInt(i64, self.id);
-        try writer.writeBytes(self.bytes);
+        try (api.full.AuthImportAuthorization{ .id = self.id, .bytes = self.bytes }).encode(writer);
     }
 };
 

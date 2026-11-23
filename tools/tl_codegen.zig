@@ -171,7 +171,11 @@ fn generate(allocator: Allocator, schema: []const u8) ![]u8 {
     const pfs_schema = try cwd.readFileAlloc(scratch, "schema/pfs.tl", max_schema_bytes);
     try @import("tl_schema.zig").emitCatalog(scratch, out.writer(), full_schema, pfs_schema);
     try @import("tl_full_codegen.zig").emit(scratch, out.writer(), full_schema, pfs_schema);
-    return allocator.dupe(u8, out.items);
+    const source = try scratch.dupeZ(u8, out.items);
+    var tree = try std.zig.Ast.parse(scratch, source, .zig);
+    defer tree.deinit(scratch);
+    if (tree.errors.len != 0) return error.InvalidGeneratedSource;
+    return tree.render(allocator);
 }
 
 pub fn main() !void {

@@ -17,15 +17,16 @@ pub const GetDifference = struct {
     state: State,
     pts_limit: i32 = 8,
 
-    pub fn encode(self: GetDifference, writer: *tl.Writer) tl.Error!void {
+    pub fn encode(self: GetDifference, writer: *tl.Writer) response.Error!void {
         validate(self.state) catch return error.InvalidLength;
         if (self.pts_limit <= 0 or self.pts_limit > 1024) return error.LengthLimit;
-        try writer.writeInt(u32, api.constructor_ids.@"updates.getDifference");
-        try writer.writeInt(u32, 2);
-        try writer.writeInt(i32, self.state.pts);
-        try writer.writeInt(i32, self.pts_limit);
-        try writer.writeInt(i32, self.state.date);
-        try writer.writeInt(i32, self.state.qts);
+        try (api.full.UpdatesGetDifference{
+            .flags = 2,
+            .pts = self.state.pts,
+            .pts_limit = self.pts_limit,
+            .date = self.state.date,
+            .qts = self.state.qts,
+        }).encode(writer);
     }
 };
 
@@ -50,31 +51,39 @@ pub const Difference = union(enum) {
         state: State,
     };
 
-    pub fn decode(body: []const u8, limits: response.Limits) Error!Difference {
-        var r: tl.Reader = .{ .input = body };
-        const value: Difference = switch (try r.readInt(u32)) {
-            api.constructor_ids.@"updates.differenceEmpty" => .{ .empty = .{ .date = try r.readInt(i32), .seq = try r.readInt(i32) } },
-            api.constructor_ids.@"updates.differenceTooLong" => .{ .too_long = try r.readInt(i32) },
-            api.constructor_ids.@"updates.difference", api.constructor_ids.@"updates.differenceSlice" => |tag| blk: {
-                const page: Page = .{
-                    .new_messages = try Vector(api.updates.Message).decodePrefix(&r, limits),
-                    .new_encrypted_messages = try Vector(EncryptedMessage).decodePrefix(&r, limits),
-                    .other_updates = try Vector(api.updates.Update).decodePrefix(&r, limits),
-                    .chats = try Vector(api.updates.Chat).decodePrefix(&r, limits),
-                    .users = try Vector(api.User).decodePrefix(&r, limits),
-                    .state = try State.decodePrefix(&r),
-                };
-                try validate(page.state);
-                break :blk if (tag == api.constructor_ids.@"updates.difference") .{ .complete = page } else .{ .slice = page };
-            },
-            else => return error.UnexpectedConstructor,
+    fn pageFromTl(page: anytype, state: State) Error!Page {
+        try validate(state);
+        return .{
+            .new_messages = try Vector(api.updates.Message).fromBytes(page.new_messages.bytes, page.new_messages.count, page.new_messages.limits),
+            .new_encrypted_messages = try Vector(EncryptedMessage).fromBytes(page.new_encrypted_messages.bytes, page.new_encrypted_messages.count, page.new_encrypted_messages.limits),
+            .other_updates = try Vector(api.updates.Update).fromBytes(page.other_updates.bytes, page.other_updates.count, page.other_updates.limits),
+            .chats = try Vector(api.updates.Chat).fromBytes(page.chats.bytes, page.chats.count, page.chats.limits),
+            .users = try Vector(api.User).fromBytes(page.users.bytes, page.users.count, page.users.limits),
+            .state = state,
         };
-        try r.finish();
+    }
+
+    pub fn decode(body: []const u8, limits: response.Limits) Error!Difference {
+        var reader: tl.Reader = .{ .input = body };
+        const value = try decodePrefix(&reader, limits);
+        try reader.finish();
+        return value;
+    }
+
+    pub fn decodePrefix(reader: *tl.Reader, limits: response.Limits) Error!Difference {
+        var next = reader.*;
+        const value: Difference = switch (try api.full.UpdatesDifference.decodePrefix(&next, limits)) {
+            .differenceEmpty => |state| .{ .empty = .{ .date = state.date, .seq = state.seq } },
+            .differenceTooLong => |page| .{ .too_long = page.pts },
+            .difference => |page| .{ .complete = try pageFromTl(page, page.state) },
+            .differenceSlice => |page| .{ .slice = try pageFromTl(page, page.intermediate_state) },
+        };
         switch (value) {
             .empty => |state| if (state.date <= 0 or state.seq < 0) return error.InvalidUpdateState,
             .too_long => |pts| if (pts < 0) return error.InvalidUpdateState,
             else => {},
         }
+        reader.* = next;
         return value;
     }
 };
@@ -157,7 +166,12 @@ test "difference request wire encoding and empty/sliced responses are bounded" {
     for ([_]i32{ 11, 2, 1001, 4, 0 }) |item| try w.writeInt(i32, item);
     const bytes = try w.written();
     try std.testing.expectEqual(@as(i32, 11), (try Difference.decode(bytes, .{})).slice.state.pts);
-    for (0..bytes.len) |end| try std.testing.expectError(error.EndOfInput, Difference.decode(bytes[0..end], .{}));
+    for (0..bytes.len) |end| {
+        try std.testing.expectError(error.EndOfInput, Difference.decode(bytes[0..end], .{}));
+        var reader: tl.Reader = .{ .input = bytes[0..end] };
+        try std.testing.expectError(error.EndOfInput, Difference.decodePrefix(&reader, .{}));
+        try std.testing.expectEqual(@as(usize, 0), reader.position);
+    }
     try std.testing.expectEqual(@as(i32, 4), (try Difference.decode(&.{ 0x38, 0xa1, 0x75, 0x5d, 0xe8, 3, 0, 0, 4, 0, 0, 0 }, .{})).empty.seq);
     try std.testing.expectEqual(@as(i32, 99), (try Difference.decode(&.{ 0x6d, 0x8f, 0xfe, 0x4a, 99, 0, 0, 0 }, .{})).too_long);
 }

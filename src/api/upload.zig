@@ -6,7 +6,7 @@ const tl = @import("../tl/root.zig");
 const api = @import("generated.zig");
 const response = @import("response_tl.zig");
 const messages = @import("messages.zig");
-pub const Error = tl.Error;
+pub const Error = response.Error;
 const Limits = response.Limits;
 const Vector = response.Vector;
 
@@ -61,10 +61,7 @@ pub const SaveFilePart = struct {
     pub fn encode(self: SaveFilePart, writer: *tl.Writer) Error!void {
         if (self.file_id == 0 or self.file_part < 0) return error.InvalidLength;
         if (self.bytes.len == 0 or self.bytes.len > max_part_bytes) return error.LengthLimit;
-        try writer.writeInt(u32, api.constructor_ids.@"upload.saveFilePart");
-        try writer.writeInt(i64, self.file_id);
-        try writer.writeInt(i32, self.file_part);
-        try writer.writeBytes(self.bytes);
+        try (api.full.UploadSaveFilePart{ .file_id = self.file_id, .file_part = self.file_part, .bytes = self.bytes }).encode(writer);
     }
 };
 
@@ -81,11 +78,7 @@ pub const SaveBigFilePart = struct {
         if (self.file_part >= self.file_total_parts) return error.InvalidLength;
         if (self.file_total_parts > max_parts) return error.LengthLimit;
         if (self.bytes.len == 0 or self.bytes.len > max_part_bytes) return error.LengthLimit;
-        try writer.writeInt(u32, api.constructor_ids.@"upload.saveBigFilePart");
-        try writer.writeInt(i64, self.file_id);
-        try writer.writeInt(i32, self.file_part);
-        try writer.writeInt(i32, self.file_total_parts);
-        try writer.writeBytes(self.bytes);
+        try (api.full.UploadSaveBigFilePart{ .file_id = self.file_id, .file_part = self.file_part, .file_total_parts = self.file_total_parts, .bytes = self.bytes }).encode(writer);
     }
 };
 
@@ -103,11 +96,13 @@ pub const GetFile = struct {
         if (self.offset < 0 or @rem(self.offset, 1024) != 0) return error.InvalidLength;
         if (self.limit <= 0 or self.limit > max_chunk or @rem(self.limit, 1024) != 0) return error.LengthLimit;
         if (@divTrunc(self.offset, max_chunk) != @divTrunc(self.offset + self.limit - 1, max_chunk)) return error.InvalidLength;
-        try writer.writeInt(u32, api.constructor_ids.@"upload.getFile");
-        try writer.writeInt(u32, if (self.precise) 1 else 0);
-        try self.location.encode(writer);
-        try writer.writeInt(i64, self.offset);
-        try writer.writeInt(i32, self.limit);
+        try (api.full.UploadGetFile{
+            .flags = if (self.precise) 1 else 0,
+            .precise = self.precise,
+            .location = self.location.toTl(),
+            .offset = self.offset,
+            .limit = self.limit,
+        }).encode(writer);
     }
 };
 
@@ -117,23 +112,15 @@ pub const Location = union(enum) {
     /// For documents already stored on a DC.
     document: struct { id: i64, access_hash: i64, file_reference: []const u8, thumb_size: []const u8 },
 
+    pub fn toTl(self: Location) api.full.InputFileLocation {
+        return switch (self) {
+            .file => |value| .{ .inputFileLocation = .{ .volume_id = value.volume_id, .local_id = value.local_id, .secret = value.secret, .file_reference = value.file_reference } },
+            .document => |value| .{ .inputDocumentFileLocation = .{ .id = value.id, .access_hash = value.access_hash, .file_reference = value.file_reference, .thumb_size = value.thumb_size } },
+        };
+    }
+
     pub fn encode(self: Location, writer: *tl.Writer) Error!void {
-        switch (self) {
-            .file => |value| {
-                try writer.writeInt(u32, api.constructor_ids.inputFileLocation);
-                try writer.writeInt(i64, value.volume_id);
-                try writer.writeInt(i32, value.local_id);
-                try writer.writeInt(i64, value.secret);
-                try writer.writeBytes(value.file_reference);
-            },
-            .document => |value| {
-                try writer.writeInt(u32, api.constructor_ids.inputDocumentFileLocation);
-                try writer.writeInt(i64, value.id);
-                try writer.writeInt(i64, value.access_hash);
-                try writer.writeBytes(value.file_reference);
-                try writer.writeString(value.thumb_size);
-            },
-        }
+        try self.toTl().encode(writer);
     }
 };
 
@@ -141,24 +128,21 @@ pub const InputFile = union(enum) {
     small: struct { id: i64, parts: i32, name: []const u8, md5_checksum: []const u8 },
     big: struct { id: i64, parts: i32, name: []const u8 },
 
-    pub fn encode(self: InputFile, writer: *tl.Writer) Error!void {
-        switch (self) {
-            .small => |value| {
+    pub fn toTl(self: InputFile) Error!api.full.InputFile {
+        return switch (self) {
+            .small => |value| blk: {
                 if (value.id == 0 or value.parts <= 0) return error.InvalidLength;
-                try writer.writeInt(u32, api.constructor_ids.inputFile);
-                try writer.writeInt(i64, value.id);
-                try writer.writeInt(i32, value.parts);
-                try writer.writeString(value.name);
-                try writer.writeString(value.md5_checksum);
+                break :blk .{ .inputFile = .{ .id = value.id, .parts = value.parts, .name = value.name, .md5_checksum = value.md5_checksum } };
             },
-            .big => |value| {
+            .big => |value| blk: {
                 if (value.id >= 0 or value.parts <= 0 or value.parts > max_parts) return error.InvalidLength;
-                try writer.writeInt(u32, api.constructor_ids.inputFileBig);
-                try writer.writeInt(i64, value.id);
-                try writer.writeInt(i32, value.parts);
-                try writer.writeString(value.name);
+                break :blk .{ .inputFileBig = .{ .id = value.id, .parts = value.parts, .name = value.name } };
             },
-        }
+        };
+    }
+
+    pub fn encode(self: InputFile, writer: *tl.Writer) Error!void {
+        try (try self.toTl()).encode(writer);
     }
 };
 
@@ -171,25 +155,29 @@ pub const UploadedDocument = struct {
     height: ?i32 = null,
     force_file: bool = false,
 
-    /// Text-only subset: thumbnails, stickers, covers and TTL are omitted.
-    pub fn encode(self: UploadedDocument, writer: *tl.Writer) Error!void {
+    /// Borrows the supplied attribute storage until the returned value is encoded.
+    pub fn toTl(self: UploadedDocument, storage: *[2]api.full.DocumentAttribute) Error!api.full.InputMedia {
         if (self.mime_type.len == 0 or self.file_name.len == 0) return error.InvalidLength;
         if ((self.width == null) != (self.height == null)) return error.InvalidLength;
-        const has_size = self.width != null;
-        const attributes: u32 = if (has_size) 2 else 1;
-        const flags: u32 = (if (self.force_file) @as(u32, 16) else 0);
-        try writer.writeInt(u32, 0x37c9330);
-        try writer.writeInt(u32, flags);
-        try self.file.encode(writer);
-        try writer.writeString(self.mime_type);
-        try writer.writeVectorHeader(attributes);
-        if (has_size) {
-            try writer.writeInt(u32, api.constructor_ids.documentAttributeImageSize);
-            try writer.writeInt(i32, self.width.?);
-            try writer.writeInt(i32, self.height.?);
+        var count: usize = 0;
+        if (self.width) |width| {
+            storage[count] = .{ .documentAttributeImageSize = .{ .w = width, .h = self.height.? } };
+            count += 1;
         }
-        try writer.writeInt(u32, api.constructor_ids.documentAttributeFilename);
-        try writer.writeString(self.file_name);
+        storage[count] = .{ .documentAttributeFilename = .{ .file_name = self.file_name } };
+        count += 1;
+        return .{ .inputMediaUploadedDocument = .{
+            .flags = if (self.force_file) 16 else 0,
+            .force_file = self.force_file,
+            .file = try self.file.toTl(),
+            .mime_type = self.mime_type,
+            .attributes = try Vector(api.full.DocumentAttribute).fromSlice(storage[0..count], .{}),
+        } };
+    }
+
+    pub fn encode(self: UploadedDocument, writer: *tl.Writer) Error!void {
+        var attributes: [2]api.full.DocumentAttribute = undefined;
+        try (try self.toTl(&attributes)).encode(writer);
     }
 };
 
@@ -199,10 +187,8 @@ pub const UploadMedia = struct {
     media: UploadedDocument,
 
     pub fn encode(self: UploadMedia, writer: *tl.Writer) Error!void {
-        try writer.writeInt(u32, api.constructor_ids.@"messages.uploadMedia");
-        try writer.writeInt(u32, 0);
-        try self.peer.encode(writer);
-        try self.media.encode(writer);
+        var attributes: [2]api.full.DocumentAttribute = undefined;
+        try (api.full.MessagesUploadMedia{ .flags = 0, .peer = self.peer.toTl(), .media = try self.media.toTl(&attributes) }).encode(writer);
     }
 };
 
@@ -218,13 +204,15 @@ pub const SendMedia = struct {
     pub fn encode(self: SendMedia, writer: *tl.Writer) Error!void {
         if (self.random_id == 0) return error.InvalidLength;
         if (self.message.len > 16384) return error.LengthLimit;
-        const flags: u32 = if (self.silent) 32 else 0;
-        try writer.writeInt(u32, 0x330e77f);
-        try writer.writeInt(u32, flags);
-        try self.peer.encode(writer);
-        try self.media.encode(writer);
-        try writer.writeString(self.message);
-        try writer.writeInt(i64, self.random_id);
+        var attributes: [2]api.full.DocumentAttribute = undefined;
+        try (api.full.MessagesSendMedia{
+            .flags = if (self.silent) 32 else 0,
+            .silent = self.silent,
+            .peer = self.peer.toTl(),
+            .media = try self.media.toTl(&attributes),
+            .message = self.message,
+            .random_id = self.random_id,
+        }).encode(writer);
     }
 };
 
@@ -234,26 +222,10 @@ pub const UploadFile = union(enum) {
     cdn_redirect: struct { dc_id: i32 },
 
     pub fn decode(body: []const u8, limits: Limits) Error!UploadFile {
-        var r: tl.Reader = .{ .input = body };
-        const value: UploadFile = switch (try r.readInt(u32)) {
-            0x96a18d5 => blk: {
-                if (try r.readInt(u32) != api.constructor_ids.@"storage.fileUnknown") return error.UnexpectedConstructor; // storage.fileUnknown
-                const mtime = try r.readInt(i32);
-                break :blk .{ .file = .{ .mtime = mtime, .bytes = try r.readBytes(limits.max_blob_bytes) } };
-            },
-            api.constructor_ids.@"upload.fileCdnRedirect" => blk: {
-                const dc_id = try r.readInt(i32);
-                // CDN file tokens and keys are outside this subset; the caller
-                // must handle the redirect at a higher layer.
-                _ = try r.readBytes(limits.max_blob_bytes); // file_token
-                _ = try r.readBytes(limits.max_blob_bytes); // encryption_key
-                _ = try r.readBytes(limits.max_blob_bytes); // encryption_iv
-                break :blk .{ .cdn_redirect = .{ .dc_id = dc_id } };
-            },
-            else => return error.UnexpectedConstructor,
+        return switch (try api.full.UploadFile.decode(body, limits)) {
+            .file => |file| .{ .file = .{ .mtime = file.mtime, .bytes = file.bytes } },
+            .fileCdnRedirect => |redirect| .{ .cdn_redirect = .{ .dc_id = redirect.dc_id } },
         };
-        try r.finish();
-        return value;
     }
 };
 
@@ -316,4 +288,66 @@ test "upload.file decodes inline bytes and refuses unknown constructors" {
     try std.testing.expectEqual(@as(i32, 1000), value.file.mtime);
     try std.testing.expectEqualStrings("hi", value.file.bytes);
     try std.testing.expectError(error.UnexpectedConstructor, UploadFile.decode(&.{ 1, 2, 3, 4 }, .{}));
+}
+
+test "media sends use generated document attributes and retain silent captions" {
+    const request: SendMedia = .{
+        .peer = .self,
+        .media = .{
+            .file = .{ .small = .{ .id = 7, .parts = 1, .name = "sample.txt", .md5_checksum = "" } },
+            .mime_type = "text/plain",
+            .file_name = "sample.txt",
+            .width = 32,
+            .height = 16,
+            .force_file = true,
+        },
+        .message = "sample caption",
+        .random_id = 11,
+        .silent = true,
+    };
+    var bytes: [512]u8 = undefined;
+    var writer: tl.Writer = .{ .output = &bytes };
+    try request.encode(&writer);
+    const decoded = try api.full.MessagesSendMedia.decode(try writer.written(), .{});
+    try std.testing.expect(decoded.silent);
+    try std.testing.expectEqualStrings(request.message, decoded.message);
+    const document = decoded.media.inputMediaUploadedDocument;
+    try std.testing.expect(document.force_file);
+    var iterator = document.attributes.iterator();
+    const size = (try iterator.next()).?.documentAttributeImageSize;
+    try std.testing.expectEqual(@as(i32, 32), size.w);
+    try std.testing.expectEqual(@as(i32, 16), size.h);
+    try std.testing.expectEqualStrings("sample.txt", (try iterator.next()).?.documentAttributeFilename.file_name);
+    try std.testing.expect((try iterator.next()) == null);
+}
+
+test "file-part encoding permits binary payloads above the default response limit" {
+    const part: [8192]u8 = @splat(0xab);
+    var bytes: [8224]u8 = undefined;
+    var writer: tl.Writer = .{ .output = &bytes };
+    const request: SaveFilePart = .{ .file_id = 7, .file_part = 0, .bytes = &part };
+    try request.encode(&writer);
+    const decoded = try api.full.UploadSaveFilePart.decode(try writer.written(), .{ .max_blob_bytes = part.len });
+    try std.testing.expectEqualSlices(u8, &part, decoded.bytes);
+    var short: [16]u8 = undefined;
+    var limited: tl.Writer = .{ .output = &short };
+    try std.testing.expectError(error.NoSpace, request.encode(&limited));
+    try std.testing.expectEqual(@as(usize, 0), limited.position);
+}
+
+test "CDN redirect responses validate the mandatory file-hash vector" {
+    const hashes = try Vector(api.full.FileHash).fromSlice(&.{}, .{});
+    const file: api.full.UploadFile = .{ .fileCdnRedirect = .{
+        .dc_id = 2,
+        .file_token = "sample",
+        .encryption_key = "",
+        .encryption_iv = "",
+        .file_hashes = hashes,
+    } };
+    var bytes: [128]u8 = undefined;
+    var writer: tl.Writer = .{ .output = &bytes };
+    try file.encode(&writer);
+    const body = try writer.written();
+    try std.testing.expectEqual(@as(i32, 2), (try UploadFile.decode(body, .{})).cdn_redirect.dc_id);
+    try std.testing.expectError(error.EndOfInput, UploadFile.decode(body[0 .. body.len - 4], .{}));
 }

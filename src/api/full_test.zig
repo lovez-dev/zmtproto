@@ -2,22 +2,6 @@ const std = @import("std");
 const api = @import("generated.zig");
 const tl = @import("../tl/root.zig");
 
-fn isHelper(comptime name: []const u8) bool {
-    return std.mem.eql(u8, name, "readValue") or std.mem.eql(u8, name, "writeValue");
-}
-test "all full-schema decoders reject truncated constructor IDs" {
-    @setEvalBranchQuota(1000000);
-    inline for (@typeInfo(api.full).@"struct".decls) |declaration| {
-        if (comptime isHelper(declaration.name)) continue;
-        const T = @field(api.full, declaration.name);
-        try std.testing.expectError(error.EndOfInput, T.decode("", .{}));
-        var bytes: [1]u8 = undefined;
-        var writer: tl.Writer = .{ .output = &bytes };
-        const candidate: ?T = T.decode("", .{}) catch null;
-        if (candidate) |value| try value.encode(&writer);
-    }
-}
-
 test "full user decoder preserves empty user ID" {
     const body = [_]u8{ 0x7a, 0x4b, 0xbc, 0xd3, 42, 0, 0, 0, 0, 0, 0, 0 };
     const value = try api.full.User.decode(&body, .{});
@@ -70,4 +54,48 @@ test "recursive object depth and vector limits remain bounded" {
     try std.testing.expectEqual(@as(i64, 42), (try (try iterator.next()).?.value()).userEmpty.id);
     try std.testing.expect((try iterator.next()) == null);
     try std.testing.expectError(error.LengthLimit, V.decode(&vector_body, .{ .max_vector_items = 0 }));
+}
+
+test "direct nested objects enforce depth without advancing a failed reader" {
+    var bytes: [64]u8 = undefined;
+    var writer: tl.Writer = .{ .output = &bytes };
+    try (api.full.MessagesReadHistory{ .peer = .{ .inputPeerSelf = .{} }, .max_id = 42 }).encode(&writer);
+    var reader: tl.Reader = .{ .input = try writer.written() };
+    try std.testing.expectError(error.DepthLimit, api.full.MessagesReadHistory.decodePrefix(&reader, .{ .max_depth = 0 }));
+    try std.testing.expectEqual(@as(usize, 0), reader.position);
+    const value = try api.full.MessagesReadHistory.decodePrefix(&reader, .{ .max_depth = 1 });
+    try std.testing.expect(value.peer == .inputPeerSelf);
+    try std.testing.expectEqual(@as(i32, 42), value.max_id);
+}
+
+test "typed boxed and bare vectors encode without allocations and roll back on failure" {
+    const response = @import("response_tl.zig");
+    const items = [_]i32{ 7, 11 };
+    inline for (.{ true, false }) |boxed| {
+        const V = if (boxed) response.Vector(i32) else response.BareVector(i32);
+        const vector = try V.fromSlice(&items, .{});
+        var bytes: [32]u8 = undefined;
+        var writer: tl.Writer = .{ .output = &bytes };
+        try vector.encode(&writer);
+        const decoded = try V.decode(try writer.written(), .{});
+        var iterator = decoded.iterator();
+        for (items) |item| try std.testing.expectEqual(item, (try iterator.next()).?);
+        try std.testing.expect((try iterator.next()) == null);
+        var short: [4]u8 = undefined;
+        var limited: tl.Writer = .{ .output = &short };
+        try std.testing.expectError(error.NoSpace, vector.encode(&limited));
+        try std.testing.expectEqual(@as(usize, 0), limited.position);
+        try std.testing.expectError(error.LengthLimit, V.fromSlice(&items, .{ .max_vector_items = 1 }));
+        try std.testing.expectError(error.TrailingData, V.fromBytes(&.{ 7, 0, 0, 0, 8 }, 1, .{}));
+    }
+}
+
+test "recursive typed vectors cannot exhaust the encoder stack" {
+    const response = @import("response_tl.zig");
+    var items: [1]api.full.RichText = undefined;
+    items[0] = .{ .textConcat = .{ .texts = try response.Vector(api.full.RichText).fromSlice(&items, .{ .max_depth = 4 }) } };
+    var bytes: [128]u8 = undefined;
+    var writer: tl.Writer = .{ .output = &bytes };
+    try std.testing.expectError(error.DepthLimit, items[0].encodeWithLimits(&writer, .{ .max_depth = 4 }));
+    try std.testing.expectEqual(@as(usize, 0), writer.position);
 }

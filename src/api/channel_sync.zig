@@ -13,9 +13,6 @@ pub const Chat = updates.Chat;
 pub const Message = updates.Message;
 pub const Update = updates.Update;
 pub const Limits = response.Limits;
-fn has(flags: u32, comptime bit: u5) bool {
-    return flags & (@as(u32, 1) << bit) != 0;
-}
 
 /// A channel reference. The access hash is required for private channels and
 /// for requesting a difference; broadcast channels may expose it publicly.
@@ -23,77 +20,58 @@ pub const InputChannel = union(enum) {
     empty,
     channel: struct { channel_id: i64, access_hash: i64 },
 
-    pub fn encode(self: InputChannel, writer: *tl.Writer) tl.Error!void {
-        switch (self) {
-            .empty => try writer.writeInt(u32, api.constructor_ids.inputChannelEmpty),
-            .channel => |value| {
-                try writer.writeInt(u32, api.constructor_ids.inputChannel);
-                try writer.writeInt(i64, value.channel_id);
-                try writer.writeInt(i64, value.access_hash);
-            },
-        }
+    pub fn toTl(self: InputChannel) api.full.InputChannel {
+        return switch (self) {
+            .empty => .{ .inputChannelEmpty = .{} },
+            .channel => |value| .{ .inputChannel = .{ .channel_id = value.channel_id, .access_hash = value.access_hash } },
+        };
+    }
+
+    pub fn encode(self: InputChannel, writer: *tl.Writer) response.Error!void {
+        try self.toTl().encode(writer);
     }
 };
 
-pub const MessageRange = struct { min_id: i32, max_id: i32 };
+pub const MessageRange = api.full.MessageRange;
+pub const Ranges = Vector(MessageRange);
 
-/// Channel-message filter. `empty` requests every message; `range` restricts
-/// the difference to the inclusive ID ranges (newest-first paging uses these).
+/// Channel-message filter. Ranges borrow wire bytes or a caller-owned typed slice.
 pub const Filter = union(enum) {
     empty,
     range: Ranges,
 
-    pub fn decodePrefix(reader: *tl.Reader, limits: Limits) Error!Filter {
-        var r = reader.*;
-        const value: Filter = switch (try r.readInt(u32)) {
-            api.constructor_ids.channelMessagesFilterEmpty => .empty,
-            api.constructor_ids.channelMessagesFilter => blk: {
-                const flags = try r.readInt(u32);
-                if (flags & ~@as(u32, 2) != 0) return error.UnknownFlags;
-                break :blk .{ .range = try Ranges.decodePrefix(&r, limits) };
+    fn validateRanges(ranges: Ranges) Error!void {
+        var iterator = ranges.iterator();
+        var previous: ?i32 = null;
+        while (try iterator.next()) |range| {
+            if (range.min_id > range.max_id) return error.InvalidChannelPts;
+            if (previous) |last| if (range.min_id > last) return error.InvalidChannelPts;
+            previous = range.max_id;
+        }
+    }
+
+    pub fn toTl(self: Filter) Error!api.full.ChannelMessagesFilter {
+        return switch (self) {
+            .empty => .{ .channelMessagesFilterEmpty = .{} },
+            .range => |ranges| blk: {
+                try validateRanges(ranges);
+                break :blk .{ .channelMessagesFilter = .{ .flags = 0, .ranges = ranges } };
             },
-            else => return error.UnexpectedConstructor,
         };
-        reader.* = r;
-        return value;
     }
 
-    fn encode(self: Filter, writer: *tl.Writer) tl.Error!void {
-        switch (self) {
-            .empty => try writer.writeInt(u32, api.constructor_ids.channelMessagesFilterEmpty),
-            .range => |ranges| {
-                try writer.writeInt(u32, api.constructor_ids.channelMessagesFilter);
-                try writer.writeInt(u32, 0);
-                try writer.writeVectorHeader(ranges.items.len);
-                for (ranges.items) |range| {
-                    try writer.writeInt(i32, range.min_id);
-                    try writer.writeInt(i32, range.max_id);
-                }
+    pub fn decodePrefix(reader: *tl.Reader, limits: Limits) Error!Filter {
+        var next = reader.*;
+        const decoded = try api.full.ChannelMessagesFilter.decodePrefix(&next, limits);
+        const value: Filter = switch (decoded) {
+            .channelMessagesFilterEmpty => .empty,
+            .channelMessagesFilter => |filter| blk: {
+                try validateRanges(filter.ranges);
+                break :blk .{ .range = filter.ranges };
             },
-        }
-    }
-};
-
-/// A bounded vector of inclusive ID ranges. Decoded eagerly into caller-visible
-/// storage borrowed from the wire bytes.
-pub const Ranges = struct {
-    items: []const MessageRange,
-
-    pub fn decodePrefix(reader: *tl.Reader, limits: Limits) Error!Ranges {
-        var r = reader.*;
-        const count = try r.readVectorHeader(limits.max_vector_items);
-        const start = r.position;
-        var previous: i32 = 0;
-        for (0..count) |index| {
-            const min_id = try r.readInt(i32);
-            const max_id = try r.readInt(i32);
-            if (min_id > max_id) return error.InvalidChannelPts;
-            if (index != 0 and min_id > previous) return error.InvalidChannelPts;
-            previous = max_id;
-        }
-        const bytes = r.input[start..r.position];
-        reader.* = r;
-        return .{ .items = std.mem.bytesAsSlice(MessageRange, bytes) };
+        };
+        reader.* = next;
+        return value;
     }
 };
 
@@ -105,15 +83,17 @@ pub const GetChannelDifference = struct {
     limit: i32 = 10,
     force: bool = false,
 
-    pub fn encode(self: GetChannelDifference, writer: *tl.Writer) tl.Error!void {
+    pub fn encode(self: GetChannelDifference, writer: *tl.Writer) Error!void {
         if (self.pts < 0) return error.InvalidLength;
         if (self.limit <= 0 or self.limit > 1024) return error.LengthLimit;
-        try writer.writeInt(u32, api.constructor_ids.@"updates.getChannelDifference");
-        try writer.writeInt(u32, if (self.force) 1 else 0);
-        try self.channel.encode(writer);
-        try self.filter.encode(writer);
-        try writer.writeInt(i32, self.pts);
-        try writer.writeInt(i32, self.limit);
+        try (api.full.UpdatesGetChannelDifference{
+            .flags = if (self.force) 1 else 0,
+            .force = self.force,
+            .channel = self.channel.toTl(),
+            .filter = try self.filter.toTl(),
+            .pts = self.pts,
+            .limit = self.limit,
+        }).encode(writer);
     }
 };
 
@@ -128,73 +108,27 @@ pub const Dialog = struct {
     unread_count: i32,
     pts: ?i32,
 
+    fn fromTl(value: api.full.Dialog) Error!Dialog {
+        return switch (value) {
+            .dialog => |dialog| .{
+                .peer = Peer.fromTl(dialog.peer),
+                .top_message = dialog.top_message,
+                .read_inbox_max_id = dialog.read_inbox_max_id,
+                .read_outbox_max_id = dialog.read_outbox_max_id,
+                .unread_count = dialog.unread_count,
+                .pts = dialog.pts,
+            },
+            .dialogFolder, .dialogCommunity => error.UnexpectedConstructor,
+        };
+    }
+
     pub fn decodePrefix(reader: *tl.Reader, limits: Limits) Error!Dialog {
-        var r = reader.*;
-        const tag = try r.readInt(u32);
-        if (tag != api.constructor_ids.dialog) return error.UnexpectedConstructor;
-        const flags = try r.readInt(u32);
-        if (flags & ~@as(u32, 0x7f) != 0) return error.UnknownFlags;
-        const peer = try Peer.decodePrefix(&r, limits);
-        const top_message = try r.readInt(i32);
-        const read_inbox_max_id = try r.readInt(i32);
-        const read_outbox_max_id = try r.readInt(i32);
-        const unread_count = try r.readInt(i32);
-        _ = try r.readInt(i32); // unread_mentions_count
-        _ = try r.readInt(i32); // unread_reactions_count
-        _ = try r.readInt(i32); // unread_poll_votes_count
-        try skipNotifySettings(&r, limits);
-        const pts = if (has(flags, 0)) try r.readInt(i32) else null;
-        if (has(flags, 1)) try skipDraft(&r);
-        if (has(flags, 4)) _ = try r.readInt(i32); // folder_id
-        if (has(flags, 5)) _ = try r.readInt(i32); // ttl_period
-        reader.* = r;
-        return .{ .peer = peer, .top_message = top_message, .read_inbox_max_id = read_inbox_max_id, .read_outbox_max_id = read_outbox_max_id, .unread_count = unread_count, .pts = pts };
+        var next = reader.*;
+        const value = try fromTl(try api.full.Dialog.decodePrefix(&next, limits));
+        reader.* = next;
+        return value;
     }
 };
-
-fn skipBool(reader: *tl.Reader) Error!void {
-    const tag = try reader.readInt(u32);
-    if (tag != 0xbc799737 and tag != 0x997275b5) return error.UnexpectedConstructor;
-}
-
-fn skipNotifySettings(reader: *tl.Reader, limits: Limits) Error!void {
-    var r = reader.*;
-    if (try r.readInt(u32) != api.constructor_ids.peerNotifySettings) return error.UnexpectedConstructor;
-    const flags = try r.readInt(u32);
-    if (flags & ~@as(u32, 0x7ff) != 0) return error.UnknownFlags;
-    if (has(flags, 0)) try skipBool(&r); // show_previews
-    if (has(flags, 1)) try skipBool(&r); // silent
-    if (has(flags, 2)) _ = try r.readInt(i32); // mute_until
-    inline for ([_]u5{ 3, 4, 5, 8, 9, 10 }) |bit| if (flags & (@as(u32, 1) << bit) != 0) try skipNotificationSound(&r, limits);
-    if (has(flags, 6)) try skipBool(&r); // stories_muted
-    if (has(flags, 7)) try skipBool(&r); // stories_hide_sender
-    reader.* = r;
-}
-
-fn skipNotificationSound(reader: *tl.Reader, limits: Limits) Error!void {
-    switch (try reader.readInt(u32)) {
-        api.constructor_ids.notificationSoundDefault, api.constructor_ids.notificationSoundNone => {}, // default, none
-        api.constructor_ids.notificationSoundLocal => { // local
-            _ = try reader.readString(limits.max_string_bytes);
-            _ = try reader.readString(limits.max_string_bytes);
-        },
-        api.constructor_ids.notificationSoundRingtone => _ = try reader.readInt(i64), // ringtone id
-        else => return error.UnexpectedConstructor,
-    }
-}
-
-fn skipDraft(reader: *tl.Reader) Error!void {
-    var r = reader.*;
-    switch (try r.readInt(u32)) {
-        api.constructor_ids.draftMessageEmpty => { // draftMessageEmpty
-            const flags = try r.readInt(u32);
-            if (flags & ~@as(u32, 1) != 0) return error.UnknownFlags;
-            if (has(flags, 0)) _ = try r.readInt(i32);
-        },
-        else => return error.UnexpectedConstructor, // Nonempty drafts stay outside this subset.
-    }
-    reader.* = r;
-}
 
 pub const Difference = union(enum) {
     empty: struct { final: bool, pts: i32, timeout: ?i32 },
@@ -228,34 +162,25 @@ pub const Difference = union(enum) {
 
     pub fn decodePrefix(reader: *tl.Reader, limits: Limits) Error!Difference {
         var r = reader.*;
-        const tag = try r.readInt(u32);
-        const flags = try r.readInt(u32);
-        if (flags & ~@as(u32, 3) != 0) return error.UnknownFlags;
-        const final = has(flags, 0);
-        const value: Difference = switch (tag) {
-            api.constructor_ids.@"updates.channelDifferenceEmpty" => .{ .empty = .{
-                .final = final,
-                .pts = try r.readInt(i32),
-                .timeout = if (has(flags, 1)) try r.readInt(i32) else null,
+        const value: Difference = switch (try api.full.UpdatesChannelDifference.decodePrefix(&r, limits)) {
+            .channelDifferenceEmpty => |page| .{ .empty = .{ .final = page.final, .pts = page.pts, .timeout = page.timeout } },
+            .channelDifferenceTooLong => |page| .{ .too_long = .{
+                .final = page.final,
+                .timeout = page.timeout,
+                .dialog = try Dialog.fromTl(page.dialog),
+                .messages = try Vector(Message).fromBytes(page.messages.bytes, page.messages.count, page.messages.limits),
+                .chats = try Vector(Chat).fromBytes(page.chats.bytes, page.chats.count, page.chats.limits),
+                .users = try Vector(api.User).fromBytes(page.users.bytes, page.users.count, page.users.limits),
             } },
-            api.constructor_ids.@"updates.channelDifferenceTooLong" => .{ .too_long = .{
-                .final = final,
-                .timeout = if (has(flags, 1)) try r.readInt(i32) else null,
-                .dialog = try Dialog.decodePrefix(&r, limits),
-                .messages = try Vector(Message).decodePrefix(&r, limits),
-                .chats = try Vector(Chat).decodePrefix(&r, limits),
-                .users = try Vector(api.User).decodePrefix(&r, limits),
+            .channelDifference => |page| .{ .complete = .{
+                .final = page.final,
+                .pts = page.pts,
+                .timeout = page.timeout,
+                .new_messages = try Vector(Message).fromBytes(page.new_messages.bytes, page.new_messages.count, page.new_messages.limits),
+                .other_updates = try Vector(Update).fromBytes(page.other_updates.bytes, page.other_updates.count, page.other_updates.limits),
+                .chats = try Vector(Chat).fromBytes(page.chats.bytes, page.chats.count, page.chats.limits),
+                .users = try Vector(api.User).fromBytes(page.users.bytes, page.users.count, page.users.limits),
             } },
-            api.constructor_ids.@"updates.channelDifference" => .{ .complete = .{
-                .final = final,
-                .pts = try r.readInt(i32),
-                .timeout = if (has(flags, 1)) try r.readInt(i32) else null,
-                .new_messages = try Vector(Message).decodePrefix(&r, limits),
-                .other_updates = try Vector(Update).decodePrefix(&r, limits),
-                .chats = try Vector(Chat).decodePrefix(&r, limits),
-                .users = try Vector(api.User).decodePrefix(&r, limits),
-            } },
-            else => return error.UnexpectedConstructor,
         };
         switch (value) {
             .empty => |v| if (v.pts < 0) return error.InvalidChannelPts,
@@ -332,4 +257,25 @@ test "per-channel pts cursor rejects gaps and duplicates without advancing" {
     try std.testing.expectEqual(@as(i32, 11), cursor.pts);
     try std.testing.expectEqual(Decision.apply, try advancePts(&cursor, 11, 0));
     try std.testing.expectError(error.InvalidChannelPts, checkPts(cursor, 12, -1));
+}
+
+test "range filters encode boxed MessageRange objects and preserve ordering checks" {
+    const ranges = [_]MessageRange{ .{ .min_id = 90, .max_id = 100 }, .{ .min_id = 70, .max_id = 80 } };
+    const request: GetChannelDifference = .{ .channel = .empty, .pts = 10, .filter = .{ .range = try Ranges.fromSlice(&ranges, .{}) } };
+    var bytes: [128]u8 = undefined;
+    var writer: tl.Writer = .{ .output = &bytes };
+    try request.encode(&writer);
+    const decoded = try api.full.UpdatesGetChannelDifference.decode(try writer.written(), .{});
+    var iterator = decoded.filter.channelMessagesFilter.ranges.iterator();
+    for (ranges) |range| {
+        const actual = (try iterator.next()).?;
+        try std.testing.expectEqual(range.min_id, actual.min_id);
+        try std.testing.expectEqual(range.max_id, actual.max_id);
+    }
+    try std.testing.expect((try iterator.next()) == null);
+    const invalid = [_]MessageRange{.{ .min_id = 10, .max_id = 5 }};
+    const bad: GetChannelDifference = .{ .channel = .empty, .pts = 10, .filter = .{ .range = try Ranges.fromSlice(&invalid, .{}) } };
+    writer.position = 0;
+    try std.testing.expectError(error.InvalidChannelPts, bad.encode(&writer));
+    try std.testing.expectEqual(@as(usize, 0), writer.position);
 }

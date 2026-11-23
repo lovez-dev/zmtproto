@@ -83,11 +83,29 @@ test "updates state and getState have exact wire contracts" {
     w.position = 0;
     try w.writeInt(u32, api.constructor_ids.@"updates.state");
     for ([_]i32{ 10, 20, 1000, 30, 2 }) |v| try w.writeInt(i32, v);
-    const state = try messages.State.decode(try w.written());
+    const state = try messages.State.decode(try w.written(), .{});
     try std.testing.expectEqual(@as(i32, 10), state.pts);
     try std.testing.expectEqual(@as(i32, 20), state.qts);
     try std.testing.expectEqual(@as(i32, 30), state.seq);
-    for (0..24) |len| try std.testing.expectError(error.EndOfInput, messages.State.decode(storage[0..len]));
+    for (0..24) |len| try std.testing.expectError(error.EndOfInput, messages.State.decode(storage[0..len], .{}));
     try w.writeInt(i32, 0);
-    try std.testing.expectError(error.TrailingData, messages.State.decode(try w.written()));
+    try std.testing.expectError(error.TrailingData, messages.State.decode(try w.written(), .{}));
+}
+
+test "text request keeps the 16KiB bound and generated encoding is transactional" {
+    const text: [16384]u8 = @splat('a');
+    var storage: [16448]u8 = undefined;
+    const request: messages.SendMessage = .{ .peer = .{ .user = .{ .id = 42, .access_hash = 7 } }, .message = &text, .random_id = 11, .no_webpage = true, .silent = true };
+    var writer: tl.Writer = .{ .output = &storage };
+    try request.encode(&writer);
+    const decoded = try api.full.MessagesSendMessage.decode(try writer.written(), .{ .max_string_bytes = text.len });
+    try std.testing.expectEqualStrings(&text, decoded.message);
+    try std.testing.expectEqual(@as(i64, 42), decoded.peer.inputPeerUser.user_id);
+    try std.testing.expect(decoded.no_webpage and decoded.silent);
+    var short: [12]u8 = undefined;
+    var limited: tl.Writer = .{ .output = &short };
+    try limited.writeInt(u32, 17);
+    try std.testing.expectError(error.NoSpace, request.encode(&limited));
+    try std.testing.expectEqual(@as(usize, 4), limited.position);
+    try std.testing.expectEqual(@as(u8, 17), short[0]);
 }

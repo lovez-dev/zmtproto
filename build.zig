@@ -50,6 +50,21 @@ pub fn build(b: *std.Build) void {
     ctx.addTest(test_step, "tests/bot_session.zig", core);
     ctx.addTest(test_step, "examples/bot_echo/tests.zig", core);
 
+    // Compile every generated codec in sequential shards to bound compiler memory.
+    var previous_schema_test: ?*std.Build.Step = null;
+    for (0..4) |index| {
+        const options = b.addOptions();
+        options.addOption(usize, "shard_index", index);
+        options.addOption(usize, "shard_count", 4);
+        const schema_module = ctx.module("tests/full_schema.zig", core);
+        schema_module.addOptions("full_schema_options", options);
+        const artifact = b.addTest(.{ .root_module = schema_module });
+        if (previous_schema_test) |previous| artifact.step.dependOn(previous);
+        const run = b.addRunArtifact(artifact);
+        test_step.dependOn(&run.step);
+        previous_schema_test = &run.step;
+    }
+
     // Codegen runs on the host so its output is reproducible across targets.
     const codegen_module = b.createModule(.{
         .root_source_file = b.path("tools/tl_codegen.zig"),

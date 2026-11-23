@@ -151,7 +151,7 @@ const Runtime = struct {
                             self.candidate.* = self.current.*;
                             var done = true;
                             if (sync_initial) {
-                                const state = try zmt.api.messages.State.decode(bytes);
+                                const state = try zmt.api.messages.State.decode(bytes, .{});
                                 try zmt.api.update_sync.validate(state);
                                 self.candidate.updates = state;
                             } else {

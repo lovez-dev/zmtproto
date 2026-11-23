@@ -50,6 +50,65 @@ const Emitter = struct {
     }
 };
 
+/// Family name of a result type, or null for primitives and vectors.
+fn familyName(text: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, text, "Vector<") or std.mem.startsWith(u8, text, "vector<")) return null;
+    const primitives = [_][]const u8{ "int", "long", "double", "string", "bytes", "Bool", "true", "#", "int128", "int256" };
+    for (primitives) |primitive| {
+        if (std.mem.eql(u8, text, primitive)) return null;
+    }
+    return text;
+}
+
+/// Whether a direct (non-vector) reference from `from` to `to` closes a cycle.
+/// Only those references are indirected, so every acyclic type stays directly
+/// constructible while recursive ones keep a finite Zig representation.
+const Cycles = struct {
+    index: std.StringHashMap(usize),
+    reaches: []std.DynamicBitSet,
+
+    fn init(allocator: std.mem.Allocator, groups: *std.StringArrayHashMap(std.ArrayList(schema.Declaration))) !Cycles {
+        const names = groups.keys();
+        var index = std.StringHashMap(usize).init(allocator);
+        for (names, 0..) |key, position| try index.put(key, position);
+        var reaches = try allocator.alloc(std.DynamicBitSet, names.len);
+        for (reaches) |*set| set.* = try std.DynamicBitSet.initEmpty(allocator, names.len);
+        for (names, 0..) |key, position| {
+            const members = groups.get(key).?;
+            for (members.items) |declaration| {
+                for (declaration.fields) |field| {
+                    const target = familyName(field.kind) orelse continue;
+                    const other = index.get(target) orelse continue;
+                    reaches[position].set(other);
+                }
+            }
+        }
+        // Bitset closure avoids repeating a graph search for every field.
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (reaches) |*row| {
+                var other = row.iterator(.{});
+                while (other.next()) |target| {
+                    var incoming = reaches[target].iterator(.{});
+                    while (incoming.next()) |next_target| {
+                        if (row.isSet(next_target)) continue;
+                        row.set(next_target);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        return .{ .index = index, .reaches = reaches };
+    }
+
+    /// A field reference to `target` needs indirection when the target reaches back.
+    fn needsIndirection(self: *const Cycles, owner: []const u8, target: []const u8) bool {
+        const from = self.index.get(owner) orelse return false;
+        const to = self.index.get(target) orelse return false;
+        return self.reaches[to].isSet(from);
+    }
+};
 fn pascal(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
     var result = std.ArrayList(u8).init(allocator);
     var upper = true;
@@ -65,7 +124,7 @@ fn pascal(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
 }
 
 /// Map a TL field type to its generated Zig spelling.
-fn fieldType(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
+fn fieldType(allocator: std.mem.Allocator, text: []const u8, owner: ?[]const u8, cycles: ?*const Cycles) ![]const u8 {
     const primitives = .{
         .{ "int", "i32" },       .{ "long", "i64" },          .{ "#", "u32" },
         .{ "double", "f64" },    .{ "string", "[]const u8" }, .{ "bytes", "[]const u8" },
@@ -76,11 +135,15 @@ fn fieldType(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
         if (std.mem.eql(u8, text, pair[0])) return pair[1];
     }
     if (std.mem.startsWith(u8, text, "Vector<") or std.mem.startsWith(u8, text, "vector<")) {
-        const item = try fieldType(allocator, text[7 .. text.len - 1]);
+        // Vectors borrow their bytes or typed elements, so their layout stays finite.
+        const item = try fieldType(allocator, text[7 .. text.len - 1], "", cycles);
         const kind = if (text[0] == 'V') "Vector" else "BareVector";
         return std.fmt.allocPrint(allocator, "response.{s}({s})", .{ kind, item });
     }
-    return std.fmt.allocPrint(allocator, "response.Object(full.{s})", .{try pascal(allocator, text)});
+    const type_name = try pascal(allocator, text);
+    const indirect = if (owner != null and cycles != null) cycles.?.needsIndirection(owner.?, text) else false;
+    if (indirect or owner == null) return std.fmt.allocPrint(allocator, "response.Object(full.{s})", .{type_name});
+    return std.fmt.allocPrint(allocator, "full.{s}", .{type_name});
 }
 
 fn isOptional(field: schema.Field) bool {
@@ -97,21 +160,22 @@ fn flagsMask(declaration: schema.Declaration, group: []const u8) u32 {
     return mask;
 }
 
-fn emitFields(allocator: std.mem.Allocator, emitter: *Emitter, declaration: schema.Declaration) !void {
+fn emitFields(allocator: std.mem.Allocator, emitter: *Emitter, declaration: schema.Declaration, owner: []const u8, cycles: *const Cycles) !void {
     for (declaration.fields) |field| {
-        emitter.print("@\"{s}\": {s}{s},", .{
+        emitter.print("@\"{s}\": {s}{s}{s},", .{
             field.name,
             if (isOptional(field)) "?" else "",
-            try fieldType(allocator, field.kind),
+            try fieldType(allocator, field.kind, owner, cycles),
+            if (isOptional(field)) " = null" else if (std.mem.eql(u8, field.kind, "true")) " = false" else "",
         });
         emitter.newline();
     }
 }
 
 /// Emit statements that decode one constructor payload into a `payload` binding.
-fn emitReadBody(allocator: std.mem.Allocator, emitter: *Emitter, declaration: schema.Declaration, variant: ?[]const u8) !void {
+fn emitReadBody(allocator: std.mem.Allocator, emitter: *Emitter, declaration: schema.Declaration, variant: ?[]const u8, owner: []const u8, cycles: *const Cycles) !void {
     for (declaration.fields) |field| {
-        const kind = try fieldType(allocator, field.kind);
+        const kind = try fieldType(allocator, field.kind, owner, cycles);
         emitter.print("const @\"value_{s}\": {s}{s} = ", .{
             field.name,
             if (isOptional(field)) "?" else "",
@@ -159,7 +223,7 @@ fn emitReadBody(allocator: std.mem.Allocator, emitter: *Emitter, declaration: sc
 }
 
 /// Emit statements that encode `subject` for one constructor.
-fn emitEncodeBody(allocator: std.mem.Allocator, emitter: *Emitter, declaration: schema.Declaration, subject: []const u8) !void {
+fn emitEncodeBody(allocator: std.mem.Allocator, emitter: *Emitter, declaration: schema.Declaration, subject: []const u8, owner: []const u8, cycles: *const Cycles) !void {
     emitter.print("try next.writeInt(u32, 0x{x:0>8});", .{declaration.id});
     emitter.newline();
     for (declaration.fields) |field| {
@@ -184,11 +248,7 @@ fn emitEncodeBody(allocator: std.mem.Allocator, emitter: *Emitter, declaration: 
             emitter.newline();
         }
         const value = if (field.condition != null) "value" else try std.fmt.allocPrint(allocator, "{s}.@\"{s}\"", .{ subject, field.name });
-        if (std.mem.eql(u8, field.kind, "string") or std.mem.eql(u8, field.kind, "bytes")) {
-            emitter.print("if ({s}.len > 4096) return error.LengthLimit;", .{value});
-            emitter.newline();
-        }
-        emitter.print("try writeValue({s}, &next, {s});", .{ try fieldType(allocator, field.kind), value });
+        emitter.print("try writeValue({s}, &next, {s}, limits);", .{ try fieldType(allocator, field.kind, owner, cycles), value });
         emitter.newline();
         if (field.condition != null) {
             emitter.level -= 1;
@@ -199,29 +259,48 @@ fn emitEncodeBody(allocator: std.mem.Allocator, emitter: *Emitter, declaration: 
     }
 }
 
-fn emitGroup(allocator: std.mem.Allocator, emitter: *Emitter, key: []const u8, group: []const schema.Declaration) !void {
+fn localName(text: []const u8) []const u8 {
+    const dot = std.mem.lastIndexOfScalar(u8, text, '.') orelse return text;
+    return text[dot + 1 ..];
+}
+
+/// Local variant name, disambiguated with the namespace only when siblings collide.
+fn variantName(allocator: std.mem.Allocator, group: []const schema.Declaration, declaration: schema.Declaration) ![]const u8 {
+    const local = localName(declaration.name);
+    var count: usize = 0;
+    var owner: usize = 0;
+    for (group, 0..) |other, index| {
+        if (std.mem.eql(u8, localName(other.name), local)) count += 1;
+        if (std.mem.eql(u8, other.name, declaration.name)) owner = index;
+    }
+    if (count == 1) return local;
+    return try std.fmt.allocPrint(allocator, "{s}_{d}", .{ local, owner });
+}
+fn emitGroup(allocator: std.mem.Allocator, emitter: *Emitter, key: []const u8, group: []const schema.Declaration, cycles: *const Cycles) !void {
+    const initial_level = emitter.level;
     const type_name = try pascal(allocator, key);
     const polymorphic = group.len > 1;
 
     if (polymorphic) {
         emitter.open("pub const {s} = union(enum)", .{type_name});
         for (group) |declaration| {
-            emitter.open("@\"{s}\": struct", .{declaration.name});
-            try emitFields(allocator, emitter, declaration);
+            emitter.open("@\"{s}\": struct", .{try variantName(allocator, group, declaration)});
+            try emitFields(allocator, emitter, declaration, key, cycles);
             emitter.close(",");
         }
     } else {
         emitter.open("pub const {s} = struct", .{type_name});
-        try emitFields(allocator, emitter, group[0]);
+        try emitFields(allocator, emitter, group[0], key, cycles);
         emitter.print("pub const constructor_id: u32 = 0x{x:0>8};", .{group[0].id});
         emitter.newline();
         if (group[0].section == .functions) {
-            const result = try fieldType(allocator, group[0].result);
-            const bare = if (std.mem.startsWith(u8, result, "response.Object(")) result[16 .. result.len - 1] else result;
-            emitter.print("pub const Result = {s};", .{bare});
+            const result = try fieldType(allocator, group[0].result, key, cycles);
+            emitter.print("pub const Result = {s};", .{result});
             emitter.newline();
         }
     }
+    emitter.write("pub const tl_object = true;");
+    emitter.newline();
 
     emitter.open("pub fn decode(body: []const u8, limits: response.Limits) response.Error!@This()", .{});
     emitter.write("var reader: tl.Reader = .{ .input = body };");
@@ -253,10 +332,10 @@ fn emitGroup(allocator: std.mem.Allocator, emitter: *Emitter, key: []const u8, g
         emitter.print("0x{x:0>8} => blk: {{", .{declaration.id});
         emitter.level += 1;
         emitter.newline();
-        try emitReadBody(allocator, emitter, declaration, if (polymorphic) declaration.name else null);
+        try emitReadBody(allocator, emitter, declaration, if (polymorphic) try variantName(allocator, group, declaration) else null, key, cycles);
         emitter.newline();
         if (polymorphic) {
-            emitter.print("break :blk .{{ .@\"{s}\" = payload }};", .{declaration.name});
+            emitter.print("break :blk .{{ .@\"{s}\" = payload }};", .{try variantName(allocator, group, declaration)});
         } else {
             emitter.write("break :blk payload;");
         }
@@ -274,8 +353,14 @@ fn emitGroup(allocator: std.mem.Allocator, emitter: *Emitter, key: []const u8, g
     emitter.newline();
     emitter.write("return value;");
     emitter.close("");
-
     emitter.open("pub fn encode(self: @This(), writer: *tl.Writer) response.Error!void", .{});
+    emitter.write("return self.encodeWithLimits(writer, .{});");
+    emitter.close("");
+    emitter.open("pub fn encodeWithLimits(self: @This(), writer: *tl.Writer, limits: response.Limits) response.Error!void", .{});
+    if (!uses_limits) {
+        emitter.write("_ = limits;");
+        emitter.newline();
+    }
     emitter.write("var next = writer.*;");
     emitter.newline();
     if (polymorphic) {
@@ -284,13 +369,13 @@ fn emitGroup(allocator: std.mem.Allocator, emitter: *Emitter, key: []const u8, g
         emitter.newline();
         for (group) |declaration| {
             if (declaration.fields.len == 0) {
-                emitter.print(".@\"{s}\" => {{", .{declaration.name});
+                emitter.print(".@\"{s}\" => {{", .{try variantName(allocator, group, declaration)});
             } else {
-                emitter.print(".@\"{s}\" => |payload| {{", .{declaration.name});
+                emitter.print(".@\"{s}\" => |payload| {{", .{try variantName(allocator, group, declaration)});
             }
             emitter.level += 1;
             emitter.newline();
-            try emitEncodeBody(allocator, emitter, declaration, "payload");
+            try emitEncodeBody(allocator, emitter, declaration, "payload", key, cycles);
             emitter.level -= 1;
             emitter.newline();
             emitter.write("},");
@@ -305,13 +390,14 @@ fn emitGroup(allocator: std.mem.Allocator, emitter: *Emitter, key: []const u8, g
             emitter.write("_ = self;");
             emitter.newline();
         }
-        try emitEncodeBody(allocator, emitter, group[0], "self");
+        try emitEncodeBody(allocator, emitter, group[0], "self", key, cycles);
     }
     emitter.newline();
     emitter.write("writer.* = next;");
     emitter.close("");
 
     emitter.close(";");
+    if (emitter.level != initial_level) return error.UnbalancedGeneratedBlock;
 }
 
 pub fn emit(allocator: std.mem.Allocator, writer: anytype, api: []const u8, pfs: []const u8) !void {
@@ -338,13 +424,20 @@ pub fn emit(allocator: std.mem.Allocator, writer: anytype, api: []const u8, pfs:
     emitter.write("/// alive and unchanged while the value, its iterators or slices are used.");
     emitter.newline();
     emitter.open("pub const full = struct", .{});
+    emitter.write("pub const Vector = response.Vector;");
+    emitter.newline();
+    emitter.write("pub const BareVector = response.BareVector;");
+    emitter.newline();
+    emitter.write("pub const Object = response.Object;");
+    emitter.newline();
     emitter.open("pub fn readValue(comptime T: type, reader: *tl.Reader, limits: response.Limits) response.Error!T", .{});
     emitter.write("return response.readItem(T, reader, limits);");
     emitter.close("");
-    emitter.open("pub fn writeValue(comptime T: type, writer: *tl.Writer, value: T) response.Error!void", .{});
-    emitter.write("return response.writeItem(T, writer, value);");
+    emitter.open("pub fn writeValue(comptime T: type, writer: *tl.Writer, value: T, limits: response.Limits) response.Error!void", .{});
+    emitter.write("return response.writeItemWithLimits(T, writer, value, limits);");
     emitter.close("");
-    for (groups.keys(), groups.values()) |key, group| try emitGroup(allocator, &emitter, key, group.items);
+    const cycles = try Cycles.init(allocator, &groups);
+    for (groups.keys(), groups.values()) |key, group| try emitGroup(allocator, &emitter, key, group.items, &cycles);
     emitter.close(";");
 
     // Drop indentation trailing headings so the generated file has no whitespace-only lines.
@@ -357,4 +450,29 @@ pub fn emit(allocator: std.mem.Allocator, writer: anytype, api: []const u8, pfs:
     if (emitter.failed) return error.OutOfMemory;
     try writer.writeAll("\n");
     try writer.writeAll(clean.items);
+}
+
+test "recursive edges are indirect while acyclic objects and vectors remain constructible" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const source =
+        "node#01 child:Node = Node;\n" ++
+        "leaf#02 value:int = Leaf;\n" ++
+        "box#03 leaf:Leaf children:Vector<Node> = Box;\n" ++
+        "pair#04 other:Other = Pair;\n" ++
+        "other#05 pair:Pair = Other;\n";
+    var groups = std.StringArrayHashMap(std.ArrayList(schema.Declaration)).init(allocator);
+    for (try schema.parse(allocator, source)) |declaration| {
+        const group = try groups.getOrPut(declaration.result);
+        if (!group.found_existing) group.value_ptr.* = std.ArrayList(schema.Declaration).init(allocator);
+        try group.value_ptr.append(declaration);
+    }
+    const cycles = try Cycles.init(allocator, &groups);
+    try std.testing.expect(cycles.needsIndirection("Node", "Node"));
+    try std.testing.expect(cycles.needsIndirection("Pair", "Other"));
+    try std.testing.expect(!cycles.needsIndirection("Box", "Leaf"));
+    try std.testing.expectEqualStrings("response.Object(full.Node)", try fieldType(allocator, "Node", "Node", &cycles));
+    try std.testing.expectEqualStrings("full.Leaf", try fieldType(allocator, "Leaf", "Box", &cycles));
+    try std.testing.expectEqualStrings("response.Vector(full.Node)", try fieldType(allocator, "Vector<Node>", "Box", &cycles));
 }

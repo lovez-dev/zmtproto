@@ -24,6 +24,12 @@ pub fn readItem(comptime T: type, reader: *tl.Reader, limits: Limits) Error!T {
         @import("std").mem.writeInt(if (T == [16]u8) u128 else u256, &value, integer, .little);
         return value;
     }
+    if (@hasDecl(T, "tl_object")) {
+        if (limits.max_depth == 0) return error.DepthLimit;
+        var nested = limits;
+        nested.max_depth -= 1;
+        return T.decodePrefix(reader, nested);
+    }
     return T.decodePrefix(reader, limits);
 }
 
@@ -49,6 +55,15 @@ pub fn Object(comptime T: type) type {
             try writeRaw(writer, self.bytes);
         }
 
+        pub fn encodeWithLimits(self: @This(), writer: *tl.Writer, limits: Limits) Error!void {
+            if (limits.max_depth == 0) return error.DepthLimit;
+            var nested = self.limits;
+            nested.max_depth = @min(nested.max_depth, limits.max_depth - 1);
+            var reader: tl.Reader = .{ .input = self.bytes };
+            _ = try T.decodePrefix(&reader, nested);
+            try reader.finish();
+            try writeRaw(writer, self.bytes);
+        }
         pub fn value(self: @This()) Error!T {
             var reader: tl.Reader = .{ .input = self.bytes };
             const decoded = try T.decodePrefix(&reader, self.limits);
@@ -65,11 +80,22 @@ pub fn writeRaw(writer: *tl.Writer, bytes: []const u8) Error!void {
 }
 
 pub fn writeItem(comptime T: type, writer: *tl.Writer, value: T) Error!void {
+    return writeItemWithLimits(T, writer, value, .{});
+}
+
+pub fn writeItemWithLimits(comptime T: type, writer: *tl.Writer, value: T, limits: Limits) Error!void {
     if (T == i32 or T == i64 or T == u32) return writer.writeInt(T, value);
     if (T == f64) return writer.writeInt(u64, @bitCast(value));
     if (T == bool) return writer.writeInt(u32, if (value) 0x997275b5 else 0xbc799737);
     if (T == []const u8) return writer.writeBytes(value);
     if (T == [16]u8 or T == [32]u8) return writeRaw(writer, &value);
+    if (@hasDecl(T, "tl_object")) {
+        if (limits.max_depth == 0) return error.DepthLimit;
+        var nested = limits;
+        nested.max_depth -= 1;
+        return value.encodeWithLimits(writer, nested);
+    }
+    if (@hasDecl(T, "encodeWithLimits")) return value.encodeWithLimits(writer, limits);
     return value.encode(writer);
 }
 
@@ -85,38 +111,71 @@ pub fn BareVector(comptime T: type) type {
 
 fn VectorType(comptime T: type, comptime boxed: bool) type {
     return struct {
-        bytes: []const u8,
+        bytes: []const u8 = &.{},
         count: u32,
         limits: Limits,
+        values: ?[]const T = null,
 
         pub const Iterator = struct {
             reader: tl.Reader,
             remaining: u32,
             limits: Limits,
+            values: ?[]const T = null,
+            index: usize = 0,
 
             pub fn next(self: *Iterator) Error!?T {
                 if (self.remaining == 0) return null;
-                const item = try readItem(T, &self.reader, self.limits);
+                const item = if (self.values) |values| blk: {
+                    if (self.index >= values.len) return error.InvalidLength;
+                    break :blk values[self.index];
+                } else try readItem(T, &self.reader, self.limits);
+                self.index += 1;
                 self.remaining -= 1;
                 return item;
             }
         };
 
+        /// Borrows typed elements; keep the slice and nested input storage unchanged.
+        pub fn fromSlice(values: []const T, limits: Limits) Error!@This() {
+            if (values.len > limits.max_vector_items or values.len > @import("std").math.maxInt(i32)) return error.LengthLimit;
+            return .{ .count = @intCast(values.len), .limits = limits, .values = values };
+        }
+
         pub fn encode(self: @This(), writer: *tl.Writer) Error!void {
-            var reader: tl.Reader = .{ .input = self.bytes };
-            if (self.count > self.limits.max_vector_items) return error.LengthLimit;
-            for (0..self.count) |_| _ = try readItem(T, &reader, self.limits);
-            try reader.finish();
+            return self.encodeWithLimits(writer, self.limits);
+        }
+
+        pub fn encodeWithLimits(self: @This(), writer: *tl.Writer, limits: Limits) Error!void {
+            var bounded = self.limits;
+            bounded.max_depth = @min(bounded.max_depth, limits.max_depth);
+            bounded.max_vector_items = @min(bounded.max_vector_items, limits.max_vector_items);
+            if (self.count > bounded.max_vector_items or self.count > @import("std").math.maxInt(i32)) return error.LengthLimit;
             var next = writer.*;
             if (boxed) try next.writeVectorHeader(self.count) else try next.writeInt(i32, @intCast(self.count));
-            try writeRaw(&next, self.bytes);
+            if (self.values) |values| {
+                if (values.len != self.count) return error.InvalidLength;
+                for (values) |value| try writeItemWithLimits(T, &next, value, bounded);
+            } else {
+                var reader: tl.Reader = .{ .input = self.bytes };
+                for (0..self.count) |_| _ = try readItem(T, &reader, bounded);
+                try reader.finish();
+                try writeRaw(&next, self.bytes);
+            }
             writer.* = next;
         }
 
         pub fn iterator(self: @This()) Iterator {
-            return .{ .reader = .{ .input = self.bytes }, .remaining = self.count, .limits = self.limits };
+            return .{ .reader = .{ .input = self.bytes }, .remaining = self.count, .limits = self.limits, .values = self.values };
         }
 
+        /// Validates a headerless vector view without allocating or retaining a reader.
+        pub fn fromBytes(bytes: []const u8, count: u32, limits: Limits) Error!@This() {
+            if (count > limits.max_vector_items or count > @import("std").math.maxInt(i32)) return error.LengthLimit;
+            var reader: tl.Reader = .{ .input = bytes };
+            for (0..count) |_| _ = try readItem(T, &reader, limits);
+            try reader.finish();
+            return .{ .bytes = bytes, .count = count, .limits = limits };
+        }
         pub fn decode(body: []const u8, limits: Limits) Error!@This() {
             var reader: tl.Reader = .{ .input = body };
             const vector = try decodePrefix(&reader, limits);

@@ -62,7 +62,7 @@ jobs:
           version: '0.14.1'
           use-cache: false
       - name: Check owned Zig source formatting
-        run: zig fmt --check build.zig build.zig.zon src tests tools examples --exclude src/api/generated.zig
+        run: zig fmt --check build.zig build.zig.zon src tests tools examples
 
   mox:
     name: Mox (${{ matrix.os }}, ReleaseSafe)

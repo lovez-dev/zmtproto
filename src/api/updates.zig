@@ -16,16 +16,16 @@ pub const Peer = union(enum) {
     chat: i64,
     channel: i64,
 
-    pub fn decodePrefix(reader: *tl.Reader, _: Limits) Error!Peer {
-        var r = reader.*;
-        const value: Peer = switch (try r.readInt(u32)) {
-            api.constructor_ids.peerUser => .{ .user = try r.readInt(i64) },
-            api.constructor_ids.peerChat => .{ .chat = try r.readInt(i64) },
-            api.constructor_ids.peerChannel => .{ .channel = try r.readInt(i64) },
-            else => return error.UnexpectedConstructor,
+    pub fn fromTl(value: api.full.Peer) Peer {
+        return switch (value) {
+            .peerUser => |peer| .{ .user = peer.user_id },
+            .peerChat => |peer| .{ .chat = peer.chat_id },
+            .peerChannel => |peer| .{ .channel = peer.channel_id },
         };
-        reader.* = r;
-        return value;
+    }
+
+    pub fn decodePrefix(reader: *tl.Reader, limits: Limits) Error!Peer {
+        return fromTl(try api.full.Peer.decodePrefix(reader, limits));
     }
 };
 

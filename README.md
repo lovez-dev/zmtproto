@@ -51,38 +51,40 @@ Use Zig 0.14.1. Runtime codecs use caller-provided storage; the socket backend i
 
 ### API codecs
 
-The pinned subset in `schema/selected_api.tl` generates `api.InputUser`, `api.UsersGetUsers`, and `api.ImportBotAuthorization` request codecs, plus `api.User`, `api.UsersGetUsersResult`, and `api.Authorization` response decoders. Regeneration and its checks run offline:
+`schema/api.tl` and `schema/pfs.tl` generate the layer-232 type and method catalog in `api.full`, with constructor IDs in `api.constructor_ids`. Method types expose their response type as `Result`. The bounded message, synchronization, file-transfer and DC helpers use these codecs while retaining their application-specific validation. Regeneration and its checks run offline:
 
 ```sh
 zig build generate-api
 zig build check-generated test-codegen
 ```
 
-Pass the `.completed.success` bytes of a matched `users.getUsers` reply to `api.UsersGetUsersResult.decode`. For `auth.importBotAuthorization`, call `api.Authorization.decode` and handle both `.authorization` and `.authorization_sign_up_required`.
+Pass unpacked bytes from a matched `users.getUsers` reply to `api.full.UsersGetUsers.Result.decode`. For `auth.importBotAuthorization`, call `api.full.AuthImportBotAuthorization.Result.decode` and handle `.authorization` or `.authorizationSignUpRequired`.
 
 ```zig
-const users = try zmtproto.api.UsersGetUsersResult.decode(result_bytes, .{});
+const users = try zmtproto.api.full.UsersGetUsers.Result.decode(result_bytes, .{});
 var entries = users.iterator();
 while (try entries.next()) |user| {
     const id = switch (user) {
         .user => |profile| profile.id,
-        .user_empty => |empty| empty.id,
+        .userEmpty => |empty| empty.id,
     };
     std.debug.print("User ID: {d}\n", .{id});
 }
 ```
 
-Response decoders take `api.ResponseLimits` and borrow strings, bytes, and vectors from the input. Keep their input storage unchanged while using a decoded value or iterator. Vectors validate all elements before returning and decode elements again as the iterator advances. See [schema/provenance.md](schema/provenance.md) for the supported constructors. API decoders expect unpacked TL bytes; the session receive path can expand gzip wrappers into caller-provided storage.
+Response decoders take `api.ResponseLimits` and borrow strings, bytes, and vectors from the input. Keep that storage unchanged while using any decoded value or iterator. Acyclic nested objects are typed values; recursive edges are validated views exposed through `.value()`. Vectors validate all elements before returning and decode them again as iterators advance. `api.full.Vector(T).fromSlice(items, limits)` borrows caller-owned typed elements for allocation-free request encoding. Encoder errors leave the writer position unchanged; response limits do not impose an arbitrary 4096-byte ceiling on outgoing text or file parts. See [schema/provenance.md](schema/provenance.md) for schema sources. API decoders expect unpacked TL bytes; the session receive path can expand gzip wrappers into caller-provided storage.
+
+Generated `encode` uses a depth budget of 64. Use `encodeWithLimits(writer, limits)` to choose a smaller budget; recursive typed vectors return `DepthLimit` instead of exhausting the stack. Decoded views and caller-owned vector elements must remain unchanged until encoding finishes.
 
 `api.messages.SendMessage` encodes a text-only `messages.sendMessage` request with a selected user, chat, channel, or self peer. Set a nonzero `random_id` once per logical message and retain it if deliberately retrying. The local byte bound is 16384; Telegram also applies its own text and permission limits. Optional `silent` and `no_webpage` flags are supported. No automatic retry or recipient lookup is performed.
 
-`api.messages.GetState` encodes `updates.getState`; decode its result with `api.messages.State.decode`. `api.updates.Updates.decode` (also available as `api.messages.Updates.decode`) supports all seven Updates envelopes, including `updates`, `updatesCombined`, short private/group text messages, and `updateShort`. Containers validate every update, user and chat before returning views. The selected Update families cover new/edited text, message-ID mappings, deletes, read state, user status and typing/cancel notifications. Text messages support entities, forward/reply headers and selected scalar metadata. Short group messages expose the sender as `user_id` and the group as `chat_id`. Raw message flag words retain presence-only booleans.
+`api.messages.GetState` encodes `updates.getState`; decode its result with `api.messages.State.decode(bytes, limits)`. `api.updates.Updates.decode` (also available as `api.messages.Updates.decode`) supports all seven Updates envelopes, including `updates`, `updatesCombined`, short private/group text messages, and `updateShort`. Containers validate every update, user and chat before returning views. The selected Update families cover new/edited text, message-ID mappings, deletes, read state, user status and typing/cancel notifications. Text messages support entities, forward/reply headers and selected scalar metadata. Short group messages expose the sender as `user_id` and the group as `chat_id`. Raw message flag words retain presence-only booleans.
 
 `api.updates.Message.service` decodes `messageService` only with `messageActionSetMessagesTTL`. It exposes the period, optional `auto_setting_from`, service metadata and the existing bounded reply-header subset. Service reactions and all other service actions fail explicitly. The Bot example ignores this non-text variant without creating replies; its update still participates in pts/seq sequencing and difference recovery.
 
 Chat objects cover empty/forbidden forms plus the real `channel` constructor that channel traffic needs. Nonempty media, reply keyboards, reactions, reply counters, rich quotes/messages, fact checks, and suggested posts require additional codecs. Unknown constructors and flags fail explicitly; no unknown TL object is silently skipped. `api.update_sync` provides sequencing/difference primitives; the Bot example combines them with durable application effects and recovery policy.
 
-`api.channel_sync` adds channel/group support. `GetChannelDifference` encodes `updates.getChannelDifference`; `Difference.decode` handles the empty, complete, sliced and too-long forms, and `Dialog` decodes the `channelDifferenceTooLong` header while validating and discarding notify settings and empty drafts. Channel `pts` is a per-channel cursor independent of the global `pts`/`seq` state: `checkPts`/`advancePts` validate a candidate, and a gap stops the page instead of publishing partial effects. `api.updates.Updates` also decodes the five channel update families and the real `channel#7ad15240` chat, so a channel difference page reuses the text and service codecs.
+`api.channel_sync` adds channel/group support. `GetChannelDifference` encodes `updates.getChannelDifference`; range filters use boxed `MessageRange` elements from `Ranges.fromSlice` and validate newest-first ordering. `Difference.decode` handles empty, complete and too-long responses, and `Dialog` retains the counters from a `channelDifferenceTooLong` header while generated codecs validate its nested settings and drafts. Channel `pts` is a per-channel cursor independent of global `pts`/`seq`: `checkPts`/`advancePts` validate a candidate, and a gap stops the page instead of publishing partial effects. Message, update, chat and user views retain the bounded text/service adapter semantics.
 
 `api.upload` implements file transfer with the documented rules enforced rather than assumed: parts never exceed 512 KiB, non-final parts are exactly `part_size` and every `part_size` is a 1 KiB multiple dividing 512 KiB, `SaveBigFilePart` requires a negative client file ID below 10^15 and an in-range part index, and `GetFile` requires 1 KiB-aligned offsets and limits that never cross a 1 MiB window. `FileId.random` yields a negative client ID, `partCount` bounds a transfer to 4096 parts, and `UploadFile.decode` returns inline bytes or surfaces a CDN redirect without following it. `UploadedDocument`/`UploadMedia`/`SendMedia` cover document upload and captioning; photo uploads, thumbnails, stickers and CDN part transfer remain outside this subset.
 
@@ -334,7 +336,7 @@ The real CLI separately checks `StateInUse` while the fixture holds the lock and
 The [Offline checks workflow](.github/workflows/offline.yml) runs core tests and generated-code checks on native Linux, Windows, and macOS runners in Debug and ReleaseSafe with Zig 0.14.1. It also checks owned Zig source formatting. The manually dispatched optional mox matrix runs the native loopback tests, the socket-free probes, the example builds and the offline process lifecycle checks with `-Dwith-mox=true -Doptimize=ReleaseSafe`. Run the formatting check locally with:
 
 ```sh
-zig fmt --check build.zig build.zig.zon src tests tools examples --exclude src/api/generated.zig
+zig fmt --check build.zig build.zig.zon src tests tools examples
 ```
 
 Use **Run workflow** with `with_mox` enabled to add ReleaseSafe loopback tests, socket-free probe tests, and compilation of the Bot and auth-key probe examples on all three platforms. These checks use no credentials and make no Telegram connection. Runner setup downloads the toolchain, and optional mox builds may fetch the pinned dependency; the workflow does not enforce network isolation. Zig build caches are not restored or saved by the workflow.
