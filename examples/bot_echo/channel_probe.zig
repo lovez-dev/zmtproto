@@ -308,7 +308,7 @@ fn locateChannelDifference(bytes: []const u8) void {
             if (!locateVector(zmt.api.channel_sync.Message, &r, "new_messages")) return;
             if (!locateVector(zmt.api.channel_sync.Update, &r, "other_updates")) return;
             if (!locateVector(zmt.api.channel_sync.Chat, &r, "chats")) return;
-            _ = locateVector(zmt.api.User, &r, "users");
+            _ = locateVector(zmt.api.full.User, &r, "users");
         },
         zmt.api.constructor_ids.@"updates.channelDifferenceTooLong" => { // channelDifferenceTooLong
             if (flags & 0x2 != 0) _ = r.readInt(i32) catch return;
@@ -319,7 +319,7 @@ fn locateChannelDifference(bytes: []const u8) void {
             };
             if (!locateVector(zmt.api.channel_sync.Message, &r, "messages")) return;
             if (!locateVector(zmt.api.channel_sync.Chat, &r, "chats")) return;
-            _ = locateVector(zmt.api.User, &r, "users");
+            _ = locateVector(zmt.api.full.User, &r, "users");
         },
         else => std.debug.print("  unrecognised outer constructor.\n", .{}),
     }

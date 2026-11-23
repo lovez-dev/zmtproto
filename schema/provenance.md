@@ -1,27 +1,20 @@
 # Telegram TL schema subset provenance
 
-`selected_api.tl` preserves 51 exact constructor and request lines from the official TDLib schema. The first four cover the original request codecs.
-
-- `inputUserSelf` and `inputUser`: telegram_api.tl lines 47-48
-- `auth.importBotAuthorization`: telegram_api.tl line 2428
-- `users.getUsers`: telegram_api.tl line 2580
-
 Upstream: https://github.com/tdlib/td/blob/50fe7f080e249c0d5ce58086d9ba6e0e8de26a90/td/generate/scheme/telegram_api.tl
 Pinned commit: `50fe7f080e249c0d5ce58086d9ba6e0e8de26a90`
 
-`api.tl` contains the full upstream `telegram_api.tl` from this commit with one added header, `// LAYER 232`. The layer comes from `td/telegram/Version.h` at the same commit. The generator reads `api.tl` and `pfs.tl` to produce the constructor ID catalog.
+`api.tl` contains the full upstream `telegram_api.tl` from this commit with one added header, `// LAYER 232`. The layer comes from `td/telegram/Version.h` at the same commit. The generator reads `api.tl` and `pfs.tl` to produce the constructor ID catalog and the full `api.full` codecs.
 
 | Artifact | SHA-256 | Bytes |
 | --- | --- | ---: |
 | Full upstream telegram_api.tl at pinned commit | `6628b4c4457112b819f4bd35104170b3610822eed4a54240a304adb28cb66ec6` | 295204 |
-| Full upstream mtproto_api.tl at pinned commit (checked, not needed by selected API subset) | `bde4942be06dc112dfc655e2a8aa5163a4e3aa0d859d7840cfc76ec3a00654c4` | 4057 |
-| Committed subset, schema/selected_api.tl | `bcf6d13b0279f12461a1f7630306fc5243059b810a802fa5af4ac4cde5b68800` | 5869 |
+| Full upstream mtproto_api.tl at pinned commit (checked, not needed by the generator) | `bde4942be06dc112dfc655e2a8aa5163a4e3aa0d859d7840cfc76ec3a00654c4` | 4057 |
 
-The response section retains upstream order within its 47 selected constructors. It covers `User`, `auth.Authorization`, and their nested response types. The input-only `inputMessageEntityMentionName`, `inputEmojiStatusCollectible`, and `inputPeerColorCollectible` constructors are outside the supported response subset. Generation, tests, and builds use the committed subset offline.
+`api.full` covers every constructor and request in the full upstream schema, including `User`, `auth.Authorization`, `Vector<User>`, and the request types such as `users.getUsers` and `auth.importBotAuthorization`. Generation, tests, and builds use the committed schemas offline.
 
 ## Coverage boundary
 
-The request generator emits two `InputUser` variants and codecs for `users.getUsers` and `auth.importBotAuthorization`. The response generator emits boxed decoders for the selected response families, including `User`, `auth.Authorization`, and `Vector<User>`. It supports flag words, presence-only booleans, optional fields, nested objects, and vectors in this subset. Unknown flag bits and constructor IDs fail decoding. Each response decoder accepts caller-defined limits for strings, bytes, and vector items. Response vectors validate elements when decoded and borrow the wire bytes for iteration. Runtime codecs allocate nothing.
+The generator supports flag words, presence-only booleans, optional fields, nested objects, and vectors throughout the full schema. Unknown flag bits and constructor IDs fail decoding. Each decoder accepts caller-defined limits for strings, bytes, vector items, and nesting depth. Response vectors validate elements when decoded and borrow the wire bytes for iteration. Runtime codecs allocate nothing.
 
 ## Connection initialization
 
@@ -31,7 +24,7 @@ The request generator emits two `InputUser` variants and codecs for `users.getUs
 
 `src/api/messages.zig` implements `messages.sendMessage#fef48f62`, `updates.getState#edd4882a`, and `updates.state#a56c2a3e` using the same pinned schema, with self/user/chat/channel `InputPeer` constructors. Only silent/no-webpage send options are exposed.
 
-`schema/message_updates.tl` retains 33 exact upstream declarations for the handwritten `src/api/updates.zig` codecs: SHA-256 `88d6a399ef22486c48e1020702b6235c024d7a45ec15ec49c8ebbe29ff65c3c8`, 5842 bytes. The offline generator tests verify this pin. It includes all seven Updates envelopes, Peer variants, text/empty/service messages, the channel-create and set-messages-TTL actions, forward/reply headers, empty/forbidden Chat forms, new/edit/mapping/delete/read/status/typing updates, and typing/cancel actions. Nested User, MessageEntity, RestrictionReason and UserStatus objects use the original generated subset. The declarations describe complete upstream types; runtime support is deliberately narrower.
+`schema/message_updates.tl` retains 33 exact upstream declarations for the handwritten `src/api/updates.zig` codecs: SHA-256 `88d6a399ef22486c48e1020702b6235c024d7a45ec15ec49c8ebbe29ff65c3c8`, 5842 bytes. The offline generator tests verify this pin. It includes all seven Updates envelopes, Peer variants, text/empty/service messages, the channel-create and set-messages-TTL actions, forward/reply headers, empty/forbidden Chat forms, new/edit/mapping/delete/read/status/typing updates, and typing/cancel actions. Nested User, MessageEntity, RestrictionReason and UserStatus objects use the full generated `api.full` codecs. The declarations describe complete upstream types; runtime support is deliberately narrower.
 
 `messageService#7a800e0a`, `messageActionChannelCreate#95d2ac92` and `messageActionSetMessagesTTL#3c134d7b` are exact declarations from upstream lines 151, 181 and 199 at the pinned commit (layer 232). Service messages support only these two actions: the channel-create title string and the TTL `period:int` with optional `auto_setting_from:long`; their optional reply header uses the existing bounded subset. Service reactions remain unsupported. The Bot example ignores decoded service messages while retaining their outer pts/seq rules, including difference pages.
 
@@ -62,8 +55,8 @@ Text messages reject nonempty media, reply markup, reactions, replies counters, 
 From the repository root:
 
 ```sh
-zig run tools/tl_codegen.zig -- schema/selected_api.tl src/api/generated.zig
-zig run tools/tl_codegen.zig -- schema/selected_api.tl --check
+zig run tools/tl_codegen.zig -- src/api/generated.zig
+zig run tools/tl_codegen.zig -- --check
 zig test tools/tl_codegen.zig -ODebug
 zig test src/api_test.zig -ODebug
 ```

@@ -72,7 +72,7 @@ pub const ReplyHeader = union(enum) {
         from: ?ForwardHeader,
         top_id: ?i32,
         quote_text: ?[]const u8,
-        quote_entities: ?Vector(api.MessageEntity),
+        quote_entities: ?Vector(api.full.MessageEntity),
         quote_offset: ?i32,
         todo_item_id: ?i32,
         poll_option: ?[]const u8,
@@ -93,7 +93,7 @@ pub const ReplyHeader = union(enum) {
             .from = if (has(flags, 5)) try ForwardHeader.decode(r, limits) else null,
             .top_id = if (has(flags, 1)) try r.readInt(i32) else null,
             .quote_text = if (has(flags, 6)) try r.readString(limits.max_string_bytes) else null,
-            .quote_entities = if (has(flags, 7)) try Vector(api.MessageEntity).decodePrefix(r, limits) else null,
+            .quote_entities = if (has(flags, 7)) try Vector(api.full.MessageEntity).decodePrefix(r, limits) else null,
             .quote_offset = if (has(flags, 10)) try r.readInt(i32) else null,
             .todo_item_id = if (has(flags, 11)) try r.readInt(i32) else null,
             .poll_option = if (has(flags, 12)) try r.readBytes(limits.max_blob_bytes) else null,
@@ -117,13 +117,13 @@ pub const TextMessage = struct {
     reply_to: ?ReplyHeader,
     date: i32,
     message: []const u8,
-    entities: ?Vector(api.MessageEntity),
+    entities: ?Vector(api.full.MessageEntity),
     views: ?i32,
     forwards: ?i32,
     edit_date: ?i32,
     post_author: ?[]const u8,
     grouped_id: ?i64,
-    restriction_reason: ?Vector(api.RestrictionReason),
+    restriction_reason: ?Vector(api.full.RestrictionReason),
     ttl_period: ?i32,
     quick_reply_shortcut_id: ?i32,
     effect: ?i64,
@@ -169,13 +169,13 @@ pub const TextMessage = struct {
             .reply_to = reply,
             .date = date,
             .message = text,
-            .entities = if (has(flags, 7)) try Vector(api.MessageEntity).decodePrefix(r, limits) else null,
+            .entities = if (has(flags, 7)) try Vector(api.full.MessageEntity).decodePrefix(r, limits) else null,
             .views = if (has(flags, 10)) try r.readInt(i32) else null,
             .forwards = if (has(flags, 10)) try r.readInt(i32) else null,
             .edit_date = if (has(flags, 15)) try r.readInt(i32) else null,
             .post_author = if (has(flags, 16)) try r.readString(limits.max_string_bytes) else null,
             .grouped_id = if (has(flags, 17)) try r.readInt(i64) else null,
-            .restriction_reason = if (has(flags, 22)) try Vector(api.RestrictionReason).decodePrefix(r, limits) else null,
+            .restriction_reason = if (has(flags, 22)) try Vector(api.full.RestrictionReason).decodePrefix(r, limits) else null,
             .ttl_period = if (has(flags, 25)) try r.readInt(i32) else null,
             .quick_reply_shortcut_id = if (has(flags, 30)) try r.readInt(i32) else null,
             .effect = if (has(flags2, 2)) try r.readInt(i64) else null,
@@ -358,16 +358,16 @@ pub const Chat = union(enum) {
                 if (has(flags, 6)) _ = try r.readString(limits.max_string_bytes); // username
                 try skipChatPhoto(&r, limits);
                 const date = try r.readInt(i32);
-                if (has(flags, 9)) _ = try Vector(api.RestrictionReason).decodePrefix(&r, limits);
+                if (has(flags, 9)) _ = try Vector(api.full.RestrictionReason).decodePrefix(&r, limits);
                 if (has(flags, 14)) try skipChatAdminRights(&r);
                 if (has(flags, 15)) try skipChatBannedRights(&r);
                 if (has(flags, 18)) try skipChatBannedRights(&r);
                 const participants_count: ?i32 = if (has(flags, 17)) try r.readInt(i32) else null;
-                if (has(flags2, 0)) _ = try Vector(api.Username).decodePrefix(&r, limits);
-                if (has(flags2, 4)) _ = try api.RecentStory.decodePrefix(&r, limits);
-                if (has(flags2, 7)) _ = try api.PeerColor.decodePrefix(&r, limits);
-                if (has(flags2, 8)) _ = try api.PeerColor.decodePrefix(&r, limits);
-                if (has(flags2, 9)) _ = try api.EmojiStatus.decodePrefix(&r, limits);
+                if (has(flags2, 0)) _ = try Vector(api.full.Username).decodePrefix(&r, limits);
+                if (has(flags2, 4)) _ = try api.full.RecentStory.decodePrefix(&r, limits);
+                if (has(flags2, 7)) _ = try api.full.PeerColor.decodePrefix(&r, limits);
+                if (has(flags2, 8)) _ = try api.full.PeerColor.decodePrefix(&r, limits);
+                if (has(flags2, 9)) _ = try api.full.EmojiStatus.decodePrefix(&r, limits);
                 if (has(flags2, 10)) _ = try r.readInt(i32); // level
                 if (has(flags2, 11)) _ = try r.readInt(i32); // subscription_until_date
                 if (has(flags2, 13)) _ = try r.readInt(i64); // bot_verification_icon
@@ -401,7 +401,7 @@ pub const Update = union(enum) {
     read_history_outbox: struct { peer: Peer, max_id: i32, pts: i32, pts_count: i32 },
     read_messages_contents: struct { messages: Vector(i32), pts: i32, pts_count: i32, date: ?i32 },
     user_typing: struct { user_id: i64, top_msg_id: ?i32, action: enum { typing, cancel } },
-    user_status: struct { user_id: i64, status: api.UserStatus },
+    user_status: struct { user_id: i64, status: api.full.UserStatus },
     new_channel_message: struct { message: Message, pts: i32, pts_count: i32 },
     edit_channel_message: struct { message: Message, pts: i32, pts_count: i32 },
     delete_channel_messages: struct { channel_id: i64, messages: Vector(i32), pts: i32, pts_count: i32 },
@@ -439,7 +439,7 @@ pub const Update = union(enum) {
                     else => return error.UnexpectedConstructor,
                 } } };
             },
-            api.constructor_ids.updateUserStatus => .{ .user_status = .{ .user_id = try r.readInt(i64), .status = try api.UserStatus.decodePrefix(&r, limits) } },
+            api.constructor_ids.updateUserStatus => .{ .user_status = .{ .user_id = try r.readInt(i64), .status = try api.full.UserStatus.decodePrefix(&r, limits) } },
             api.constructor_ids.updateNewChannelMessage => .{ .new_channel_message = .{ .message = try Message.decodePrefix(&r, limits), .pts = try r.readInt(i32), .pts_count = try r.readInt(i32) } },
             api.constructor_ids.updateEditChannelMessage => .{ .edit_channel_message = .{ .message = try Message.decodePrefix(&r, limits), .pts = try r.readInt(i32), .pts_count = try r.readInt(i32) } },
             api.constructor_ids.updateDeleteChannelMessages => .{ .delete_channel_messages = .{ .channel_id = try r.readInt(i64), .messages = try Vector(i32).decodePrefix(&r, limits), .pts = try r.readInt(i32), .pts_count = try r.readInt(i32) } },
@@ -472,13 +472,13 @@ pub const ShortMessage = struct {
     fwd_from: ?ForwardHeader,
     via_bot_id: ?i64,
     reply_to: ?ReplyHeader,
-    entities: ?Vector(api.MessageEntity),
+    entities: ?Vector(api.full.MessageEntity),
     ttl_period: ?i32,
 };
 
 pub const Updates = union(enum) {
     too_long,
-    short_sent_message: struct { out: bool, id: i32, pts: i32, pts_count: i32, date: i32, entities: ?Vector(api.MessageEntity), ttl_period: ?i32 },
+    short_sent_message: struct { out: bool, id: i32, pts: i32, pts_count: i32, date: i32, entities: ?Vector(api.full.MessageEntity), ttl_period: ?i32 },
     short_message: ShortMessage,
     /// user_id carries from_id; chat_id identifies the group.
     short_chat_message: ShortMessage,
@@ -486,7 +486,7 @@ pub const Updates = union(enum) {
     updates: Container,
     combined: Container,
 
-    pub const Container = struct { updates: Vector(Update), users: Vector(api.User), chats: Vector(Chat), date: i32, seq_start: ?i32, seq: i32 };
+    pub const Container = struct { updates: Vector(Update), users: Vector(api.full.User), chats: Vector(Chat), date: i32, seq_start: ?i32, seq: i32 };
 
     pub fn isConstructor(tag: u32) bool {
         return switch (tag) {
@@ -516,7 +516,7 @@ pub const Updates = union(enum) {
         if (tag == api.constructor_ids.updates or tag == api.constructor_ids.updatesCombined) {
             const value: Container = .{
                 .updates = try Vector(Update).decodePrefix(r, limits),
-                .users = try Vector(api.User).decodePrefix(r, limits),
+                .users = try Vector(api.full.User).decodePrefix(r, limits),
                 .chats = try Vector(Chat).decodePrefix(r, limits),
                 .date = try r.readInt(i32),
                 .seq_start = if (tag == api.constructor_ids.updatesCombined) try r.readInt(i32) else null,
@@ -536,7 +536,7 @@ pub const Updates = union(enum) {
             .pts = try r.readInt(i32),
             .pts_count = try r.readInt(i32),
             .date = try r.readInt(i32),
-            .entities = if (has(flags, 7)) try Vector(api.MessageEntity).decodePrefix(r, limits) else null,
+            .entities = if (has(flags, 7)) try Vector(api.full.MessageEntity).decodePrefix(r, limits) else null,
             .ttl_period = if (has(flags, 25)) try r.readInt(i32) else null,
         } };
         const value: ShortMessage = .{
@@ -554,7 +554,7 @@ pub const Updates = union(enum) {
             .fwd_from = if (has(flags, 2)) try ForwardHeader.decode(r, limits) else null,
             .via_bot_id = if (has(flags, 11)) try r.readInt(i64) else null,
             .reply_to = if (has(flags, 3)) try ReplyHeader.decode(r, limits) else null,
-            .entities = if (has(flags, 7)) try Vector(api.MessageEntity).decodePrefix(r, limits) else null,
+            .entities = if (has(flags, 7)) try Vector(api.full.MessageEntity).decodePrefix(r, limits) else null,
             .ttl_period = if (has(flags, 25)) try r.readInt(i32) else null,
         };
         return if (tag == api.constructor_ids.updateShortChatMessage) .{ .short_chat_message = value } else .{ .short_message = value };

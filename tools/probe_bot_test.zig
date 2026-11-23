@@ -24,7 +24,9 @@ test "connection initialization has the layer and a directly embedded query" {
         .system_version = "s",
         .app_version = "a",
     };
-    try connection.encode(&writer, zmt.api.UsersGetUsers{ .id = &.{.self} });
+    const input_users = [_]zmt.api.full.InputUser{.{ .inputUserSelf = .{} }};
+    const query = zmt.api.full.UsersGetUsers{ .id = try zmt.api.full.Vector(zmt.api.full.InputUser).fromSlice(&input_users, .{}) };
+    try connection.encode(&writer, query);
     const expected = [_]u8{
         0x0d, 0x0d, 0x9b, 0xda, 232, 0, 0, 0, // invokeWithLayer
         0xa9, 0x5e, 0xcd, 0xc1, 0, 0,   0, 0, // initConnection, flags=0
@@ -39,7 +41,7 @@ test "connection initialization has the layer and a directly embedded query" {
     writer.position = 0;
     var invalid = connection;
     invalid.device_model = &@as([zmt.api.connection.max_metadata_bytes + 1]u8, @splat('x'));
-    try std.testing.expectError(error.LengthLimit, invalid.encode(&writer, zmt.api.UsersGetUsers{ .id = &.{.self} }));
+    try std.testing.expectError(error.LengthLimit, invalid.encode(&writer, query));
     try std.testing.expectEqual(@as(usize, 0), writer.position);
 }
 
@@ -56,7 +58,7 @@ test "probe authorizes then requests self and validates both decoded identities"
     try std.testing.expectEqual(@as(u32, 0), try reader.readInt(u32));
     try std.testing.expectEqual(credentials.api_id, try reader.readInt(i32));
     for (0..6) |_| _ = try reader.readString(256);
-    const request = try zmt.api.ImportBotAuthorization.decode(&reader, 256);
+    const request = try zmt.api.full.AuthImportBotAuthorization.decodePrefix(&reader, .{});
     try reader.finish();
     try std.testing.expectEqual(@as(i32, 0), request.flags);
     try std.testing.expectEqual(credentials.api_id, request.api_id);
@@ -75,11 +77,11 @@ test "probe authorizes then requests self and validates both decoded identities"
     try flow.encode(credentials, &writer);
     reader = .{ .input = try writer.written() };
     try std.testing.expectEqual(@as(u32, 0xbf9459b7), try reader.readInt(u32));
-    var users: [1]zmt.api.InputUser = undefined;
-    const self_query = try zmt.api.UsersGetUsers.decode(&reader, &users);
+    const self_query = try zmt.api.full.UsersGetUsers.decodePrefix(&reader, .{});
     try reader.finish();
-    try std.testing.expectEqual(@as(usize, 1), self_query.id.len);
-    try std.testing.expect(self_query.id[0] == .self);
+    try std.testing.expectEqual(@as(usize, 1), self_query.id.count);
+    var self_query_ids = self_query.id.iterator();
+    try std.testing.expect((try self_query_ids.next()).? == .inputUserSelf);
 
     var mismatch = self_result;
     mismatch[20] = 43;

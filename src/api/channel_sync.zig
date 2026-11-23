@@ -140,7 +140,7 @@ pub const Difference = union(enum) {
         dialog: Dialog,
         messages: Vector(Message),
         chats: Vector(Chat),
-        users: Vector(api.User),
+        users: Vector(api.full.User),
     },
 
     pub const Page = struct {
@@ -150,7 +150,7 @@ pub const Difference = union(enum) {
         new_messages: Vector(Message),
         other_updates: Vector(Update),
         chats: Vector(Chat),
-        users: Vector(api.User),
+        users: Vector(api.full.User),
     };
 
     pub fn decode(body: []const u8, limits: Limits) Error!Difference {
@@ -170,7 +170,7 @@ pub const Difference = union(enum) {
                 .dialog = try Dialog.fromTl(page.dialog),
                 .messages = try Vector(Message).fromBytes(page.messages.bytes, page.messages.count, page.messages.limits),
                 .chats = try Vector(Chat).fromBytes(page.chats.bytes, page.chats.count, page.chats.limits),
-                .users = try Vector(api.User).fromBytes(page.users.bytes, page.users.count, page.users.limits),
+                .users = try Vector(api.full.User).fromBytes(page.users.bytes, page.users.count, page.users.limits),
             } },
             .channelDifference => |page| .{ .complete = .{
                 .final = page.final,
@@ -179,7 +179,7 @@ pub const Difference = union(enum) {
                 .new_messages = try Vector(Message).fromBytes(page.new_messages.bytes, page.new_messages.count, page.new_messages.limits),
                 .other_updates = try Vector(Update).fromBytes(page.other_updates.bytes, page.other_updates.count, page.other_updates.limits),
                 .chats = try Vector(Chat).fromBytes(page.chats.bytes, page.chats.count, page.chats.limits),
-                .users = try Vector(api.User).fromBytes(page.users.bytes, page.users.count, page.users.limits),
+                .users = try Vector(api.full.User).fromBytes(page.users.bytes, page.users.count, page.users.limits),
             } },
         };
         switch (value) {

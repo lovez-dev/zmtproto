@@ -71,7 +71,10 @@ test "encrypted RPC requests, out-of-order success/error results and local cance
     // The generated request body is carried unchanged by the encrypted envelope.
     var request_storage: [32]u8 = undefined;
     var writer: zmt.tl.Writer = .{ .output = &request_storage };
-    try (zmt.api.UsersGetUsers{ .id = &.{.self} }).encode(&writer);
+    const input_users = [_]zmt.api.full.InputUser{.{ .inputUserSelf = .{} }};
+    try (zmt.api.full.UsersGetUsers{
+        .id = try zmt.api.full.Vector(zmt.api.full.InputUser).fromSlice(&input_users, .{}),
+    }).encode(&writer);
     var ciphertext: [256]u8 = undefined;
     const packet = try encrypted.encode(.{
         .auth_key_id = zmt.crypto.kdf.authKeyId(&key),
@@ -87,10 +90,10 @@ test "encrypted RPC requests, out-of-order success/error results and local cance
         .direction = .client_to_server,
     });
     var reader: zmt.tl.Reader = .{ .input = request.body };
-    var users: [1]zmt.api.InputUser = undefined;
-    const method = try zmt.api.UsersGetUsers.decode(&reader, &users);
+    const method = try zmt.api.full.UsersGetUsers.decodePrefix(&reader, .{});
     try reader.finish();
-    try std.testing.expect(method.id[0] == .self);
+    var method_ids = method.id.iterator();
+    try std.testing.expect((try method_ids.next()).? == .inputUserSelf);
     try std.testing.expectEqual(b.message_id.value, request.header.message_id.value);
 
     const users_result = [_]u8{
@@ -114,9 +117,9 @@ test "encrypted RPC requests, out-of-order success/error results and local cance
     const failure = events[0].response.?.completed.rpc_error;
     try std.testing.expectEqual(@as(i32, 400), failure.code);
     try std.testing.expectEqualStrings("BAD_REQUEST", failure.message);
-    const decoded_users = try zmt.api.UsersGetUsersResult.decode(events[1].response.?.completed.success, .{});
+    const decoded_users = try zmt.api.full.UsersGetUsers.Result.decode(events[1].response.?.completed.success, .{});
     var user_iter = decoded_users.iterator();
-    try std.testing.expectEqual(@as(i64, 42), (try user_iter.next()).?.user_empty.id);
+    try std.testing.expectEqual(@as(i64, 42), (try user_iter.next()).?.userEmpty.id);
     try std.testing.expect((try user_iter.next()) == null);
     try std.testing.expectEqual(@as(usize, 0), state.pendingCount());
     try std.testing.expectEqual(@as(?u64, null), state.nextDeadline());
@@ -160,7 +163,7 @@ test "encrypted RPC authorization decodes a full bot user" {
     var output: [1]rpc_session.Event = undefined;
     const response = try result(request.message_id.value, &auth_object, &body);
     const events = try receive(&state, &key, base + 1, 1, response, 1, &plaintext, &scratch, &output);
-    const auth = (try zmt.api.Authorization.decode(events[0].response.?.completed.success, .{})).authorization;
+    const auth = (try zmt.api.full.AuthAuthorization.decode(events[0].response.?.completed.success, .{})).authorization;
     try std.testing.expect(auth.future_auth_token == null);
     try std.testing.expect(auth.user.user.self and auth.user.user.bot);
     try std.testing.expectEqual(@as(i64, 42), auth.user.user.id);

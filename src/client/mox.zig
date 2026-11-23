@@ -234,7 +234,11 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                 api_id: i32,
                 pub fn encode(query: @This(), writer: *zmt.tl.Writer) !void {
                     try writer.writeInt(u32, 0xbf9459b7);
-                    try (zmt.api.connection.Init{ .api_id = query.api_id, .app_version = "0.0.0", .device_model = "zmtproto bot", .system_version = @tagName(@import("builtin").os.tag) }).encode(writer, zmt.api.UsersGetUsers{ .id = &.{.self} });
+                    const input_users = [_]zmt.api.full.InputUser{.{ .inputUserSelf = .{} }};
+                    const users_query = zmt.api.full.UsersGetUsers{
+                        .id = try zmt.api.full.Vector(zmt.api.full.InputUser).fromSlice(&input_users, .{}),
+                    };
+                    try (zmt.api.connection.Init{ .api_id = query.api_id, .app_version = "0.0.0", .device_model = "zmtproto bot", .system_version = @tagName(@import("builtin").os.tag) }).encode(writer, users_query);
                 }
             };
             const until = self.loop.now() + operation_timeout;
@@ -268,7 +272,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                                     return error.IdentityRpcError;
                                 },
                             };
-                            const users = try zmt.api.UsersGetUsersResult.decode(body, .{});
+                            const users = try zmt.api.full.UsersGetUsers.Result.decode(body, .{});
                             if (users.count != 1) return error.UnexpectedBotIdentity;
                             var it = users.iterator();
                             const user = (try it.next()).?;

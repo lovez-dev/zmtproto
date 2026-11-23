@@ -75,23 +75,21 @@ pub fn build(b: *std.Build) void {
     const generate = b.addRunArtifact(codegen);
     generate.setCwd(b.path("."));
     generate.has_side_effects = true;
-    generate.addArgs(&.{ "schema/selected_api.tl", "src/api/generated.zig" });
+    generate.addArgs(&.{"src/api/generated.zig"});
     b.step("generate-api", "Regenerate the pinned supported API subset offline").dependOn(&generate.step);
 
     const check_generated = b.addRunArtifact(codegen);
     check_generated.setCwd(b.path("."));
-    check_generated.addFileInput(b.path("schema/selected_api.tl"));
     check_generated.addFileInput(b.path("schema/api.tl"));
     check_generated.addFileInput(b.path("schema/pfs.tl"));
     check_generated.addFileInput(b.path("src/api/generated.zig"));
-    check_generated.addArgs(&.{ "schema/selected_api.tl", "--check" });
+    check_generated.addArgs(&.{"--check"});
     b.step("check-generated", "Check generated API source against the pinned schema offline").dependOn(&check_generated.step);
 
     const run_codegen_tests = b.addRunArtifact(b.addTest(.{ .root_module = codegen_module }));
     run_codegen_tests.setCwd(b.path("."));
     for ([_][]const u8{
         "schema/api.tl",
-        "schema/selected_api.tl",
         "schema/message_updates.tl",
         "schema/update_sync.tl",
         "schema/channel_sync.tl",

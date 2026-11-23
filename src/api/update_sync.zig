@@ -47,7 +47,7 @@ pub const Difference = union(enum) {
         new_encrypted_messages: Vector(EncryptedMessage),
         other_updates: Vector(api.updates.Update),
         chats: Vector(api.updates.Chat),
-        users: Vector(api.User),
+        users: Vector(api.full.User),
         state: State,
     };
 
@@ -58,7 +58,7 @@ pub const Difference = union(enum) {
             .new_encrypted_messages = try Vector(EncryptedMessage).fromBytes(page.new_encrypted_messages.bytes, page.new_encrypted_messages.count, page.new_encrypted_messages.limits),
             .other_updates = try Vector(api.updates.Update).fromBytes(page.other_updates.bytes, page.other_updates.count, page.other_updates.limits),
             .chats = try Vector(api.updates.Chat).fromBytes(page.chats.bytes, page.chats.count, page.chats.limits),
-            .users = try Vector(api.User).fromBytes(page.users.bytes, page.users.count, page.users.limits),
+            .users = try Vector(api.full.User).fromBytes(page.users.bytes, page.users.count, page.users.limits),
             .state = state,
         };
     }

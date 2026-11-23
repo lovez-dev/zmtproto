@@ -49,7 +49,10 @@ pub const Flow = union(enum) {
             },
             .get_me => {
                 try writer.writeInt(u32, 0xbf9459b7); // invokeWithoutUpdates
-                try (api.UsersGetUsers{ .id = &.{.self} }).encode(writer);
+                const input_users = [_]api.full.InputUser{.{ .inputUserSelf = .{} }};
+                try (api.full.UsersGetUsers{
+                    .id = try api.full.Vector(api.full.InputUser).fromSlice(&input_users, .{}),
+                }).encode(writer);
             },
             .done => return error.ProbeComplete,
         }
@@ -64,24 +67,24 @@ pub const Flow = union(enum) {
         };
         switch (self.*) {
             .authorize => {
-                const auth = switch (try api.Authorization.decode(body, .{})) {
+                const auth = switch (try api.full.AuthAuthorization.decode(body, .{})) {
                     .authorization => |auth| auth,
-                    .authorization_sign_up_required => return error.UnexpectedSignUp,
+                    .authorizationSignUpRequired => return error.UnexpectedSignUp,
                 };
                 const user = switch (auth.user) {
                     .user => |user| user,
-                    .user_empty => return error.ExpectedBotUser,
+                    .userEmpty => return error.ExpectedBotUser,
                 };
                 if (!user.bot or user.id <= 0) return error.ExpectedBotUser;
                 self.* = .{ .get_me = user.id };
             },
             .get_me => |id| {
-                const users = try api.UsersGetUsersResult.decode(body, .{ .max_vector_items = 1024 });
+                const users = try api.full.UsersGetUsers.Result.decode(body, .{ .max_vector_items = 1024 });
                 if (users.count != 1) return error.ExpectedOneSelfUser;
                 var it = users.iterator();
                 const user = switch ((try it.next()) orelse return error.ExpectedOneSelfUser) {
                     .user => |user| user,
-                    .user_empty => return error.ExpectedBotUser,
+                    .userEmpty => return error.ExpectedBotUser,
                 };
                 if (!user.bot or !user.self or user.id != id) return error.UnexpectedBotIdentity;
                 self.* = .done;

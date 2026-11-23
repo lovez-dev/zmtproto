@@ -54,7 +54,7 @@ test "selected sent and incoming short updates validate fields and optional enti
     try std.testing.expectEqual(@as(i32, 10), sent.pts);
     try std.testing.expectEqual(@as(?i32, 60), sent.ttl_period);
     var entities = sent.entities.?.iterator();
-    try std.testing.expectEqual(@as(i32, 2), (try entities.next()).?.message_entity_bold.length);
+    try std.testing.expectEqual(@as(i32, 2), (try entities.next()).?.messageEntityBold.length);
     for (0..body.len) |len| try std.testing.expectError(error.EndOfInput, messages.Updates.decode(body[0..len], .{}));
     try std.testing.expectError(error.LengthLimit, messages.Updates.decode(body, .{ .max_vector_items = 0 }));
     storage[5] |= 2; // unsupported media bit

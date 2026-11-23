@@ -46,7 +46,7 @@ pub const Flow = struct {
         std.crypto.secureZero(u8, std.mem.asBytes(self));
     }
 
-    pub fn learn(self: *Flow, user: api.User) void {
+    pub fn learn(self: *Flow, user: api.full.User) void {
         if (user != .user) return;
         const value = user.user;
         if (value.deleted or value.bot or value.min or self.allowed_user_id == null or value.id != self.allowed_user_id.?) return;
@@ -285,7 +285,7 @@ test "min peer hashes cannot replace full user information" {
     defer flow.clear();
     // Decode a minimal valid User from independent TL words.
     const bytes = [_]u8{ 0x83, 0xcc, 0xb8, 0xb1, 1, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0 };
-    var user = try api.User.decode(&bytes, .{});
+    var user = try api.full.User.decode(&bytes, .{});
     flow.learn(user);
     try std.testing.expectEqual(@as(i64, 7), flow.peer.?.access_hash);
     user.user.min = true;

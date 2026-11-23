@@ -166,7 +166,7 @@ const Runtime = struct {
                                 std.debug.print("Updates synchronized and checkpoint saved.\n", .{});
                             }
                         } else if (peer_request != null and result.request_message_id == peer_request.?) {
-                            const users = try zmt.api.UsersGetUsersResult.decode(try self.rpcBytes(outcome), .{});
+                            const users = try zmt.api.full.UsersGetUsers.Result.decode(try self.rpcBytes(outcome), .{});
                             self.candidate.* = self.current.*;
                             var it = users.iterator();
                             while (try it.next()) |user| self.candidate.flow.learn(user);
@@ -206,8 +206,10 @@ const Runtime = struct {
             try client.checkDeadlines();
             if (sync_request != null or (needs_sync and !drain_replies)) continue;
             if (self.options.echo and self.current.flow.peer == null and peer_request == null) {
-                const users = [_]zmt.api.InputUser{.{ .user = .{ .user_id = self.current.flow.allowed_user_id.?, .access_hash = 0 } }};
-                peer_request = try client.request(zmt.api.UsersGetUsers{ .id = &users }, loop.now() + timeout);
+                const input_users = [_]zmt.api.full.InputUser{.{ .inputUser = .{ .user_id = self.current.flow.allowed_user_id.?, .access_hash = 0 } }};
+                peer_request = try client.request(zmt.api.full.UsersGetUsers{
+                    .id = try zmt.api.full.Vector(zmt.api.full.InputUser).fromSlice(&input_users, .{}),
+                }, loop.now() + timeout);
             }
             if (peer_request != null) continue;
             if (!ready and !needs_sync) {

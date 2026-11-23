@@ -140,8 +140,9 @@ const Peer = struct { id: i64, access_hash: i64 };
 /// `messages.getDialogs` is outside the pinned subset, so the peer is resolved
 /// through a users query on the authorized ID instead.
 fn resolvePeer(client: *Client, loop: *mox.DefaultLoop, target: i64) !Peer {
-    const request_id = try client.request(zmt.api.UsersGetUsers{
-        .id = &.{.{ .user = .{ .user_id = target, .access_hash = 0 } }},
+    const input_users = [_]zmt.api.full.InputUser{.{ .inputUser = .{ .user_id = target, .access_hash = 0 } }};
+    const request_id = try client.request(zmt.api.full.UsersGetUsers{
+        .id = try zmt.api.full.Vector(zmt.api.full.InputUser).fromSlice(&input_users, .{}),
     }, loop.now() + timeout);
     for (0..64) |_| {
         const events = (try client.next(loop.now() + timeout)) orelse continue;
@@ -159,11 +160,11 @@ fn resolvePeer(client: *Client, loop: *mox.DefaultLoop, target: i64) !Peer {
                             return error.PeerLookupRejected;
                         },
                     };
-                    const users = try zmt.api.UsersGetUsersResult.decode(bytes, .{});
+                    const users = try zmt.api.full.UsersGetUsers.Result.decode(bytes, .{});
                     var it = users.iterator();
                     while (try it.next()) |user| switch (user) {
                         .user => |profile| if (profile.id == target) return .{ .id = profile.id, .access_hash = profile.access_hash orelse return error.MissingAccessHash },
-                        .user_empty => {},
+                        .userEmpty => {},
                     };
                     return error.PeerNotFound;
                 },

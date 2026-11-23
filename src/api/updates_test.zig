@@ -26,13 +26,13 @@ test "full and combined updates expose text, reply, forward, users and stable se
         try std.testing.expectEqual(@as(?i32, 41), message.reply_to.?.message.message_id);
         try std.testing.expectEqual(@as(?i64, 77), message.effect);
         var entities = message.entities.?.iterator();
-        try std.testing.expectEqual(@as(i32, 5), (try entities.next()).?.message_entity_bold.length);
+        try std.testing.expectEqual(@as(i32, 5), (try entities.next()).?.messageEntityBold.length);
         const sent = (try it.next()).?.message_id;
         try std.testing.expectEqual(@as(i64, 0x0102030405060708), sent.random_id);
         try std.testing.expectEqual(@as(i32, 42), sent.id);
         try std.testing.expect((try it.next()) == null);
         var users = container.users.iterator();
-        try std.testing.expectEqual(@as(i64, 100), (try users.next()).?.user_empty.id);
+        try std.testing.expectEqual(@as(i64, 100), (try users.next()).?.userEmpty.id);
         try std.testing.expectEqual(@as(u32, 0), container.chats.count);
         const start = @intFromPtr(body.ptr);
         try std.testing.expect(@intFromPtr(message.message.ptr) >= start and @intFromPtr(message.message.ptr) + message.message.len <= start + body.len);
@@ -126,7 +126,7 @@ test "short updates cover status, typing, reads, deletes, edits and message mapp
                 try std.testing.expectEqual(@as(i64, 100), value.user_id);
                 try std.testing.expect(value.action == .typing);
             },
-            .user_status => |value| try std.testing.expect(value.status == .user_status_empty),
+            .user_status => |value| try std.testing.expect(value.status == .userStatusEmpty),
             .delete_messages => |value| {
                 var it = value.messages.iterator();
                 try std.testing.expectEqual(@as(i32, 42), (try it.next()).?);
