@@ -2,9 +2,13 @@ const std = @import("std");
 const api = @import("generated.zig");
 const tl = @import("../tl/root.zig");
 
+fn isHelper(comptime name: []const u8) bool {
+    return std.mem.eql(u8, name, "readValue") or std.mem.eql(u8, name, "writeValue");
+}
 test "all full-schema decoders reject truncated constructor IDs" {
     @setEvalBranchQuota(1000000);
     inline for (@typeInfo(api.full).@"struct".decls) |declaration| {
+        if (comptime isHelper(declaration.name)) continue;
         const T = @field(api.full, declaration.name);
         try std.testing.expectError(error.EndOfInput, T.decode("", .{}));
         var bytes: [1]u8 = undefined;

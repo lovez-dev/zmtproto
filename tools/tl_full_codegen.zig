@@ -1,93 +1,317 @@
 const std = @import("std");
 const schema = @import("tl_schema.zig");
 
-fn name(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
+/// Indented source builder. Failures are reported once, at `finish`.
+const Emitter = struct {
+    buffer: std.ArrayList(u8),
+    failed: bool = false,
+    level: usize = 0,
+
+    fn indent(self: *Emitter) void {
+        self.buffer.appendNTimes(' ', self.level * 4) catch {
+            self.failed = true;
+        };
+    }
+
+    fn newline(self: *Emitter) void {
+        self.buffer.append('\n') catch {
+            self.failed = true;
+        };
+        self.indent();
+    }
+
+    fn write(self: *Emitter, text: []const u8) void {
+        self.buffer.appendSlice(text) catch {
+            self.failed = true;
+        };
+    }
+
+    fn print(self: *Emitter, comptime format: []const u8, args: anytype) void {
+        self.buffer.writer().print(format, args) catch {
+            self.failed = true;
+        };
+    }
+
+    /// Start a block: emits `text {`, indents, and leaves the body open.
+    fn open(self: *Emitter, comptime format: []const u8, args: anytype) void {
+        self.print(format, args);
+        self.write(" {");
+        self.level += 1;
+        self.newline();
+    }
+
+    /// Close the current block, then emit `suffix` and a newline.
+    fn close(self: *Emitter, suffix: []const u8) void {
+        self.level -= 1;
+        self.newline();
+        self.write("}");
+        self.write(suffix);
+        self.newline();
+    }
+};
+
+fn pascal(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
     var result = std.ArrayList(u8).init(allocator);
     var upper = true;
     for (text) |byte| {
         if (byte == '.' or byte == '_') {
             upper = true;
-        } else {
-            try result.append(if (upper) std.ascii.toUpper(byte) else byte);
-            upper = false;
+            continue;
         }
+        try result.append(if (upper) std.ascii.toUpper(byte) else byte);
+        upper = false;
     }
     return result.items;
 }
 
-fn fieldType(allocator: std.mem.Allocator, text: []const u8) anyerror![]const u8 {
-    const primitives = .{ .{ "int", "i32" }, .{ "long", "i64" }, .{ "#", "u32" }, .{ "double", "f64" }, .{ "string", "[]const u8" }, .{ "bytes", "[]const u8" }, .{ "Bool", "bool" }, .{ "true", "bool" }, .{ "int128", "[16]u8" }, .{ "int256", "[32]u8" } };
-    inline for (primitives) |pair| if (std.mem.eql(u8, text, pair[0])) return pair[1];
+/// Map a TL field type to its generated Zig spelling.
+fn fieldType(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
+    const primitives = .{
+        .{ "int", "i32" },       .{ "long", "i64" },          .{ "#", "u32" },
+        .{ "double", "f64" },    .{ "string", "[]const u8" }, .{ "bytes", "[]const u8" },
+        .{ "Bool", "bool" },     .{ "true", "bool" },         .{ "int128", "[16]u8" },
+        .{ "int256", "[32]u8" },
+    };
+    inline for (primitives) |pair| {
+        if (std.mem.eql(u8, text, pair[0])) return pair[1];
+    }
     if (std.mem.startsWith(u8, text, "Vector<") or std.mem.startsWith(u8, text, "vector<")) {
         const item = try fieldType(allocator, text[7 .. text.len - 1]);
-        return std.fmt.allocPrint(allocator, "response.{s}({s})", .{ if (text[0] == 'V') "Vector" else "BareVector", item });
+        const kind = if (text[0] == 'V') "Vector" else "BareVector";
+        return std.fmt.allocPrint(allocator, "response.{s}({s})", .{ kind, item });
     }
-    return std.fmt.allocPrint(allocator, "response.Object(full.{s})", .{try name(allocator, text)});
+    return std.fmt.allocPrint(allocator, "response.Object(full.{s})", .{try pascal(allocator, text)});
 }
 
-fn fields(allocator: std.mem.Allocator, writer: anytype, declaration: schema.Declaration) !void {
+fn isOptional(field: schema.Field) bool {
+    return field.condition != null and !std.mem.eql(u8, field.kind, "true");
+}
+
+fn flagsMask(declaration: schema.Declaration, group: []const u8) u32 {
+    var mask: u32 = 0;
     for (declaration.fields) |field| {
-        try writer.print("@\"{s}\": {s}{s},\n", .{ field.name, if (field.condition != null and !std.mem.eql(u8, field.kind, "true")) "?" else "", try fieldType(allocator, field.kind) });
+        if (field.condition) |condition| {
+            if (std.mem.eql(u8, condition.group, group)) mask |= @as(u32, 1) << condition.bit;
+        }
+    }
+    return mask;
+}
+
+fn emitFields(allocator: std.mem.Allocator, emitter: *Emitter, declaration: schema.Declaration) !void {
+    for (declaration.fields) |field| {
+        emitter.print("@\"{s}\": {s}{s},", .{
+            field.name,
+            if (isOptional(field)) "?" else "",
+            try fieldType(allocator, field.kind),
+        });
+        emitter.newline();
     }
 }
 
-fn readFields(allocator: std.mem.Allocator, writer: anytype, declaration: schema.Declaration) !void {
+/// Emit statements that decode one constructor payload into a `payload` binding.
+fn emitReadBody(allocator: std.mem.Allocator, emitter: *Emitter, declaration: schema.Declaration, variant: ?[]const u8) !void {
     for (declaration.fields) |field| {
-        try writer.print("const @\"field_{s}\": {s}{s} = ", .{ field.name, if (field.condition != null and !std.mem.eql(u8, field.kind, "true")) "?" else "", try fieldType(allocator, field.kind) });
+        const kind = try fieldType(allocator, field.kind);
+        emitter.print("const @\"value_{s}\": {s}{s} = ", .{
+            field.name,
+            if (isOptional(field)) "?" else "",
+            kind,
+        });
         if (field.condition) |condition| {
             if (std.mem.eql(u8, field.kind, "true")) {
-                try writer.print("(@\"field_{s}\" & (@as(u32, 1) << {d})) != 0;\n", .{ condition.group, condition.bit });
+                emitter.print("(@\"value_{s}\" & (@as(u32, 1) << {d})) != 0;", .{ condition.group, condition.bit });
+                emitter.newline();
                 continue;
             }
-            try writer.print("if ((@\"field_{s}\" & (@as(u32, 1) << {d})) != 0) ", .{ condition.group, condition.bit });
+            emitter.print("if ((@\"value_{s}\" & (@as(u32, 1) << {d})) != 0) ", .{ condition.group, condition.bit });
         }
         if (std.mem.eql(u8, field.kind, "string")) {
-            try writer.writeAll("try inner.readString(local_limits.max_string_bytes)");
+            emitter.write("try next.readString(limits.max_string_bytes)");
         } else {
-            try writer.print("try response.readItem({s}, &inner, local_limits)", .{try fieldType(allocator, field.kind)});
+            emitter.print("try readValue({s}, &next, limits)", .{kind});
         }
-        if (field.condition != null) try writer.writeAll(" else null");
-        try writer.writeAll(";\n");
-        if (std.mem.eql(u8, field.kind, "#")) {
-            var mask: u32 = 0;
-            for (declaration.fields) |other| {
-                if (other.condition) |condition| {
-                    if (std.mem.eql(u8, condition.group, field.name)) mask |= @as(u32, 1) << condition.bit;
-                }
-            }
-            if (mask != 0) try writer.print("if (@\"field_{s}\" & ~@as(u32, 0x{x}) != 0) return error.UnknownFlags;\n", .{ field.name, mask });
-        }
+        if (field.condition != null) emitter.write(" else null");
+        emitter.write(";");
+        emitter.newline();
+
+        if (!std.mem.eql(u8, field.kind, "#")) continue;
+        const mask = flagsMask(declaration, field.name);
+        if (mask == 0) continue;
+        emitter.print("if (@\"value_{s}\" & ~@as(u32, 0x{x}) != 0) return error.UnknownFlags;", .{ field.name, mask });
+        emitter.newline();
     }
-    try writer.writeAll("return .{\n");
-    for (declaration.fields) |field| try writer.print(".@\"{s}\" = @\"field_{s}\",\n", .{ field.name, field.name });
-    try writer.writeAll("};\n");
+
+    if (variant) |name| {
+        emitter.print("const Payload = @TypeOf(@field(@as(@This(), undefined), \"{s}\"));", .{name});
+        emitter.newline();
+        emitter.write("const payload: Payload = .{");
+    } else {
+        emitter.write("const payload: @This() = .{");
+    }
+    emitter.level += 1;
+    emitter.newline();
+    for (declaration.fields) |field| {
+        emitter.print(".@\"{s}\" = @\"value_{s}\",", .{ field.name, field.name });
+        emitter.newline();
+    }
+    emitter.level -= 1;
+    emitter.write("};");
 }
 
-fn writeFields(allocator: std.mem.Allocator, writer: anytype, declaration: schema.Declaration) !void {
-    try writer.print("try next.writeInt(u32, 0x{x:0>8});\n", .{declaration.id});
+/// Emit statements that encode `subject` for one constructor.
+fn emitEncodeBody(allocator: std.mem.Allocator, emitter: *Emitter, declaration: schema.Declaration, subject: []const u8) !void {
+    emitter.print("try next.writeInt(u32, 0x{x:0>8});", .{declaration.id});
+    emitter.newline();
     for (declaration.fields) |field| {
         if (std.mem.eql(u8, field.kind, "#")) {
-            var mask: u32 = 0;
-            for (declaration.fields) |other| if (other.condition) |condition| {
-                if (std.mem.eql(u8, condition.group, field.name)) mask |= @as(u32, 1) << condition.bit;
-            };
-            if (mask != 0) try writer.print("if (payload.@\"{s}\" & ~@as(u32, 0x{x}) != 0) return error.UnknownFlags;\n", .{ field.name, mask });
+            const mask = flagsMask(declaration, field.name);
+            if (mask != 0) {
+                emitter.print("if ({s}.@\"{s}\" & ~@as(u32, 0x{x}) != 0) return error.UnknownFlags;", .{ subject, field.name, mask });
+                emitter.newline();
+            }
         }
         if (field.condition) |condition| {
-            try writer.print("if (((payload.@\"{s}\" & (@as(u32, 1) << {d})) != 0) != ", .{ condition.group, condition.bit });
+            emitter.print("if ((({s}.@\"{s}\" & (@as(u32, 1) << {d})) != 0) != ", .{ subject, condition.group, condition.bit });
             if (std.mem.eql(u8, field.kind, "true")) {
-                try writer.print("payload.@\"{s}\") return error.InvalidFlags;\n", .{field.name});
+                emitter.print("{s}.@\"{s}\") return error.InvalidFlags;", .{ subject, field.name });
+                emitter.newline();
                 continue;
             }
-            try writer.print("(payload.@\"{s}\" != null)) return error.InvalidFlags;\nif (payload.@\"{s}\") |item| {{\n", .{ field.name, field.name });
+            emitter.print("({s}.@\"{s}\" != null)) return error.InvalidFlags;", .{ subject, field.name });
+            emitter.newline();
+            emitter.print("if ({s}.@\"{s}\") |value| {{", .{ subject, field.name });
+            emitter.level += 1;
+            emitter.newline();
         }
-        const expression = if (field.condition != null) "item" else try std.fmt.allocPrint(allocator, "payload.@\"{s}\"", .{field.name});
+        const value = if (field.condition != null) "value" else try std.fmt.allocPrint(allocator, "{s}.@\"{s}\"", .{ subject, field.name });
         if (std.mem.eql(u8, field.kind, "string") or std.mem.eql(u8, field.kind, "bytes")) {
-            try writer.print("if ({s}.len > 4096) return error.LengthLimit;\n", .{expression});
+            emitter.print("if ({s}.len > 4096) return error.LengthLimit;", .{value});
+            emitter.newline();
         }
-        try writer.print("try response.writeItem({s}, &next, {s});\n", .{ try fieldType(allocator, field.kind), expression });
-        if (field.condition != null) try writer.writeAll("}\n");
+        emitter.print("try writeValue({s}, &next, {s});", .{ try fieldType(allocator, field.kind), value });
+        emitter.newline();
+        if (field.condition != null) {
+            emitter.level -= 1;
+            emitter.newline();
+            emitter.write("}");
+            emitter.newline();
+        }
     }
+}
+
+fn emitGroup(allocator: std.mem.Allocator, emitter: *Emitter, key: []const u8, group: []const schema.Declaration) !void {
+    const type_name = try pascal(allocator, key);
+    const polymorphic = group.len > 1;
+
+    if (polymorphic) {
+        emitter.open("pub const {s} = union(enum)", .{type_name});
+        for (group) |declaration| {
+            emitter.open("@\"{s}\": struct", .{declaration.name});
+            try emitFields(allocator, emitter, declaration);
+            emitter.close(",");
+        }
+    } else {
+        emitter.open("pub const {s} = struct", .{type_name});
+        try emitFields(allocator, emitter, group[0]);
+        emitter.print("pub const constructor_id: u32 = 0x{x:0>8};", .{group[0].id});
+        emitter.newline();
+        if (group[0].section == .functions) {
+            const result = try fieldType(allocator, group[0].result);
+            const bare = if (std.mem.startsWith(u8, result, "response.Object(")) result[16 .. result.len - 1] else result;
+            emitter.print("pub const Result = {s};", .{bare});
+            emitter.newline();
+        }
+    }
+
+    emitter.open("pub fn decode(body: []const u8, limits: response.Limits) response.Error!@This()", .{});
+    emitter.write("var reader: tl.Reader = .{ .input = body };");
+    emitter.newline();
+    emitter.write("const value = try decodePrefix(&reader, limits);");
+    emitter.newline();
+    emitter.write("try reader.finish();");
+    emitter.newline();
+    emitter.write("return value;");
+    emitter.close("");
+
+    emitter.open("pub fn decodePrefix(reader: *tl.Reader, limits: response.Limits) response.Error!@This()", .{});
+    emitter.write("var next = reader.*;");
+    emitter.newline();
+    var uses_limits = false;
+    for (group) |declaration| for (declaration.fields) |field| {
+        if (!std.mem.eql(u8, field.kind, "true")) uses_limits = true;
+    };
+    if (!uses_limits) {
+        emitter.write("_ = limits;");
+        emitter.newline();
+    }
+    emitter.write("const tag = try next.readInt(u32);");
+    emitter.newline();
+    emitter.write("const value: @This() = switch (tag) {");
+    emitter.level += 1;
+    emitter.newline();
+    for (group) |declaration| {
+        emitter.print("0x{x:0>8} => blk: {{", .{declaration.id});
+        emitter.level += 1;
+        emitter.newline();
+        try emitReadBody(allocator, emitter, declaration, if (polymorphic) declaration.name else null);
+        emitter.newline();
+        if (polymorphic) {
+            emitter.print("break :blk .{{ .@\"{s}\" = payload }};", .{declaration.name});
+        } else {
+            emitter.write("break :blk payload;");
+        }
+        emitter.level -= 1;
+        emitter.newline();
+        emitter.write("},");
+        emitter.newline();
+    }
+    emitter.write("else => return error.UnexpectedConstructor,");
+    emitter.level -= 1;
+    emitter.newline();
+    emitter.write("};");
+    emitter.newline();
+    emitter.write("reader.* = next;");
+    emitter.newline();
+    emitter.write("return value;");
+    emitter.close("");
+
+    emitter.open("pub fn encode(self: @This(), writer: *tl.Writer) response.Error!void", .{});
+    emitter.write("var next = writer.*;");
+    emitter.newline();
+    if (polymorphic) {
+        emitter.write("switch (self) {");
+        emitter.level += 1;
+        emitter.newline();
+        for (group) |declaration| {
+            if (declaration.fields.len == 0) {
+                emitter.print(".@\"{s}\" => {{", .{declaration.name});
+            } else {
+                emitter.print(".@\"{s}\" => |payload| {{", .{declaration.name});
+            }
+            emitter.level += 1;
+            emitter.newline();
+            try emitEncodeBody(allocator, emitter, declaration, "payload");
+            emitter.level -= 1;
+            emitter.newline();
+            emitter.write("},");
+            emitter.newline();
+        }
+        emitter.level -= 1;
+        emitter.newline();
+        emitter.write("}");
+    } else {
+        const self_used = group[0].fields.len > 0;
+        if (!self_used) {
+            emitter.write("_ = self;");
+            emitter.newline();
+        }
+        try emitEncodeBody(allocator, emitter, group[0], "self");
+    }
+    emitter.newline();
+    emitter.write("writer.* = next;");
+    emitter.close("");
+
+    emitter.close(";");
 }
 
 pub fn emit(allocator: std.mem.Allocator, writer: anytype, api: []const u8, pfs: []const u8) !void {
@@ -107,55 +331,30 @@ pub fn emit(allocator: std.mem.Allocator, writer: anytype, api: []const u8, pfs:
             try group.value_ptr.append(declaration);
         }
     }
-    try writer.writeAll("\n/// Full-schema borrowed decoders. Input storage must remain alive and unchanged.\npub const full = struct {\n");
-    for (groups.keys(), groups.values()) |key, group| {
-        const type_name = try name(allocator, key);
-        const union_type = group.items.len > 1;
-        try writer.print("pub const {s} = {s} {{\n", .{ type_name, if (union_type) "union(enum)" else "struct" });
-        if (union_type) {
-            for (group.items) |declaration| {
-                try writer.print("@\"{s}\": struct {{\n", .{declaration.name});
-                try fields(allocator, writer, declaration);
-                try writer.writeAll("},\n");
-            }
-        } else try fields(allocator, writer, group.items[0]);
-        if (!union_type) {
-            const declaration = group.items[0];
-            try writer.print("pub const constructor_id: u32 = 0x{x:0>8};\n", .{declaration.id});
-            if (declaration.section == .functions) {
-                const result = try fieldType(allocator, declaration.result);
-                const result_type = if (std.mem.startsWith(u8, result, "response.Object(")) result[16 .. result.len - 1] else result;
-                try writer.print("pub const Result = {s};\n", .{result_type});
-            }
-        }
-        try writer.writeAll("pub fn decode(body: []const u8, limits: response.Limits) response.Error!@This() {\nvar reader: tl.Reader = .{ .input = body };\nconst value = try decodePrefix(&reader, limits);\ntry reader.finish();\nreturn value;\n}\n");
-        try writer.writeAll("pub fn decodePrefix(reader: *tl.Reader, limits: response.Limits) response.Error!@This() {\nvar next = reader.*;\nconst tag = try next.readInt(u32);\nconst value: @This() = switch(tag) {\n");
-        for (group.items) |declaration| {
-            try writer.print("0x{x:0>8} => blk: {{\n", .{declaration.id});
-            // Decode flags and values in wire order through a local helper.
-            try writer.writeAll("const Payload = ");
-            if (union_type) try writer.print("@TypeOf(@field(@as(@This(), undefined), \"{s}\"));\n", .{declaration.name}) else try writer.writeAll("@This();\n");
-            try writer.writeAll("const Helper = struct { fn read(input: *tl.Reader, bounds: response.Limits) response.Error!Payload {\nvar inner = input.*;\n_ = &inner;\nconst local_limits = bounds;\n_ = &local_limits;\ndefer input.* = inner;\n");
-            try readFields(allocator, writer, declaration);
-            try writer.writeAll("} };\n");
-            if (union_type) try writer.print("break :blk .{{ .@\"{s}\" = try Helper.read(&next, limits) }};\n", .{declaration.name}) else try writer.writeAll("break :blk try Helper.read(&next, limits);\n");
-            try writer.writeAll("},\n");
-        }
-        try writer.writeAll("else => return error.UnexpectedConstructor,\n};\nreader.* = next;\nreturn value;\n}\n");
-        try writer.writeAll("pub fn encode(self: @This(), writer: *tl.Writer) response.Error!void {\nvar next = writer.*;\n");
-        if (union_type) {
-            try writer.writeAll("switch (self) {\n");
-            for (group.items) |declaration| {
-                try writer.print(".@\"{s}\" => |payload| {{\n_ = &payload;\n", .{declaration.name});
-                try writeFields(allocator, writer, declaration);
-                try writer.writeAll("},\n");
-            }
-            try writer.writeAll("}\n");
-        } else {
-            try writer.writeAll("const payload = self;\n_ = &payload;\n");
-            try writeFields(allocator, writer, group.items[0]);
-        }
-        try writer.writeAll("writer.* = next;\n}\n};\n");
+
+    var emitter: Emitter = .{ .buffer = .init(allocator) };
+    emitter.write("/// Full-schema codecs. Decoded values borrow input storage, which must stay");
+    emitter.newline();
+    emitter.write("/// alive and unchanged while the value, its iterators or slices are used.");
+    emitter.newline();
+    emitter.open("pub const full = struct", .{});
+    emitter.open("pub fn readValue(comptime T: type, reader: *tl.Reader, limits: response.Limits) response.Error!T", .{});
+    emitter.write("return response.readItem(T, reader, limits);");
+    emitter.close("");
+    emitter.open("pub fn writeValue(comptime T: type, writer: *tl.Writer, value: T) response.Error!void", .{});
+    emitter.write("return response.writeItem(T, writer, value);");
+    emitter.close("");
+    for (groups.keys(), groups.values()) |key, group| try emitGroup(allocator, &emitter, key, group.items);
+    emitter.close(";");
+
+    // Drop indentation trailing headings so the generated file has no whitespace-only lines.
+    var clean = std.ArrayList(u8).init(allocator);
+    var lines = std.mem.splitScalar(u8, emitter.buffer.items, '\n');
+    while (lines.next()) |line| {
+        try clean.appendSlice(std.mem.trimRight(u8, line, " \t"));
+        if (lines.peek() != null) try clean.append('\n');
     }
-    try writer.writeAll("};\n");
+    if (emitter.failed) return error.OutOfMemory;
+    try writer.writeAll("\n");
+    try writer.writeAll(clean.items);
 }
