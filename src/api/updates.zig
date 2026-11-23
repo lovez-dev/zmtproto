@@ -189,15 +189,24 @@ pub const TextMessage = struct {
 
 pub const MessageAction = union(enum) {
     set_messages_ttl: struct { period: i32, auto_setting_from: ?i64 },
+    channel_create: struct { title: []const u8 },
 
-    fn decode(r: *tl.Reader) Error!MessageAction {
-        if (try r.readInt(u32) != 0x3c134d7b) return error.UnexpectedConstructor;
-        const flags = try r.readInt(u32);
-        if (flags & ~@as(u32, 1) != 0) return error.UnknownFlags;
-        return .{ .set_messages_ttl = .{
-            .period = try r.readInt(i32),
-            .auto_setting_from = if (has(flags, 0)) try r.readInt(i64) else null,
-        } };
+    fn decode(r: *tl.Reader, limits: Limits) Error!MessageAction {
+        return switch (try r.readInt(u32)) {
+            0x3c134d7b => blk: {
+                const flags = try r.readInt(u32);
+                if (flags & ~@as(u32, 1) != 0) return error.UnknownFlags;
+                break :blk MessageAction{ .set_messages_ttl = .{
+                    .period = try r.readInt(i32),
+                    .auto_setting_from = if (has(flags, 0)) try r.readInt(i64) else null,
+                } };
+            },
+            // messageActionChannelCreate is the first service message every
+            // channel history carries, so the channel diff cannot decode
+            // without it.
+            0x95d2ac92 => .{ .channel_create = .{ .title = try r.readString(limits.max_string_bytes) } },
+            else => return error.UnexpectedConstructor,
+        };
     }
 };
 
@@ -225,7 +234,7 @@ pub const ServiceMessage = struct {
             .saved_peer_id = if (has(flags, 28)) try Peer.decodePrefix(r, limits) else null,
             .reply_to = if (has(flags, 3)) try ReplyHeader.decode(r, limits) else null,
             .date = try r.readInt(i32),
-            .action = try MessageAction.decode(r),
+            .action = try MessageAction.decode(r, limits),
             .ttl_period = if (has(flags, 25)) try r.readInt(i32) else null,
         };
     }
@@ -266,6 +275,30 @@ fn skipChatPhoto(reader: *tl.Reader, limits: Limits) Error!void {
         },
         else => return error.UnexpectedConstructor,
     }
+    reader.* = r;
+}
+
+/// chatAdminRights#5fb224d5 carries only presence flags, so the wire shape is
+/// tag plus one int. Unknown permission bits still fail closed: a later layer
+/// that attaches payload to a new bit must not silently shift the stream.
+fn skipChatAdminRights(reader: *tl.Reader) Error!void {
+    var r = reader.*;
+    if (try r.readInt(u32) != 0x5fb224d5) return error.UnexpectedConstructor;
+    const flags = try r.readInt(u32);
+    const allowed: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15) | (1 << 16) | (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
+    if (flags & ~allowed != 0) return error.UnknownFlags;
+    reader.* = r;
+}
+
+/// chatBannedRights#9f120418 is one flags:int plus the required until_date:int.
+/// Its permission bits fail closed for the same reason as chatAdminRights.
+fn skipChatBannedRights(reader: *tl.Reader) Error!void {
+    var r = reader.*;
+    if (try r.readInt(u32) != 0x9f120418) return error.UnexpectedConstructor;
+    const flags = try r.readInt(u32);
+    const allowed: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 10) | (1 << 15) | (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20) | (1 << 21) | (1 << 22) | (1 << 23) | (1 << 24) | (1 << 25) | (1 << 26) | (1 << 27) | (1 << 28);
+    if (flags & ~allowed != 0) return error.UnknownFlags;
+    _ = try r.readInt(i32); // until_date
     reader.* = r;
 }
 
@@ -311,34 +344,45 @@ pub const Chat = union(enum) {
                 break :blk .{ .channel_forbidden = .{ .flags = flags, .id = try r.readInt(i64), .access_hash = try r.readInt(i64), .title = try r.readString(limits.max_string_bytes), .until_date = if (has(flags, 16)) try r.readInt(i32) else null } };
             },
             0x7ad15240 => blk: {
-                // Real channel. Every optional field is validated; nested types
-                // outside the text subset (photo, admin/banned rights, colors)
-                // are skipped with their exact wire shapes.
+                // Real channel. Every optional field is consumed with its exact
+                // wire shape; flag bits this layer does not define fail closed.
                 const flags = try r.readInt(u32);
-                const flags_allowed: u32 = (1 << 0) | (1 << 2) | (1 << 5) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 11) | (1 << 12) | (1 << 13) | (1 << 19) | (1 << 20) | (1 << 21) | (1 << 22) | (1 << 23) | (1 << 24) | (1 << 25) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29) | (1 << 30);
+                const flags_allowed: u32 = (1 << 0) | (1 << 2) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 11) | (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15) | (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20) | (1 << 21) | (1 << 22) | (1 << 23) | (1 << 24) | (1 << 25) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29) | (1 << 30);
                 if (flags & ~flags_allowed != 0) return error.UnknownFlags;
-                // Optional nested objects we cannot decode fail closed rather
-                // than silently misaligning the stream.
-                const unsupported: u32 = (1 << 6) | (1 << 9) | (1 << 14) | (1 << 15) | (1 << 17) | (1 << 18);
-                if (flags & unsupported != 0) return error.UnknownFlags;
                 const flags2 = try r.readInt(u32);
-                if (flags2 & ~@as(u32, (1 << 1) | (1 << 2) | (1 << 3) | (1 << 12) | (1 << 15) | (1 << 16) | (1 << 17) | (1 << 19) | (1 << 21)) != 0) return error.UnknownFlags;
-                // usernames/stories_max_id/color/profile_color/emoji_status and
-                // all flags2 string/int payloads are outside the subset.
-                const unsupported2: u32 = (1 << 0) | (1 << 4) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 13) | (1 << 14) | (1 << 18) | (1 << 20) | (1 << 22);
-                if (flags2 & unsupported2 != 0) return error.UnknownFlags;
+                const flags2_allowed: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15) | (1 << 16) | (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20) | (1 << 21) | (1 << 22);
+                if (flags2 & ~flags2_allowed != 0) return error.UnknownFlags;
                 const id = try r.readInt(i64);
                 const access_hash: i64 = if (has(flags, 13)) try r.readInt(i64) else 0;
                 const title = try r.readString(limits.max_string_bytes);
+                if (has(flags, 6)) _ = try r.readString(limits.max_string_bytes); // username
                 try skipChatPhoto(&r, limits);
+                const date = try r.readInt(i32);
+                if (has(flags, 9)) _ = try Vector(api.RestrictionReason).decodePrefix(&r, limits);
+                if (has(flags, 14)) try skipChatAdminRights(&r);
+                if (has(flags, 15)) try skipChatBannedRights(&r);
+                if (has(flags, 18)) try skipChatBannedRights(&r);
+                const participants_count: ?i32 = if (has(flags, 17)) try r.readInt(i32) else null;
+                if (has(flags2, 0)) _ = try Vector(api.Username).decodePrefix(&r, limits);
+                if (has(flags2, 4)) _ = try api.RecentStory.decodePrefix(&r, limits);
+                if (has(flags2, 7)) _ = try api.PeerColor.decodePrefix(&r, limits);
+                if (has(flags2, 8)) _ = try api.PeerColor.decodePrefix(&r, limits);
+                if (has(flags2, 9)) _ = try api.EmojiStatus.decodePrefix(&r, limits);
+                if (has(flags2, 10)) _ = try r.readInt(i32); // level
+                if (has(flags2, 11)) _ = try r.readInt(i32); // subscription_until_date
+                if (has(flags2, 13)) _ = try r.readInt(i64); // bot_verification_icon
+                if (has(flags2, 14)) _ = try r.readInt(i64); // send_paid_messages_stars
+                if (has(flags2, 18)) _ = try r.readInt(i64); // linked_monoforum_id
+                if (has(flags2, 20)) _ = try r.readInt(i64); // linked_community_id
+                if (has(flags2, 22)) _ = try r.readInt(i32); // pinned_msg_id
                 break :blk .{ .channel = .{
                     .flags = flags,
                     .flags2 = flags2,
                     .id = id,
                     .access_hash = access_hash,
                     .title = title,
-                    .date = try r.readInt(i32),
-                    .participants_count = if (has(flags, 17)) try r.readInt(i32) else null,
+                    .date = date,
+                    .participants_count = participants_count,
                 } };
             },
             else => return error.UnexpectedConstructor,

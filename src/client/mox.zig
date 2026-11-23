@@ -238,38 +238,53 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                 }
             };
             const until = self.loop.now() + operation_timeout;
-            const request_id = try self.request(Query{ .api_id = api_id }, until);
-            for (0..16) |_| {
-                const events = (try self.next(until)) orelse return error.RpcTimeout;
+            // A resumed session can present a server salt the service already
+            // rotated. The session applies the replacement carried by the
+            // rejection, so resend at most twice before giving up.
+            var attempts: usize = 0;
+            while (attempts < 3) : (attempts += 1) {
+                const request_id = try self.request(Query{ .api_id = api_id }, until);
+                var rejected = false;
                 var verified = false;
-                for (events) |event| {
-                    if (event.message.message == .bad_server_salt or event.message.message == .bad_msg_notification) return error.ServerRejectedRequest;
-                    if (event.message.message == .updates) return error.UnexpectedNotification;
-                    if (event.response) |response| {
-                        if (response == .unmatched) continue;
-                        if (event.message.message.rpc_result.request_message_id != request_id) return error.UnexpectedReply;
-                        const body = switch (response.completed) {
-                            .success => |bytes| bytes,
-                            .rpc_error => |failure| {
-                                self.last_rpc_error = failure.code;
-                                self.migration_dc = migrationTarget(failure);
-                                self.retry_after_seconds = retryAfter(failure);
-                                if (failure.code == 401) return error.AuthorizationExpired;
-                                return error.IdentityRpcError;
-                            },
-                        };
-                        const users = try zmt.api.UsersGetUsersResult.decode(body, .{});
-                        if (users.count != 1) return error.UnexpectedBotIdentity;
-                        var it = users.iterator();
-                        const user = (try it.next()).?;
-                        if (user != .user or !user.user.bot or !user.user.self or user.user.id != expected_bot_id) return error.UnexpectedBotIdentity;
-                        verified = true;
+                for (0..16) |_| {
+                    const events = (try self.next(until)) orelse return error.RpcTimeout;
+                    for (events) |event| {
+                        if (event.message.message == .bad_server_salt) {
+                            rejected = true;
+                            continue;
+                        }
+                        if (event.message.message == .bad_msg_notification) return error.ServerRejectedRequest;
+                        if (event.message.message == .updates) return error.UnexpectedNotification;
+                        if (event.response) |response| {
+                            if (response == .unmatched) continue;
+                            if (event.message.message.rpc_result.request_message_id != request_id) return error.UnexpectedReply;
+                            const body = switch (response.completed) {
+                                .success => |bytes| bytes,
+                                .rpc_error => |failure| {
+                                    self.last_rpc_error = failure.code;
+                                    self.migration_dc = migrationTarget(failure);
+                                    self.retry_after_seconds = retryAfter(failure);
+                                    if (failure.code == 401) return error.AuthorizationExpired;
+                                    return error.IdentityRpcError;
+                                },
+                            };
+                            const users = try zmt.api.UsersGetUsersResult.decode(body, .{});
+                            if (users.count != 1) return error.UnexpectedBotIdentity;
+                            var it = users.iterator();
+                            const user = (try it.next()).?;
+                            if (user != .user or !user.user.bot or !user.user.self or user.user.id != expected_bot_id) return error.UnexpectedBotIdentity;
+                            verified = true;
+                        }
                     }
+                    try self.acknowledge();
+                    if (rejected) break;
+                    if (verified) return;
                 }
-                try self.acknowledge();
                 if (verified) return;
+                if (!rejected) return error.AuthorizationMessageLimit;
+                try self.rpc.?.cancel(request_id, self.loop.now());
             }
-            return error.AuthorizationMessageLimit;
+            return error.ServerRejectedRequest;
         }
 
         /// Encodes immediately. Query slices need remain valid only during this

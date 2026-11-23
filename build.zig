@@ -148,4 +148,8 @@ pub fn build(b: *std.Build) void {
     const media_probe = ctx.addExe("media-probe", "tools/media_probe.zig", mox_imports);
     const run_media_probe = b.addRunArtifact(media_probe);
     b.step("run-media-probe", "Upload one document and send it to the authorized user").dependOn(&run_media_probe.step);
+
+    const channel_probe = ctx.addExe("channel-probe", "examples/bot_echo/channel_probe.zig", mox_imports);
+    const run_channel_probe = b.addRunArtifact(channel_probe);
+    b.step("run-channel-probe", "Observe live channel updates without mutating state").dependOn(&run_channel_probe.step);
 }

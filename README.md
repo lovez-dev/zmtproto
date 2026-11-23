@@ -274,6 +274,16 @@ zig build run-media-probe -Dwith-mox=true -Dwith-auth-probe=true -Doptimize=Rele
 
 The target must be a real Telegram user who has already contacted the bot; an unauthorized or unknown ID cannot receive the document. The server's `rpc_result` is the success signal. A reply containing a media message is outside the pinned `updates` text subset, so the probe reports that decode boundary separately and does not treat it as an upload failure. Re-running `importBotAuthorization` repeatedly triggers Telegram's `HTTP 420 FLOOD_WAIT_*`; wait for the server-supplied cooldown between runs.
 
+### Live channel difference probe (opt-in)
+
+The channel probe restores a saved bot authorization from `ZMTPROTO_STATE_DIR` (it never re-imports the bot token, so repeated runs do not trigger a flood wait), subscribes to updates, and reports channel IDs, access hashes and pts it observes. `ZMTPROTO_PROBE_CHANNEL="channel_id:access_hash"` seeds a channel reference so `updates.getChannelDifference` runs without waiting for a live push. It requests the difference in three rounds: full history from pts 1, an up-to-date check from the cursor, then a deliberately stale cursor that exercises gap recovery. The probe never mutates channel state and exits after `ZMTPROTO_PROBE_SECONDS` (default 30, maximum 300).
+
+```sh
+zig build run-channel-probe -Dwith-mox=true -Dwith-auth-probe=true -Doptimize=ReleaseSafe
+```
+
+Decode failures print the raw constructor, a byte offset inside the response body and a hex dump of that body, so an unsupported nested constructor can be matched against the pinned schema instead of guessed at. Unsupported constructors still fail closed: the probe reports the boundary rather than skipping bytes.
+
 ## Testing
 
 Run the dependency-free protocol tests with:

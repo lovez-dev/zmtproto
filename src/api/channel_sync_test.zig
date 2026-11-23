@@ -26,11 +26,63 @@ test "real channel decodes with required photo and rejects unsupported optional 
     try std.testing.expectEqual(@as(?i64, null), value.channelAccessHash());
 }
 
-test "channel chat refuses admin rights and access hash flags stays fail-closed" {
+// A channel carrying username, restriction reason, admin/banned rights,
+// participants count and the flags2 payloads this layer knows how to skip.
+test "channel chat consumes nested rights and flags2 payloads in wire order" {
+    var storage: [512]u8 = undefined;
+    var w: tl.Writer = .{ .output = &storage };
+    try w.writeInt(u32, 0x7ad15240);
+    try w.writeInt(u32, (1 << 6) | (1 << 9) | (1 << 13) | (1 << 14) | (1 << 15) | (1 << 17) | (1 << 18));
+    try w.writeInt(u32, (1 << 0) | (1 << 4) | (1 << 10) | (1 << 22));
+    try w.writeInt(i64, 7); // id
+    try w.writeInt(i64, 99); // access_hash
+    try w.writeString("chan"); // title
+    try w.writeString("handle"); // username
+    try w.writeInt(u32, 0x37c1011c); // chatPhotoEmpty
+    try w.writeInt(i32, 1000); // date
+    // restriction_reason:flags.9?Vector<RestrictionReason>
+    try w.writeVectorHeader(1);
+    try w.writeInt(u32, 0xd072acb4);
+    try w.writeString("tg");
+    try w.writeString("spam");
+    try w.writeString("blocked");
+    // admin_rights:flags.14?ChatAdminRights
+    try w.writeInt(u32, 0x5fb224d5);
+    try w.writeInt(u32, (1 << 0) | (1 << 2));
+    // banned_rights:flags.15?ChatBannedRights
+    try w.writeInt(u32, 0x9f120418);
+    try w.writeInt(u32, (1 << 1));
+    try w.writeInt(i32, 12345);
+    // default_banned_rights:flags.18?ChatBannedRights
+    try w.writeInt(u32, 0x9f120418);
+    try w.writeInt(u32, 0);
+    try w.writeInt(i32, 6789);
+    try w.writeInt(i32, 42); // participants_count
+    // usernames:flags2.0?Vector<Username>
+    try w.writeVectorHeader(1);
+    try w.writeInt(u32, 0xb4073647);
+    try w.writeInt(u32, 0xf);
+    try w.writeString("handle");
+    // stories_max_id:flags2.4?RecentStory
+    try w.writeInt(u32, 0x711d692d);
+    try w.writeInt(u32, 0);
+    try w.writeInt(i32, 3); // level:flags2.10
+    try w.writeInt(i32, 77); // pinned_msg_id:flags2.22
+    var r: tl.Reader = .{ .input = try w.written() };
+    const value = try updates.Chat.decodePrefix(&r, .{});
+    try r.finish();
+    try std.testing.expect(value.isChannel());
+    try std.testing.expectEqual(@as(?i64, 7), value.channelId());
+    try std.testing.expectEqual(@as(?i64, 99), value.channelAccessHash());
+    try std.testing.expectEqualStrings("chan", value.channel.title);
+    try std.testing.expectEqual(@as(?i32, 42), value.channel.participants_count);
+}
+
+test "channel chat refuses flag bits this layer does not define" {
     var storage: [256]u8 = undefined;
     var w: tl.Writer = .{ .output = &storage };
     try w.writeInt(u32, 0x7ad15240);
-    try w.writeInt(u32, 1 << 14); // admin_rights, outside this subset
+    try w.writeInt(u32, 1 << 16); // undefined channel flag
     try w.writeInt(u32, 0);
     const body = try w.written();
     var r: tl.Reader = .{ .input = body };

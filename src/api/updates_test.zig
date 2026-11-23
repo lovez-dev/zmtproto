@@ -199,6 +199,21 @@ test "TTL service message decodes without requiring text or allocating" {
     try std.testing.expectEqual(@as(?i32, null), value.service.ttl_period);
 }
 
+// messageService with messageActionChannelCreate#95d2ac92, the first service
+// message every channel history carries.
+test "channel create service message decodes its title" {
+    var storage: [64]u8 = undefined;
+    var writer: tl.Writer = .{ .output = &storage };
+    for ([_]u32{ 0x7a800e0a, 0, 7, 0xa2a5371e, 0xe7458491, 0, 0x6b0319b1 }) |word| try writer.writeInt(u32, word);
+    try writer.writeInt(u32, 0x95d2ac92);
+    try writer.writeString("sample");
+    var reader: tl.Reader = .{ .input = try writer.written() };
+    const value = (try updates.Message.decodePrefix(&reader, .{})).service;
+    try reader.finish();
+    try std.testing.expectEqualStrings("channel_create", @tagName(value.action));
+    try std.testing.expectEqualStrings("sample", value.action.channel_create.title);
+}
+
 test "TTL service fields preserve alignment, borrowed replies and atomic failure boundaries" {
     var storage: [128]u8 = undefined;
     var writer: tl.Writer = .{ .output = &storage };

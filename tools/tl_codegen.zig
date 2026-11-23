@@ -4,7 +4,7 @@ const response_codegen = @import("tl_response_codegen.zig");
 const Allocator = std.mem.Allocator;
 const max_schema_bytes = 64 * 1024;
 const pinned_schema_sha256 = "bcf6d13b0279f12461a1f7630306fc5243059b810a802fa5af4ac4cde5b68800";
-const pinned_updates_schema_sha256 = "435d0090ab9e93523d28555cc6a702d20100cdd54880cae1f7b19c3a859b2ac0";
+const pinned_updates_schema_sha256 = "88d6a399ef22486c48e1020702b6235c024d7a45ec15ec49c8ebbe29ff65c3c8";
 const max_definitions = 16;
 const max_fields = 16;
 
