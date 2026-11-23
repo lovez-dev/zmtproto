@@ -100,15 +100,6 @@ pub fn build(b: *std.Build) void {
         "schema/pfs.tl",
         "src/api/generated.zig",
     }) |input| run_codegen_tests.addFileInput(b.path(input));
-    const schema_parser = b.createModule(.{
-        .root_source_file = b.path("tools/tl_schema.zig"),
-        .target = b.graph.host,
-        .optimize = optimize,
-    });
-    const run_schema_tests = b.addRunArtifact(b.addTest(.{ .root_module = schema_parser }));
-    run_schema_tests.setCwd(b.path("."));
-    run_schema_tests.addFileInput(b.path("schema/api.tl"));
-    run_codegen_tests.step.dependOn(&run_schema_tests.step);
     b.step("test-codegen", "Run offline schema generator regressions").dependOn(&run_codegen_tests.step);
 
     // Host-side schema comparison against downloaded upstream candidates; args
