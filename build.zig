@@ -84,6 +84,20 @@ pub fn build(b: *std.Build) void {
     }) |input| run_codegen_tests.addFileInput(b.path(input));
     b.step("test-codegen", "Run offline schema generator regressions").dependOn(&run_codegen_tests.step);
 
+    // Host-side schema comparison against downloaded upstream candidates; args
+    // are the candidate paths, e.g. `zig build check-upstream -- out/upstream/*.tl`.
+    const upstream_module = b.createModule(.{
+        .root_source_file = b.path("tools/tl_upstream_check.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    const run_upstream_check = b.addRunArtifact(b.addExecutable(.{ .name = "tl-upstream-check", .root_module = upstream_module }));
+    run_upstream_check.setCwd(b.path("."));
+    if (b.args) |args| run_upstream_check.addArgs(args);
+    b.step("check-upstream", "Compare pinned schema/*.tl with the rolling upstream TL sources").dependOn(&run_upstream_check.step);
+    const run_upstream_tests = b.addRunArtifact(b.addTest(.{ .root_module = upstream_module }));
+    b.step("test-upstream-check", "Run offline upstream comparison regressions").dependOn(&run_upstream_tests.step);
+
     if (!with_mox) return;
 
     const mox = b.lazyDependency("mox", .{ .target = target, .optimize = optimize }) orelse return;

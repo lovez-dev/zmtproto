@@ -304,6 +304,15 @@ Check deterministic API generation with:
 zig build check-generated test-codegen
 ```
 
+Compare the pinned `schema/*.tl` declarations against rolling upstream sources (downloads into ignored `out/upstream/` are prepared by you or by CI):
+
+```sh
+zig build test-upstream-check
+zig build check-upstream -- out/upstream/tgscheme.tl out/upstream/tdlib-master.tl out/upstream/tdesktop-dev.tl out/upstream/tdlib-version.h
+```
+
+The comparison fails only when every candidate agrees that a pinned declaration changed or disappeared; layer skew and single-source absences are reported without failing.
+
 Compilation and offline tests use no credentials and make no production connection:
 
 ```sh
@@ -329,6 +338,8 @@ zig fmt --check build.zig build.zig.zon src tests tools examples --exclude src/a
 ```
 
 Use **Run workflow** with `with_mox` enabled to add ReleaseSafe loopback tests, socket-free probe tests, and compilation of the Bot and auth-key probe examples on all three platforms. These checks use no credentials and make no Telegram connection. Runner setup downloads the toolchain, and optional mox builds may fetch the pinned dependency; the workflow does not enforce network isolation. Zig build caches are not restored or saved by the workflow.
+
+The [Upstream schema check workflow](.github/workflows/upstream-schema.yml) runs when `schema/**`, the comparison tool, or the workflow itself changes, on a daily schedule, and on manual dispatch. It downloads the three rolling TL candidates (TGScheme, tdlib master with its `Version.h` layer fallback, tdesktop dev) into ignored `out/upstream/`, runs the comparison regressions, and fails only when every candidate agrees that a pinned declaration changed or disappeared.
 
 ## License
 
