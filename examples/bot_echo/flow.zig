@@ -239,7 +239,7 @@ test "echo limits replies to the allowed private user and copies text before reu
     try std.testing.expect((try flow.next()) == null);
     var bytes: [32]u8 = undefined;
     var w: zmt.tl.Writer = .{ .output = &bytes };
-    try w.writeInt(u32, 0x9015e101);
+    try w.writeInt(u32, zmt.api.constructor_ids.updateShortSentMessage);
     try w.writeInt(u32, 2);
     for ([_]i32{ 99, 10, 1, 1000 }) |value| try w.writeInt(i32, value);
     try std.testing.expectEqual(@as(i32, 99), try flow.complete(4, .{ .success = try w.written() }));
@@ -304,15 +304,15 @@ test "private message dialog peers work with omitted and explicit sender fields"
         defer flow.clear();
         var storage: [128]u8 = undefined;
         var w: zmt.tl.Writer = .{ .output = &storage };
-        try w.writeInt(u32, 0x7600b9d3);
+        try w.writeInt(u32, zmt.api.constructor_ids.message);
         try w.writeInt(u32, if (with_from) 256 else 0);
         try w.writeInt(u32, 0);
         try w.writeInt(i32, 42);
         if (with_from) {
-            try w.writeInt(u32, 0x59511722);
+            try w.writeInt(u32, zmt.api.constructor_ids.peerUser);
             try w.writeInt(i64, 100);
         }
-        try w.writeInt(u32, 0x59511722);
+        try w.writeInt(u32, zmt.api.constructor_ids.peerUser);
         try w.writeInt(i64, 100);
         try w.writeInt(i32, 1000);
         try w.writeString("hello");
@@ -335,13 +335,13 @@ test "private message dialog peers work with omitted and explicit sender fields"
 
 fn mappingResult(random_id: i64, second_id: ?i32, output: []u8) ![]const u8 {
     var w: zmt.tl.Writer = .{ .output = output };
-    try w.writeInt(u32, 0x74ae4240);
+    try w.writeInt(u32, zmt.api.constructor_ids.updates);
     try w.writeVectorHeader(if (second_id != null) 2 else 1);
-    try w.writeInt(u32, 0x4e90bfd6);
+    try w.writeInt(u32, zmt.api.constructor_ids.updateMessageID);
     try w.writeInt(i32, 99);
     try w.writeInt(i64, random_id);
     if (second_id) |id| {
-        try w.writeInt(u32, 0x4e90bfd6);
+        try w.writeInt(u32, zmt.api.constructor_ids.updateMessageID);
         try w.writeInt(i32, id);
         try w.writeInt(i64, random_id);
     }

@@ -298,11 +298,11 @@ fn locateChannelDifference(bytes: []const u8) void {
     };
     std.debug.print("  outer tag 0x{x:0>8} flags=0x{x:0>8} (timeout={any}).\n", .{ tag, flags, flags & 0x2 != 0 });
     switch (tag) {
-        0x3e11affb => { // channelDifferenceEmpty
+        zmt.api.constructor_ids.@"updates.channelDifferenceEmpty" => { // channelDifferenceEmpty
             _ = r.readInt(i32) catch return; // pts
             if (flags & 0x2 != 0) _ = r.readInt(i32) catch return;
         },
-        0x2064674e => { // channelDifference
+        zmt.api.constructor_ids.@"updates.channelDifference" => { // channelDifference
             _ = r.readInt(i32) catch return; // pts
             if (flags & 0x2 != 0) _ = r.readInt(i32) catch return;
             if (!locateVector(zmt.api.channel_sync.Message, &r, "new_messages")) return;
@@ -310,7 +310,7 @@ fn locateChannelDifference(bytes: []const u8) void {
             if (!locateVector(zmt.api.channel_sync.Chat, &r, "chats")) return;
             _ = locateVector(zmt.api.User, &r, "users");
         },
-        0xa4bcc6fe => { // channelDifferenceTooLong
+        zmt.api.constructor_ids.@"updates.channelDifferenceTooLong" => { // channelDifferenceTooLong
             if (flags & 0x2 != 0) _ = r.readInt(i32) catch return;
             const dialog_at = r.position;
             _ = zmt.api.channel_sync.Dialog.decodePrefix(&r, .{}) catch |err| {

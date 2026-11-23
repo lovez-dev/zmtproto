@@ -61,7 +61,7 @@ pub const SaveFilePart = struct {
     pub fn encode(self: SaveFilePart, writer: *tl.Writer) Error!void {
         if (self.file_id == 0 or self.file_part < 0) return error.InvalidLength;
         if (self.bytes.len == 0 or self.bytes.len > max_part_bytes) return error.LengthLimit;
-        try writer.writeInt(u32, 0xb304a621);
+        try writer.writeInt(u32, api.constructor_ids.@"upload.saveFilePart");
         try writer.writeInt(i64, self.file_id);
         try writer.writeInt(i32, self.file_part);
         try writer.writeBytes(self.bytes);
@@ -81,7 +81,7 @@ pub const SaveBigFilePart = struct {
         if (self.file_part >= self.file_total_parts) return error.InvalidLength;
         if (self.file_total_parts > max_parts) return error.LengthLimit;
         if (self.bytes.len == 0 or self.bytes.len > max_part_bytes) return error.LengthLimit;
-        try writer.writeInt(u32, 0xde7b673d);
+        try writer.writeInt(u32, api.constructor_ids.@"upload.saveBigFilePart");
         try writer.writeInt(i64, self.file_id);
         try writer.writeInt(i32, self.file_part);
         try writer.writeInt(i32, self.file_total_parts);
@@ -103,7 +103,7 @@ pub const GetFile = struct {
         if (self.offset < 0 or @rem(self.offset, 1024) != 0) return error.InvalidLength;
         if (self.limit <= 0 or self.limit > max_chunk or @rem(self.limit, 1024) != 0) return error.LengthLimit;
         if (@divTrunc(self.offset, max_chunk) != @divTrunc(self.offset + self.limit - 1, max_chunk)) return error.InvalidLength;
-        try writer.writeInt(u32, 0xbe5335be);
+        try writer.writeInt(u32, api.constructor_ids.@"upload.getFile");
         try writer.writeInt(u32, if (self.precise) 1 else 0);
         try self.location.encode(writer);
         try writer.writeInt(i64, self.offset);
@@ -120,14 +120,14 @@ pub const Location = union(enum) {
     pub fn encode(self: Location, writer: *tl.Writer) Error!void {
         switch (self) {
             .file => |value| {
-                try writer.writeInt(u32, 0xdfdaabe1);
+                try writer.writeInt(u32, api.constructor_ids.inputFileLocation);
                 try writer.writeInt(i64, value.volume_id);
                 try writer.writeInt(i32, value.local_id);
                 try writer.writeInt(i64, value.secret);
                 try writer.writeBytes(value.file_reference);
             },
             .document => |value| {
-                try writer.writeInt(u32, 0xbad07584);
+                try writer.writeInt(u32, api.constructor_ids.inputDocumentFileLocation);
                 try writer.writeInt(i64, value.id);
                 try writer.writeInt(i64, value.access_hash);
                 try writer.writeBytes(value.file_reference);
@@ -145,7 +145,7 @@ pub const InputFile = union(enum) {
         switch (self) {
             .small => |value| {
                 if (value.id == 0 or value.parts <= 0) return error.InvalidLength;
-                try writer.writeInt(u32, 0xf52ff27f);
+                try writer.writeInt(u32, api.constructor_ids.inputFile);
                 try writer.writeInt(i64, value.id);
                 try writer.writeInt(i32, value.parts);
                 try writer.writeString(value.name);
@@ -153,7 +153,7 @@ pub const InputFile = union(enum) {
             },
             .big => |value| {
                 if (value.id >= 0 or value.parts <= 0 or value.parts > max_parts) return error.InvalidLength;
-                try writer.writeInt(u32, 0xfa4f0bb5);
+                try writer.writeInt(u32, api.constructor_ids.inputFileBig);
                 try writer.writeInt(i64, value.id);
                 try writer.writeInt(i32, value.parts);
                 try writer.writeString(value.name);
@@ -184,11 +184,11 @@ pub const UploadedDocument = struct {
         try writer.writeString(self.mime_type);
         try writer.writeVectorHeader(attributes);
         if (has_size) {
-            try writer.writeInt(u32, 0x6c37c15c);
+            try writer.writeInt(u32, api.constructor_ids.documentAttributeImageSize);
             try writer.writeInt(i32, self.width.?);
             try writer.writeInt(i32, self.height.?);
         }
-        try writer.writeInt(u32, 0x15590068);
+        try writer.writeInt(u32, api.constructor_ids.documentAttributeFilename);
         try writer.writeString(self.file_name);
     }
 };
@@ -199,7 +199,7 @@ pub const UploadMedia = struct {
     media: UploadedDocument,
 
     pub fn encode(self: UploadMedia, writer: *tl.Writer) Error!void {
-        try writer.writeInt(u32, 0x14967978);
+        try writer.writeInt(u32, api.constructor_ids.@"messages.uploadMedia");
         try writer.writeInt(u32, 0);
         try self.peer.encode(writer);
         try self.media.encode(writer);
@@ -237,11 +237,11 @@ pub const UploadFile = union(enum) {
         var r: tl.Reader = .{ .input = body };
         const value: UploadFile = switch (try r.readInt(u32)) {
             0x96a18d5 => blk: {
-                if (try r.readInt(u32) != 0xaa963b05) return error.UnexpectedConstructor; // storage.fileUnknown
+                if (try r.readInt(u32) != api.constructor_ids.@"storage.fileUnknown") return error.UnexpectedConstructor; // storage.fileUnknown
                 const mtime = try r.readInt(i32);
                 break :blk .{ .file = .{ .mtime = mtime, .bytes = try r.readBytes(limits.max_blob_bytes) } };
             },
-            0xf18cda44 => blk: {
+            api.constructor_ids.@"upload.fileCdnRedirect" => blk: {
                 const dc_id = try r.readInt(i32);
                 // CDN file tokens and keys are outside this subset; the caller
                 // must handle the redirect at a higher layer.
@@ -309,7 +309,7 @@ test "upload.file decodes inline bytes and refuses unknown constructors" {
     var storage: [64]u8 = undefined;
     var w: tl.Writer = .{ .output = &storage };
     try w.writeInt(u32, 0x96a18d5);
-    try w.writeInt(u32, 0xaa963b05);
+    try w.writeInt(u32, api.constructor_ids.@"storage.fileUnknown");
     try w.writeInt(i32, 1000);
     try w.writeBytes("hi");
     const value = try UploadFile.decode(try w.written(), .{});

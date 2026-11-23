@@ -9,6 +9,8 @@
 Upstream: https://github.com/tdlib/td/blob/50fe7f080e249c0d5ce58086d9ba6e0e8de26a90/td/generate/scheme/telegram_api.tl
 Pinned commit: `50fe7f080e249c0d5ce58086d9ba6e0e8de26a90`
 
+`api.tl` contains the full upstream `telegram_api.tl` from this commit with one added header, `// LAYER 232`. The layer comes from `td/telegram/Version.h` at the same commit. The generator reads `api.tl` and `pfs.tl` to produce the constructor ID catalog.
+
 | Artifact | SHA-256 | Bytes |
 | --- | --- | ---: |
 | Full upstream telegram_api.tl at pinned commit | `6628b4c4457112b819f4bd35104170b3610822eed4a54240a304adb28cb66ec6` | 295204 |

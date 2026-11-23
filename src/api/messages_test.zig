@@ -1,5 +1,6 @@
 const std = @import("std");
 const tl = @import("../tl/root.zig");
+const api = @import("generated.zig");
 const messages = @import("messages.zig");
 
 test "text send request matches independent wire bytes including stable random ID" {
@@ -38,11 +39,11 @@ test "text send request matches independent wire bytes including stable random I
 test "selected sent and incoming short updates validate fields and optional entities" {
     var storage: [128]u8 = undefined;
     var w: tl.Writer = .{ .output = &storage };
-    try w.writeInt(u32, 0x9015e101);
+    try w.writeInt(u32, api.constructor_ids.updateShortSentMessage);
     try w.writeInt(u32, 2 | 128 | (1 << 25));
     for ([_]i32{ 41, 10, 1, 1000 }) |value| try w.writeInt(i32, value);
     try w.writeVectorHeader(1);
-    try w.writeInt(u32, 0xbd610bc9);
+    try w.writeInt(u32, api.constructor_ids.messageEntityBold);
     try w.writeInt(i32, 0);
     try w.writeInt(i32, 2);
     try w.writeInt(i32, 60);
@@ -59,7 +60,7 @@ test "selected sent and incoming short updates validate fields and optional enti
     storage[5] |= 2; // unsupported media bit
     try std.testing.expectError(error.UnknownFlags, messages.Updates.decode(body, .{}));
     w.position = 0;
-    try w.writeInt(u32, 0x313bc7f8);
+    try w.writeInt(u32, api.constructor_ids.updateShortMessage);
     try w.writeInt(u32, 2048 | 8192);
     try w.writeInt(i32, 42);
     try w.writeInt(i64, 123);
@@ -80,7 +81,7 @@ test "updates state and getState have exact wire contracts" {
     try (messages.GetState{}).encode(&w);
     try std.testing.expectEqualSlices(u8, &.{ 0x2a, 0x88, 0xd4, 0xed }, try w.written());
     w.position = 0;
-    try w.writeInt(u32, 0xa56c2a3e);
+    try w.writeInt(u32, api.constructor_ids.@"updates.state");
     for ([_]i32{ 10, 20, 1000, 30, 2 }) |v| try w.writeInt(i32, v);
     const state = try messages.State.decode(try w.written());
     try std.testing.expectEqual(@as(i32, 10), state.pts);

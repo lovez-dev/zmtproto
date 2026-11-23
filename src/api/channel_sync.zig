@@ -25,9 +25,9 @@ pub const InputChannel = union(enum) {
 
     pub fn encode(self: InputChannel, writer: *tl.Writer) tl.Error!void {
         switch (self) {
-            .empty => try writer.writeInt(u32, 0xee8c1e86),
+            .empty => try writer.writeInt(u32, api.constructor_ids.inputChannelEmpty),
             .channel => |value| {
-                try writer.writeInt(u32, 0xf35aec28);
+                try writer.writeInt(u32, api.constructor_ids.inputChannel);
                 try writer.writeInt(i64, value.channel_id);
                 try writer.writeInt(i64, value.access_hash);
             },
@@ -46,8 +46,8 @@ pub const Filter = union(enum) {
     pub fn decodePrefix(reader: *tl.Reader, limits: Limits) Error!Filter {
         var r = reader.*;
         const value: Filter = switch (try r.readInt(u32)) {
-            0x94d42ee7 => .empty,
-            0xcd77d957 => blk: {
+            api.constructor_ids.channelMessagesFilterEmpty => .empty,
+            api.constructor_ids.channelMessagesFilter => blk: {
                 const flags = try r.readInt(u32);
                 if (flags & ~@as(u32, 2) != 0) return error.UnknownFlags;
                 break :blk .{ .range = try Ranges.decodePrefix(&r, limits) };
@@ -60,9 +60,9 @@ pub const Filter = union(enum) {
 
     fn encode(self: Filter, writer: *tl.Writer) tl.Error!void {
         switch (self) {
-            .empty => try writer.writeInt(u32, 0x94d42ee7),
+            .empty => try writer.writeInt(u32, api.constructor_ids.channelMessagesFilterEmpty),
             .range => |ranges| {
-                try writer.writeInt(u32, 0xcd77d957);
+                try writer.writeInt(u32, api.constructor_ids.channelMessagesFilter);
                 try writer.writeInt(u32, 0);
                 try writer.writeVectorHeader(ranges.items.len);
                 for (ranges.items) |range| {
@@ -108,7 +108,7 @@ pub const GetChannelDifference = struct {
     pub fn encode(self: GetChannelDifference, writer: *tl.Writer) tl.Error!void {
         if (self.pts < 0) return error.InvalidLength;
         if (self.limit <= 0 or self.limit > 1024) return error.LengthLimit;
-        try writer.writeInt(u32, 0x03173d78);
+        try writer.writeInt(u32, api.constructor_ids.@"updates.getChannelDifference");
         try writer.writeInt(u32, if (self.force) 1 else 0);
         try self.channel.encode(writer);
         try self.filter.encode(writer);
@@ -131,7 +131,7 @@ pub const Dialog = struct {
     pub fn decodePrefix(reader: *tl.Reader, limits: Limits) Error!Dialog {
         var r = reader.*;
         const tag = try r.readInt(u32);
-        if (tag != 0xfc89f7f3) return error.UnexpectedConstructor;
+        if (tag != api.constructor_ids.dialog) return error.UnexpectedConstructor;
         const flags = try r.readInt(u32);
         if (flags & ~@as(u32, 0x7f) != 0) return error.UnknownFlags;
         const peer = try Peer.decodePrefix(&r, limits);
@@ -159,7 +159,7 @@ fn skipBool(reader: *tl.Reader) Error!void {
 
 fn skipNotifySettings(reader: *tl.Reader, limits: Limits) Error!void {
     var r = reader.*;
-    if (try r.readInt(u32) != 0x99622c0c) return error.UnexpectedConstructor;
+    if (try r.readInt(u32) != api.constructor_ids.peerNotifySettings) return error.UnexpectedConstructor;
     const flags = try r.readInt(u32);
     if (flags & ~@as(u32, 0x7ff) != 0) return error.UnknownFlags;
     if (has(flags, 0)) try skipBool(&r); // show_previews
@@ -173,12 +173,12 @@ fn skipNotifySettings(reader: *tl.Reader, limits: Limits) Error!void {
 
 fn skipNotificationSound(reader: *tl.Reader, limits: Limits) Error!void {
     switch (try reader.readInt(u32)) {
-        0x97e8bebe, 0x6f0c34df => {}, // default, none
-        0x830b9ae4 => { // local
+        api.constructor_ids.notificationSoundDefault, api.constructor_ids.notificationSoundNone => {}, // default, none
+        api.constructor_ids.notificationSoundLocal => { // local
             _ = try reader.readString(limits.max_string_bytes);
             _ = try reader.readString(limits.max_string_bytes);
         },
-        0xff6c8049 => _ = try reader.readInt(i64), // ringtone id
+        api.constructor_ids.notificationSoundRingtone => _ = try reader.readInt(i64), // ringtone id
         else => return error.UnexpectedConstructor,
     }
 }
@@ -186,7 +186,7 @@ fn skipNotificationSound(reader: *tl.Reader, limits: Limits) Error!void {
 fn skipDraft(reader: *tl.Reader) Error!void {
     var r = reader.*;
     switch (try r.readInt(u32)) {
-        0x1b0c841a => { // draftMessageEmpty
+        api.constructor_ids.draftMessageEmpty => { // draftMessageEmpty
             const flags = try r.readInt(u32);
             if (flags & ~@as(u32, 1) != 0) return error.UnknownFlags;
             if (has(flags, 0)) _ = try r.readInt(i32);
@@ -233,12 +233,12 @@ pub const Difference = union(enum) {
         if (flags & ~@as(u32, 3) != 0) return error.UnknownFlags;
         const final = has(flags, 0);
         const value: Difference = switch (tag) {
-            0x3e11affb => .{ .empty = .{
+            api.constructor_ids.@"updates.channelDifferenceEmpty" => .{ .empty = .{
                 .final = final,
                 .pts = try r.readInt(i32),
                 .timeout = if (has(flags, 1)) try r.readInt(i32) else null,
             } },
-            0xa4bcc6fe => .{ .too_long = .{
+            api.constructor_ids.@"updates.channelDifferenceTooLong" => .{ .too_long = .{
                 .final = final,
                 .timeout = if (has(flags, 1)) try r.readInt(i32) else null,
                 .dialog = try Dialog.decodePrefix(&r, limits),
@@ -246,7 +246,7 @@ pub const Difference = union(enum) {
                 .chats = try Vector(Chat).decodePrefix(&r, limits),
                 .users = try Vector(api.User).decodePrefix(&r, limits),
             } },
-            0x2064674e => .{ .complete = .{
+            api.constructor_ids.@"updates.channelDifference" => .{ .complete = .{
                 .final = final,
                 .pts = try r.readInt(i32),
                 .timeout = if (has(flags, 1)) try r.readInt(i32) else null,
@@ -308,7 +308,7 @@ test "empty, complete and too-long channel differences decode with final flags" 
     var storage: [512]u8 = undefined;
     var w: tl.Writer = .{ .output = &storage };
     // channelDifferenceEmpty#3e11affb flags=0b11 pts=11 timeout=60
-    for ([_]u32{ 0x3e11affb, 3, 11, 60 }) |word| try w.writeInt(u32, word);
+    for ([_]u32{ api.constructor_ids.@"updates.channelDifferenceEmpty", 3, 11, 60 }) |word| try w.writeInt(u32, word);
     const empty = (try Difference.decode(try w.written(), .{})).empty;
     try std.testing.expect(empty.final);
     try std.testing.expectEqual(@as(i32, 11), empty.pts);
@@ -316,7 +316,7 @@ test "empty, complete and too-long channel differences decode with final flags" 
 
     // channelDifference#2064674e final, pts=12, empty vectors.
     w.position = 0;
-    for ([_]u32{ 0x2064674e, 1, 12 }) |word| try w.writeInt(u32, word);
+    for ([_]u32{ api.constructor_ids.@"updates.channelDifference", 1, 12 }) |word| try w.writeInt(u32, word);
     for (0..4) |_| try w.writeVectorHeader(0);
     const page = (try Difference.decode(try w.written(), .{})).complete;
     try std.testing.expect(page.final);

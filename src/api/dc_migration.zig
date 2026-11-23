@@ -25,7 +25,7 @@ pub const DcOption = struct {
 
     pub fn decodePrefix(reader: *tl.Reader, limits: Limits) Error!DcOption {
         var r = reader.*;
-        if (try r.readInt(u32) != 0x18b7a10d) return error.UnexpectedConstructor;
+        if (try r.readInt(u32) != api.constructor_ids.dcOption) return error.UnexpectedConstructor;
         const flags = try r.readInt(u32);
         if (flags & ~@as(u32, 0x45f) != 0) return error.UnknownFlags;
         // MTProxy secrets, TCPO-only and this-port-only endpoints stay out of
@@ -83,7 +83,7 @@ pub const ExportedAuthorization = struct {
 
     pub fn decode(body: []const u8, limits: Limits) Error!ExportedAuthorization {
         var r: tl.Reader = .{ .input = body };
-        if (try r.readInt(u32) != 0xb434e2b8) return error.UnexpectedConstructor;
+        if (try r.readInt(u32) != api.constructor_ids.@"auth.exportedAuthorization") return error.UnexpectedConstructor;
         const value: ExportedAuthorization = .{
             .id = try r.readInt(i64),
             .bytes = try r.readBytes(limits.max_blob_bytes),
@@ -100,7 +100,7 @@ pub const ExportAuthorization = struct {
 
     pub fn encode(self: ExportAuthorization, writer: *tl.Writer) Error!void {
         if (self.dc_id < 1 or self.dc_id > 5) return error.InvalidDc;
-        try writer.writeInt(u32, 0xe5bfffcd);
+        try writer.writeInt(u32, api.constructor_ids.@"auth.exportAuthorization");
         try writer.writeInt(i32, self.dc_id);
     }
 };
@@ -113,7 +113,7 @@ pub const ImportAuthorization = struct {
     pub fn encode(self: ImportAuthorization, writer: *tl.Writer) Error!void {
         if (self.id == 0 or self.bytes.len == 0) return error.InvalidDc;
         if (self.bytes.len > 4096) return error.LengthLimit;
-        try writer.writeInt(u32, 0xa57a7dad);
+        try writer.writeInt(u32, api.constructor_ids.@"auth.importAuthorization");
         try writer.writeInt(i64, self.id);
         try writer.writeBytes(self.bytes);
     }
@@ -177,7 +177,7 @@ test "export and import authorization requests encode with DC bounds" {
 test "exported authorization decodes and rejects empty payloads" {
     var storage: [64]u8 = undefined;
     var w: tl.Writer = .{ .output = &storage };
-    try w.writeInt(u32, 0xb434e2b8);
+    try w.writeInt(u32, api.constructor_ids.@"auth.exportedAuthorization");
     try w.writeInt(i64, 42);
     try w.writeBytes("token");
     const value = try ExportedAuthorization.decode(try w.written(), .{});
@@ -212,15 +212,15 @@ test "address book selects a usable control endpoint per DC" {
     var w: tl.Writer = .{ .output = &storage };
     try w.writeVectorHeader(3);
     // DC 1 cdn endpoint must never be chosen for control traffic.
-    for ([_]u32{ 0x18b7a10d, 1 << 3, 1 }) |word| try w.writeInt(u32, word);
+    for ([_]u32{ api.constructor_ids.dcOption, 1 << 3, 1 }) |word| try w.writeInt(u32, word);
     try w.writeString("149.154.175.50");
     try w.writeInt(i32, 443);
     // DC 1 plain endpoint.
-    for ([_]u32{ 0x18b7a10d, 0, 1 }) |word| try w.writeInt(u32, word);
+    for ([_]u32{ api.constructor_ids.dcOption, 0, 1 }) |word| try w.writeInt(u32, word);
     try w.writeString("149.154.175.53");
     try w.writeInt(i32, 443);
     // DC 2 plain endpoint.
-    for ([_]u32{ 0x18b7a10d, 0, 2 }) |word| try w.writeInt(u32, word);
+    for ([_]u32{ api.constructor_ids.dcOption, 0, 2 }) |word| try w.writeInt(u32, word);
     try w.writeString("149.154.167.51");
     try w.writeInt(i32, 443);
     const book = try AddressBook.decode(try w.written(), .{});

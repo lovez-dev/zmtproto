@@ -40,7 +40,7 @@ pub const Flow = union(enum) {
                     .app_version = "0.0.0",
                     .device_model = "zmtproto probe",
                     .system_version = @tagName(@import("builtin").os.tag),
-                }).encode(writer, api.ImportBotAuthorization{
+                }).encode(writer, api.full.AuthImportBotAuthorization{
                     .flags = 0,
                     .api_id = credentials.api_id,
                     .api_hash = credentials.api_hash,

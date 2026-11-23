@@ -1,6 +1,7 @@
 //! Bounded text-message requests and selected Updates objects for layer 232.
 
 const tl = @import("../tl/root.zig");
+const api = @import("generated.zig");
 
 const PeerReference = struct { id: i64, access_hash: i64 };
 pub const InputPeer = union(enum) {
@@ -11,13 +12,13 @@ pub const InputPeer = union(enum) {
 
     pub fn encode(self: InputPeer, writer: *tl.Writer) tl.Error!void {
         switch (self) {
-            .self => try writer.writeInt(u32, 0x7da07ec9),
+            .self => try writer.writeInt(u32, api.constructor_ids.inputPeerSelf),
             .chat => |id| {
-                try writer.writeInt(u32, 0x35a95cb9);
+                try writer.writeInt(u32, api.constructor_ids.inputPeerChat);
                 try writer.writeInt(i64, id);
             },
             inline .user, .channel => |value, tag| {
-                try writer.writeInt(u32, if (tag == .user) 0xdde8a54c else 0x27bcbbfc);
+                try writer.writeInt(u32, if (tag == .user) api.constructor_ids.inputPeerUser else api.constructor_ids.inputPeerChannel);
                 try writer.writeInt(i64, value.id);
                 try writer.writeInt(i64, value.access_hash);
             },
@@ -39,7 +40,7 @@ pub const SendMessage = struct {
         if (self.random_id == 0 or self.message.len == 0) return error.InvalidLength;
         if (self.message.len > 16384) return error.LengthLimit;
         const flags: u32 = (if (self.no_webpage) @as(u32, 2) else 0) | (if (self.silent) @as(u32, 32) else 0);
-        try writer.writeInt(u32, 0xfef48f62);
+        try writer.writeInt(u32, api.constructor_ids.@"messages.sendMessage");
         try writer.writeInt(u32, flags);
         try self.peer.encode(writer);
         try writer.writeString(self.message);
@@ -49,7 +50,7 @@ pub const SendMessage = struct {
 
 pub const GetState = struct {
     pub fn encode(_: GetState, writer: *tl.Writer) tl.Error!void {
-        try writer.writeInt(u32, 0xedd4882a);
+        try writer.writeInt(u32, api.constructor_ids.@"updates.getState");
     }
 };
 
@@ -69,7 +70,7 @@ pub const State = struct {
 
     pub fn decodePrefix(reader: *tl.Reader) tl.Error!State {
         var next = reader.*;
-        if (try next.readInt(u32) != 0xa56c2a3e) return error.UnexpectedConstructor;
+        if (try next.readInt(u32) != api.constructor_ids.@"updates.state") return error.UnexpectedConstructor;
         const value: State = .{
             .pts = try next.readInt(i32),
             .qts = try next.readInt(i32),

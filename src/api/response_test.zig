@@ -4,42 +4,42 @@ const api = @import("generated.zig");
 
 // Fixed wire fields use the pinned upstream IDs and numeric masks directly.
 fn writeUser(w: *tl.Writer) !void {
-    try w.writeInt(u32, 0xb1b8cc83);
+    try w.writeInt(u32, api.constructor_ids.user);
     try w.writeInt(u32, 0x4044446b); // hash, name, username, photo, status, self, bot, restricted, language, emoji
     try w.writeInt(u32, 0x00201321); // usernames, story, colors, active users, linked community
     try w.writeInt(i64, 42);
     try w.writeInt(i64, -17);
     try w.writeString("Test Bot");
     try w.writeString("test_bot");
-    try w.writeInt(u32, 0x82d1f706);
+    try w.writeInt(u32, api.constructor_ids.userProfilePhoto);
     try w.writeInt(u32, 3);
     try w.writeInt(i64, 44);
     try w.writeBytes(&.{ 0xaa, 0xbb });
     try w.writeInt(i32, 2);
-    try w.writeInt(u32, 0xedb93949);
+    try w.writeInt(u32, api.constructor_ids.userStatusOnline);
     try w.writeInt(i32, 1234);
     try w.writeInt(i32, 9);
     try w.writeVectorHeader(1);
-    try w.writeInt(u32, 0xd072acb4);
+    try w.writeInt(u32, api.constructor_ids.restrictionReason);
     try w.writeString("all");
     try w.writeString("test");
     try w.writeString("Synthetic restriction");
     try w.writeString("en");
-    try w.writeInt(u32, 0xe7ff068a);
+    try w.writeInt(u32, api.constructor_ids.emojiStatus);
     try w.writeInt(u32, 1);
     try w.writeInt(i64, 45);
     try w.writeInt(i32, 5678);
     try w.writeVectorHeader(1);
-    try w.writeInt(u32, 0xb4073647);
+    try w.writeInt(u32, api.constructor_ids.username);
     try w.writeInt(u32, 2);
     try w.writeString("alias_bot");
-    try w.writeInt(u32, 0x711d692d);
+    try w.writeInt(u32, api.constructor_ids.recentStory);
     try w.writeInt(u32, 3);
     try w.writeInt(i32, 10);
-    try w.writeInt(u32, 0xb54b5acf);
+    try w.writeInt(u32, api.constructor_ids.peerColor);
     try w.writeInt(u32, 1);
     try w.writeInt(i32, 11);
-    try w.writeInt(u32, 0xb9c0639a);
+    try w.writeInt(u32, api.constructor_ids.peerColorCollectible);
     try w.writeInt(u32, 3);
     try w.writeInt(i64, 46);
     try w.writeInt(i64, 47);
@@ -56,7 +56,7 @@ test "users.getUsers validates boxed users with nested optional objects and vect
     var storage: [512]u8 = undefined;
     var w: tl.Writer = .{ .output = &storage };
     try w.writeVectorHeader(2);
-    try w.writeInt(u32, 0xd3bc4b7a);
+    try w.writeInt(u32, api.constructor_ids.userEmpty);
     try w.writeInt(i64, 41);
     try writeUser(&w);
     const body = try w.written();
@@ -129,18 +129,18 @@ test "authorization optional fields follow schema order and borrow token bytes" 
 test "sign-up response decodes terms and nested message entities" {
     var storage: [128]u8 = undefined;
     var w: tl.Writer = .{ .output = &storage };
-    try w.writeInt(u32, 0x44747e9a);
+    try w.writeInt(u32, api.constructor_ids.@"auth.authorizationSignUpRequired");
     try w.writeInt(u32, 0);
     const without_terms = try api.Authorization.decode(try w.written(), .{});
     try std.testing.expect(without_terms.authorization_sign_up_required.terms_of_service == null);
     std.mem.writeInt(u32, storage[4..8], 1, .little);
-    try w.writeInt(u32, 0x780a0310);
+    try w.writeInt(u32, api.constructor_ids.@"help.termsOfService");
     try w.writeInt(u32, 3);
-    try w.writeInt(u32, 0x7d748d04);
+    try w.writeInt(u32, api.constructor_ids.dataJSON);
     try w.writeString("{}");
     try w.writeString("Terms");
     try w.writeVectorHeader(1);
-    try w.writeInt(u32, 0x76a6d327);
+    try w.writeInt(u32, api.constructor_ids.messageEntityTextUrl);
     try w.writeInt(i32, 0);
     try w.writeInt(i32, 5);
     try w.writeString("https://example.com");

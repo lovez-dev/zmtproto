@@ -153,9 +153,9 @@ test "cursor and reply queue apply together; duplicates never produce another ra
 fn mixedServiceBytes(output: []u8, service_pts: i32) ![]const u8 {
     var w: zmt.tl.Writer = .{ .output = output };
     // Independent pinned layer-232 words: text followed by a TTL service update.
-    for ([_]u32{ 0x74ae4240, 0x1cb5c415, 2, 0x1f2b0afd, 0x7600b9d3, 0, 0, 42, 0x59511722, 100, 0, 1001 }) |word| try w.writeInt(u32, word);
+    for ([_]u32{ zmt.api.constructor_ids.updates, 0x1cb5c415, 2, zmt.api.constructor_ids.updateNewMessage, zmt.api.constructor_ids.message, 0, 0, 42, zmt.api.constructor_ids.peerUser, 100, 0, 1001 }) |word| try w.writeInt(u32, word);
     try w.writeString("hello");
-    for ([_]u32{ 11, 1, 0x1f2b0afd, 0x7a800e0a, 0, 43, 0x59511722, 100, 0, 1001, 0x3c134d7b, 0, 86400 }) |word| try w.writeInt(u32, word);
+    for ([_]u32{ 11, 1, zmt.api.constructor_ids.updateNewMessage, zmt.api.constructor_ids.messageService, 0, 43, zmt.api.constructor_ids.peerUser, 100, 0, 1001, zmt.api.constructor_ids.messageActionSetMessagesTTL, 0, 86400 }) |word| try w.writeInt(u32, word);
     try w.writeInt(i32, service_pts);
     for ([_]u32{ 1, 0x1cb5c415, 0, 0x1cb5c415, 0, 1001, 3 }) |word| try w.writeInt(u32, word);
     return w.written();
@@ -223,7 +223,7 @@ test "difference TTL service page advances state without echo effects" {
     defer current.clear();
     var storage: [128]u8 = undefined;
     var w: zmt.tl.Writer = .{ .output = &storage };
-    for ([_]u32{ 0x00f49ca0, 0x1cb5c415, 1, 0x7a800e0a, 0, 42, 0x59511722, 100, 0, 1001, 0x3c134d7b, 0, 0, 0x1cb5c415, 0, 0x1cb5c415, 0, 0x1cb5c415, 0, 0x1cb5c415, 0, 0xa56c2a3e, 11, 0, 1001, 3, 0 }) |word| try w.writeInt(u32, word);
+    for ([_]u32{ zmt.api.constructor_ids.@"updates.difference", 0x1cb5c415, 1, zmt.api.constructor_ids.messageService, 0, 42, zmt.api.constructor_ids.peerUser, 100, 0, 1001, zmt.api.constructor_ids.messageActionSetMessagesTTL, 0, 0, 0x1cb5c415, 0, 0x1cb5c415, 0, 0x1cb5c415, 0, 0x1cb5c415, 0, zmt.api.constructor_ids.@"updates.state", 11, 0, 1001, 3, 0 }) |word| try w.writeInt(u32, word);
     const page = try sync.Difference.decode(try w.written(), .{});
     try std.testing.expect(try current.difference(page));
     try std.testing.expectEqual(@as(i32, 11), current.updates.?.pts);
@@ -240,13 +240,13 @@ fn pageBytes(output: []u8, tag: u32, pts: i32, seq: i32, mapping: ?i64) ![]const
     try writer.writeVectorHeader(0);
     try writer.writeVectorHeader(if (mapping != null) 1 else 0);
     if (mapping) |random_id| {
-        try writer.writeInt(u32, 0x4e90bfd6);
+        try writer.writeInt(u32, zmt.api.constructor_ids.updateMessageID);
         try writer.writeInt(i32, 99);
         try writer.writeInt(i64, random_id);
     }
     try writer.writeVectorHeader(0);
     try writer.writeVectorHeader(0);
-    try writer.writeInt(u32, 0xa56c2a3e);
+    try writer.writeInt(u32, zmt.api.constructor_ids.@"updates.state");
     for ([_]i32{ pts, 0, 1001, seq, 0 }) |value| try writer.writeInt(i32, value);
     return writer.written();
 }
@@ -255,12 +255,12 @@ test "difference pages advance intermediate pts and retain seq until the final p
     var value: Snapshot = .{ .flow = try Flow.init(true, 100, 200), .updates = .{ .pts = 10, .qts = 0, .date = 1000, .seq = 2, .unread_count = 0 } };
     defer value.clear();
     var bytes: [256]u8 = undefined;
-    const slice = try sync.Difference.decode(try pageBytes(&bytes, 0xa8fb1981, 11, 0, null), .{});
+    const slice = try sync.Difference.decode(try pageBytes(&bytes, zmt.api.constructor_ids.@"updates.differenceSlice", 11, 0, null), .{});
     try std.testing.expect(!try value.difference(slice));
     try std.testing.expectEqual(@as(i32, 11), value.updates.?.pts);
     try std.testing.expectEqual(@as(i32, 2), value.updates.?.seq);
     try std.testing.expectError(error.StalledDifference, value.difference(slice));
-    const complete = try sync.Difference.decode(try pageBytes(&bytes, 0x00f49ca0, 12, 4, null), .{});
+    const complete = try sync.Difference.decode(try pageBytes(&bytes, zmt.api.constructor_ids.@"updates.difference", 12, 4, null), .{});
     try std.testing.expect(try value.difference(complete));
     try std.testing.expectEqual(@as(i32, 4), value.updates.?.seq);
     try std.testing.expectError(error.DifferenceTooLong, value.difference(.{ .too_long = 100 }));
@@ -297,11 +297,11 @@ test "matching difference mappings resolve a restored unknown send without retry
     try value.flow.prepare();
     value.flow.disconnected();
     var bytes: [256]u8 = undefined;
-    const unmatched = try sync.Difference.decode(try pageBytes(&bytes, 0x00f49ca0, 11, 3, 78), .{});
+    const unmatched = try sync.Difference.decode(try pageBytes(&bytes, zmt.api.constructor_ids.@"updates.difference", 11, 3, 78), .{});
     try std.testing.expect(try value.difference(unmatched));
     try std.testing.expect(value.flow.uncertain);
     try std.testing.expectError(error.SendOutcomeUnknown, value.flow.next());
-    const matched = try sync.Difference.decode(try pageBytes(&bytes, 0x00f49ca0, 12, 4, 77), .{});
+    const matched = try sync.Difference.decode(try pageBytes(&bytes, zmt.api.constructor_ids.@"updates.difference", 12, 4, 77), .{});
     try std.testing.expect(try value.difference(matched));
     try std.testing.expect(!value.flow.uncertain);
     try std.testing.expectEqual(@as(usize, 1), value.flow.confirmed);

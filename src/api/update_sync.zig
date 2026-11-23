@@ -20,7 +20,7 @@ pub const GetDifference = struct {
     pub fn encode(self: GetDifference, writer: *tl.Writer) tl.Error!void {
         validate(self.state) catch return error.InvalidLength;
         if (self.pts_limit <= 0 or self.pts_limit > 1024) return error.LengthLimit;
-        try writer.writeInt(u32, 0x19c2f763);
+        try writer.writeInt(u32, api.constructor_ids.@"updates.getDifference");
         try writer.writeInt(u32, 2);
         try writer.writeInt(i32, self.state.pts);
         try writer.writeInt(i32, self.pts_limit);
@@ -53,9 +53,9 @@ pub const Difference = union(enum) {
     pub fn decode(body: []const u8, limits: response.Limits) Error!Difference {
         var r: tl.Reader = .{ .input = body };
         const value: Difference = switch (try r.readInt(u32)) {
-            0x5d75a138 => .{ .empty = .{ .date = try r.readInt(i32), .seq = try r.readInt(i32) } },
-            0x4afe8f6d => .{ .too_long = try r.readInt(i32) },
-            0x00f49ca0, 0xa8fb1981 => |tag| blk: {
+            api.constructor_ids.@"updates.differenceEmpty" => .{ .empty = .{ .date = try r.readInt(i32), .seq = try r.readInt(i32) } },
+            api.constructor_ids.@"updates.differenceTooLong" => .{ .too_long = try r.readInt(i32) },
+            api.constructor_ids.@"updates.difference", api.constructor_ids.@"updates.differenceSlice" => |tag| blk: {
                 const page: Page = .{
                     .new_messages = try Vector(api.updates.Message).decodePrefix(&r, limits),
                     .new_encrypted_messages = try Vector(EncryptedMessage).decodePrefix(&r, limits),
@@ -65,7 +65,7 @@ pub const Difference = union(enum) {
                     .state = try State.decodePrefix(&r),
                 };
                 try validate(page.state);
-                break :blk if (tag == 0x00f49ca0) .{ .complete = page } else .{ .slice = page };
+                break :blk if (tag == api.constructor_ids.@"updates.difference") .{ .complete = page } else .{ .slice = page };
             },
             else => return error.UnexpectedConstructor,
         };
@@ -151,9 +151,9 @@ test "difference request wire encoding and empty/sliced responses are bounded" {
     const expected = [_]u8{ 0x63, 0xf7, 0xc2, 0x19, 2, 0, 0, 0, 10, 0, 0, 0, 8, 0, 0, 0, 0xe8, 3, 0, 0, 2, 0, 0, 0 };
     try std.testing.expectEqualSlices(u8, &expected, try w.written());
     w.position = 0;
-    try w.writeInt(u32, 0xa8fb1981);
+    try w.writeInt(u32, api.constructor_ids.@"updates.differenceSlice");
     for (0..5) |_| try w.writeVectorHeader(0);
-    try w.writeInt(u32, 0xa56c2a3e);
+    try w.writeInt(u32, api.constructor_ids.@"updates.state");
     for ([_]i32{ 11, 2, 1001, 4, 0 }) |item| try w.writeInt(i32, item);
     const bytes = try w.written();
     try std.testing.expectEqual(@as(i32, 11), (try Difference.decode(bytes, .{})).slice.state.pts);
@@ -167,7 +167,7 @@ test "sequence boundaries reject gaps and overlapping containers without skippin
     const state: State = .{ .pts = 10, .qts = 0, .date = 1000, .seq = 3, .unread_count = 0 };
     for ([_][2]i32{ .{ 4, 4 }, .{ 3, 3 }, .{ 5, 5 }, .{ 3, 5 }, .{ 0, 0 } }, 0..) |range, index| {
         var writer: tl.Writer = .{ .output = &bytes };
-        try writer.writeInt(u32, 0x725b04c3);
+        try writer.writeInt(u32, api.constructor_ids.updatesCombined);
         for (0..3) |_| try writer.writeVectorHeader(0);
         try writer.writeInt(i32, 1001);
         try writer.writeInt(i32, range[0]);

@@ -1,5 +1,6 @@
 const std = @import("std");
 const tl = @import("../tl/root.zig");
+const api = @import("generated.zig");
 const updates = @import("updates.zig");
 
 test "full and combined updates expose text, reply, forward, users and stable send IDs" {
@@ -68,50 +69,50 @@ test "update containers reject truncation, unknown fields and oversized vectors 
 
 test "short updates cover status, typing, reads, deletes, edits and message mappings" {
     var storage: [128]u8 = undefined;
-    for ([_]u32{ 0x2a17bf5c, 0xe5bdf8de, 0xa20db0e5, 0x9e84bc99, 0x2f2f21bf, 0xf8227181, 0xe40370a3, 0x4e90bfd6 }) |tag| {
+    for ([_]u32{ api.constructor_ids.updateUserTyping, api.constructor_ids.updateUserStatus, api.constructor_ids.updateDeleteMessages, api.constructor_ids.updateReadHistoryInbox, api.constructor_ids.updateReadHistoryOutbox, api.constructor_ids.updateReadMessagesContents, api.constructor_ids.updateEditMessage, api.constructor_ids.updateMessageID }) |tag| {
         var w: tl.Writer = .{ .output = &storage };
-        try w.writeInt(u32, 0x78d4dec1);
+        try w.writeInt(u32, api.constructor_ids.updateShort);
         try w.writeInt(u32, tag);
         switch (tag) {
-            0x2a17bf5c => {
+            api.constructor_ids.updateUserTyping => {
                 try w.writeInt(u32, 1);
                 try w.writeInt(i64, 100);
                 try w.writeInt(i32, 5);
-                try w.writeInt(u32, 0x16bf744e);
+                try w.writeInt(u32, api.constructor_ids.sendMessageTypingAction);
             },
-            0xe5bdf8de => {
+            api.constructor_ids.updateUserStatus => {
                 try w.writeInt(i64, 100);
-                try w.writeInt(u32, 0x09d05049);
+                try w.writeInt(u32, api.constructor_ids.userStatusEmpty);
             }, // userStatusEmpty
-            0xa20db0e5, 0xf8227181 => {
-                if (tag == 0xf8227181) try w.writeInt(u32, 1);
+            api.constructor_ids.updateDeleteMessages, api.constructor_ids.updateReadMessagesContents => {
+                if (tag == api.constructor_ids.updateReadMessagesContents) try w.writeInt(u32, 1);
                 try w.writeVectorHeader(1);
                 try w.writeInt(i32, 42);
                 try w.writeInt(i32, 10);
                 try w.writeInt(i32, 1);
-                if (tag == 0xf8227181) try w.writeInt(i32, 1000);
+                if (tag == api.constructor_ids.updateReadMessagesContents) try w.writeInt(i32, 1000);
             },
-            0x9e84bc99, 0x2f2f21bf => {
-                if (tag == 0x9e84bc99) {
+            api.constructor_ids.updateReadHistoryInbox, api.constructor_ids.updateReadHistoryOutbox => {
+                if (tag == api.constructor_ids.updateReadHistoryInbox) {
                     try w.writeInt(u32, 3);
                     try w.writeInt(i32, 1);
                 }
-                try w.writeInt(u32, 0x59511722);
+                try w.writeInt(u32, api.constructor_ids.peerUser);
                 try w.writeInt(i64, 100);
-                if (tag == 0x9e84bc99) try w.writeInt(i32, 5);
+                if (tag == api.constructor_ids.updateReadHistoryInbox) try w.writeInt(i32, 5);
                 try w.writeInt(i32, 42);
-                if (tag == 0x9e84bc99) try w.writeInt(i32, 2);
+                if (tag == api.constructor_ids.updateReadHistoryInbox) try w.writeInt(i32, 2);
                 try w.writeInt(i32, 10);
                 try w.writeInt(i32, 1);
             },
-            0xe40370a3 => {
-                try w.writeInt(u32, 0x90a6ca84);
+            api.constructor_ids.updateEditMessage => {
+                try w.writeInt(u32, api.constructor_ids.messageEmpty);
                 try w.writeInt(u32, 0);
                 try w.writeInt(i32, 42);
                 try w.writeInt(i32, 10);
                 try w.writeInt(i32, 1);
             },
-            0x4e90bfd6 => {
+            api.constructor_ids.updateMessageID => {
                 try w.writeInt(i32, 42);
                 try w.writeInt(i64, 77);
             },
@@ -189,7 +190,7 @@ const combined = [_]u8{
 test "TTL service message decodes without requiring text or allocating" {
     var storage: [64]u8 = undefined;
     var writer: tl.Writer = .{ .output = &storage };
-    for ([_]u32{ 0x7a800e0a, 0, 42, 0x59511722, 100, 0, 1000, 0x3c134d7b, 0, 0 }) |word| try writer.writeInt(u32, word);
+    for ([_]u32{ api.constructor_ids.messageService, 0, 42, api.constructor_ids.peerUser, 100, 0, 1000, api.constructor_ids.messageActionSetMessagesTTL, 0, 0 }) |word| try writer.writeInt(u32, word);
     var reader: tl.Reader = .{ .input = try writer.written() };
     const value = try updates.Message.decodePrefix(&reader, .{});
     try reader.finish();
@@ -204,8 +205,8 @@ test "TTL service message decodes without requiring text or allocating" {
 test "channel create service message decodes its title" {
     var storage: [64]u8 = undefined;
     var writer: tl.Writer = .{ .output = &storage };
-    for ([_]u32{ 0x7a800e0a, 0, 7, 0xa2a5371e, 0xe7458491, 0, 0x6b0319b1 }) |word| try writer.writeInt(u32, word);
-    try writer.writeInt(u32, 0x95d2ac92);
+    for ([_]u32{ api.constructor_ids.messageService, 0, 7, api.constructor_ids.peerChannel, 0xe7458491, 0, 0x6b0319b1 }) |word| try writer.writeInt(u32, word);
+    try writer.writeInt(u32, api.constructor_ids.messageActionChannelCreate);
     try writer.writeString("sample");
     var reader: tl.Reader = .{ .input = try writer.written() };
     const value = (try updates.Message.decodePrefix(&reader, .{})).service;
@@ -219,9 +220,9 @@ test "TTL service fields preserve alignment, borrowed replies and atomic failure
     var writer: tl.Writer = .{ .output = &storage };
     // Full messageService shell except unsupported reactions; exact pinned field order.
     const flags = (1 << 1) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 8) | (1 << 9) | (1 << 13) | (1 << 14) | (1 << 19) | (1 << 25) | (1 << 28);
-    for ([_]u32{ 0x7a800e0a, flags, 42, 0x59511722, 100, 0, 0x59511722, 200, 0, 0x59511722, 300, 0, 0xddb5ab75, 1 << 6 }) |word| try writer.writeInt(u32, word);
+    for ([_]u32{ api.constructor_ids.messageService, flags, 42, api.constructor_ids.peerUser, 100, 0, api.constructor_ids.peerUser, 200, 0, api.constructor_ids.peerUser, 300, 0, api.constructor_ids.messageReplyHeader, 1 << 6 }) |word| try writer.writeInt(u32, word);
     try writer.writeString("ttl");
-    for ([_]u32{ 1000, 0x3c134d7b, 1, 86400, 100, 1, 60 }) |word| try writer.writeInt(u32, word);
+    for ([_]u32{ 1000, api.constructor_ids.messageActionSetMessagesTTL, 1, 86400, 100, 1, 60 }) |word| try writer.writeInt(u32, word);
     const body = try writer.written();
     var reader: tl.Reader = .{ .input = body };
     const value = (try updates.Message.decodePrefix(&reader, .{})).service;

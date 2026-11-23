@@ -20,7 +20,7 @@ pub const Init = struct {
     /// query must provide encode(*tl.Writer) and returns its usual result type
     /// on the wire. Proxy and JSON parameters are omitted. Metadata only needs
     /// to remain valid for this call. Discard the output on any encoding error.
-    pub fn encode(self: Init, writer: *tl.Writer, query: anytype) tl.Error!void {
+    pub fn encode(self: Init, writer: *tl.Writer, query: anytype) @import("response_tl.zig").Error!void {
         const metadata = [_][]const u8{
             self.device_model,     self.system_version, self.app_version,
             self.system_lang_code, self.lang_pack,      self.lang_code,

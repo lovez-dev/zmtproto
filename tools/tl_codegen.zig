@@ -166,6 +166,11 @@ fn generate(allocator: Allocator, schema: []const u8) ![]u8 {
     try emit(&out, definitions);
     var response_writer = out.writer();
     try response_codegen.emit(&response_writer, schema);
+    const cwd = std.fs.cwd();
+    const full_schema = try cwd.readFileAlloc(scratch, "schema/api.tl", 1024 * 1024);
+    const pfs_schema = try cwd.readFileAlloc(scratch, "schema/pfs.tl", max_schema_bytes);
+    try @import("tl_schema.zig").emitCatalog(scratch, out.writer(), full_schema, pfs_schema);
+    try @import("tl_full_codegen.zig").emit(scratch, out.writer(), full_schema, pfs_schema);
     return allocator.dupe(u8, out.items);
 }
 
@@ -183,7 +188,7 @@ pub fn main() !void {
     const output = try generate(allocator, schema);
     defer allocator.free(output);
     if (std.mem.eql(u8, mode_or_path, "--check")) {
-        const actual = cwd.readFileAlloc(allocator, "src/api/generated.zig", 256 * 1024) catch return error.GeneratedFileMissing;
+        const actual = cwd.readFileAlloc(allocator, "src/api/generated.zig", 8 * 1024 * 1024) catch return error.GeneratedFileMissing;
         defer allocator.free(actual);
         if (!std.mem.eql(u8, output, actual)) return error.GeneratedFileOutOfDate;
         return;
@@ -197,7 +202,7 @@ fn usage() error{InvalidArguments} {
 test "schema generation is deterministic and matches committed output" {
     const schema = try std.fs.cwd().readFileAlloc(std.testing.allocator, "schema/selected_api.tl", max_schema_bytes);
     defer std.testing.allocator.free(schema);
-    const expected = try std.fs.cwd().readFileAlloc(std.testing.allocator, "src/api/generated.zig", 256 * 1024);
+    const expected = try std.fs.cwd().readFileAlloc(std.testing.allocator, "src/api/generated.zig", 8 * 1024 * 1024);
     defer std.testing.allocator.free(expected);
     const actual = try generate(std.testing.allocator, schema);
     defer std.testing.allocator.free(actual);

@@ -66,6 +66,8 @@ pub fn build(b: *std.Build) void {
     const check_generated = b.addRunArtifact(codegen);
     check_generated.setCwd(b.path("."));
     check_generated.addFileInput(b.path("schema/selected_api.tl"));
+    check_generated.addFileInput(b.path("schema/api.tl"));
+    check_generated.addFileInput(b.path("schema/pfs.tl"));
     check_generated.addFileInput(b.path("src/api/generated.zig"));
     check_generated.addArgs(&.{ "schema/selected_api.tl", "--check" });
     b.step("check-generated", "Check generated API source against the pinned schema offline").dependOn(&check_generated.step);
@@ -73,6 +75,7 @@ pub fn build(b: *std.Build) void {
     const run_codegen_tests = b.addRunArtifact(b.addTest(.{ .root_module = codegen_module }));
     run_codegen_tests.setCwd(b.path("."));
     for ([_][]const u8{
+        "schema/api.tl",
         "schema/selected_api.tl",
         "schema/message_updates.tl",
         "schema/update_sync.tl",
@@ -82,6 +85,15 @@ pub fn build(b: *std.Build) void {
         "schema/pfs.tl",
         "src/api/generated.zig",
     }) |input| run_codegen_tests.addFileInput(b.path(input));
+    const schema_parser = b.createModule(.{
+        .root_source_file = b.path("tools/tl_schema.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    const run_schema_tests = b.addRunArtifact(b.addTest(.{ .root_module = schema_parser }));
+    run_schema_tests.setCwd(b.path("."));
+    run_schema_tests.addFileInput(b.path("schema/api.tl"));
+    run_codegen_tests.step.dependOn(&run_schema_tests.step);
     b.step("test-codegen", "Run offline schema generator regressions").dependOn(&run_codegen_tests.step);
 
     // Host-side schema comparison against downloaded upstream candidates; args
