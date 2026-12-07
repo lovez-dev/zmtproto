@@ -1,4 +1,4 @@
-//! Layer-232 poll, reaction and Bot answer operations. Input slices and nested
+//! Layer-234 poll, reaction and Bot answer operations. Input slices and nested
 //! schema views must remain valid through encode/execute. Results borrow output.
 //! Serialize access to the Client; its deadline/cancellation policy applies.
 //! Each execute performs exactly one call and never retries an ambiguous mutation.

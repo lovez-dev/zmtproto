@@ -78,6 +78,7 @@ pub const Difference = union(enum) {
     too_long: i32,
 
     pub const Page = struct {
+        topics: ?Vector(api.full.ForumTopic) = null,
         new_messages: Vector(api.updates.Message),
         new_encrypted_messages: Vector(EncryptedMessage),
         other_updates: Vector(api.updates.Update),
@@ -89,6 +90,7 @@ pub const Difference = union(enum) {
     fn pageFromTl(page: anytype, state: State) Error!Page {
         try validate(state);
         return .{
+            .topics = page.topics,
             .new_messages = try Vector(api.updates.Message).fromBytes(page.new_messages.bytes, page.new_messages.count, page.new_messages.limits),
             .new_encrypted_messages = try Vector(EncryptedMessage).fromBytes(page.new_encrypted_messages.bytes, page.new_encrypted_messages.count, page.new_encrypted_messages.limits),
             .other_updates = try Vector(api.updates.Update).fromBytes(page.other_updates.bytes, page.other_updates.count, page.other_updates.limits),
@@ -238,6 +240,7 @@ test "difference request wire encoding and empty/sliced responses are bounded" {
     try std.testing.expectEqual(@as(?i32, 8), decoded.qts_limit);
     w.position = 0;
     try w.writeInt(u32, api.constructor_ids.@"updates.differenceSlice");
+    try w.writeInt(u32, 0); // flags: no topics
     for (0..5) |_| try w.writeVectorHeader(0);
     try w.writeInt(u32, api.constructor_ids.@"updates.state");
     for ([_]i32{ 11, 2, 1001, 4, 0 }) |item| try w.writeInt(i32, item);
@@ -272,4 +275,74 @@ test "sequence boundaries reject gaps and overlapping containers without skippin
         try std.testing.expectEqual(expected, try beginEnvelope(state, value));
     }
     try std.testing.expectEqual(Decision.gap, try beginEnvelope(state, .too_long));
+}
+
+test "layer 234 difference pages expose optional borrowed topics before messages and preserve cursors on failure" {
+    for ([_]u32{ 0xb78fca40, 0x07c52f53 }) |tag| {
+        for ([_]u32{ 0, 1 }) |flags| {
+            var storage: [160]u8 = undefined;
+            var writer: tl.Writer = .{ .output = &storage };
+            try writer.writeInt(u32, tag);
+            try writer.writeInt(u32, flags);
+            if (flags == 1) {
+                try writer.writeVectorHeader(1);
+                try writer.writeInt(u32, 0x023f109b); // forumTopicDeleted
+                try writer.writeInt(i32, 42);
+            }
+            for (0..5) |_| {
+                try writer.writeVectorHeader(0);
+            }
+            try writer.writeInt(u32, 0xa56c2a3e); // updates.state
+            for ([_]i32{ 17, 4, 1000, 3, 2 }) |value| {
+                try writer.writeInt(i32, value);
+            }
+            const body = try writer.written();
+            const decoded = try Difference.decode(body, .{});
+            const page = switch (decoded) {
+                .complete, .slice => |page| page,
+                else => return error.WrongDifference,
+            };
+            try std.testing.expectEqual(@as(i32, 17), page.state.pts);
+            try std.testing.expectEqual(@as(i32, 4), page.state.qts);
+            try std.testing.expectEqual(@as(u32, 0), page.new_messages.count);
+            if (flags == 1) {
+                const topics = page.topics.?;
+                try std.testing.expectEqual(@as(u32, 1), topics.count);
+                try std.testing.expectEqual(@intFromPtr(&body[16]), @intFromPtr(topics.bytes.ptr));
+                var iterator = topics.iterator();
+                try std.testing.expectEqual(@as(i32, 42), (try iterator.next()).?.forumTopicDeleted.id);
+                try std.testing.expect((try iterator.next()) == null);
+                try std.testing.expectError(
+                    error.LengthLimit,
+                    Difference.decode(body, .{ .max_vector_items = 0 }),
+                );
+            } else {
+                try std.testing.expect(page.topics == null);
+            }
+            for (0..body.len) |end| {
+                var reader: tl.Reader = .{ .input = body[0..end] };
+                try std.testing.expectError(error.EndOfInput, Difference.decodePrefix(&reader, .{}));
+                try std.testing.expectEqual(@as(usize, 0), reader.position);
+            }
+            if (flags == 1) {
+                std.mem.writeInt(u32, storage[16..20], 0, .little);
+                var reader: tl.Reader = .{ .input = body };
+                try std.testing.expectError(
+                    error.UnexpectedConstructor,
+                    Difference.decodePrefix(&reader, .{}),
+                );
+                try std.testing.expectEqual(@as(usize, 0), reader.position);
+                std.mem.writeInt(u32, storage[8..12], 0, .little);
+                try std.testing.expectError(
+                    error.UnexpectedConstructor,
+                    Difference.decodePrefix(&reader, .{}),
+                );
+                try std.testing.expectEqual(@as(usize, 0), reader.position);
+            }
+            std.mem.writeInt(u32, storage[4..8], 2, .little);
+            var reader: tl.Reader = .{ .input = body };
+            try std.testing.expectError(error.UnknownFlags, Difference.decodePrefix(&reader, .{}));
+            try std.testing.expectEqual(@as(usize, 0), reader.position);
+        }
+    }
 }

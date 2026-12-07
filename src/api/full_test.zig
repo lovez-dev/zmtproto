@@ -99,3 +99,115 @@ test "recursive typed vectors cannot exhaust the encoder stack" {
     try std.testing.expectError(error.DepthLimit, items[0].encodeWithLimits(&writer, .{ .max_depth = 4 }));
     try std.testing.expectEqual(@as(usize, 0), writer.position);
 }
+
+test "layer 234 user sidebar flag decodes without accepting unknown second word bits" {
+    var bytes: [20]u8 = undefined;
+    var writer: tl.Writer = .{ .output = &bytes };
+    try writer.writeInt(u32, 0xb1b8cc83);
+    try writer.writeInt(u32, 0);
+    try writer.writeInt(u32, @as(u32, 1) << 22);
+    try writer.writeInt(i64, 42);
+    const user = try api.full.User.decode(try writer.written(), .{});
+    try std.testing.expect(user.user.bot_forum_sidebar);
+    try std.testing.expectEqual(@as(i64, 42), user.user.id);
+
+    std.mem.writeInt(u32, bytes[8..12], @as(u32, 1) << 23, .little);
+    var reader: tl.Reader = .{ .input = &bytes };
+    try std.testing.expectError(error.UnknownFlags, api.full.User.decodePrefix(&reader, .{}));
+    try std.testing.expectEqual(@as(usize, 0), reader.position);
+}
+
+test "layer 234 config presence flag keeps following limits aligned and rejects unknown bits" {
+    var bytes: [256]u8 = undefined;
+    var writer: tl.Writer = .{ .output = &bytes };
+    try writer.writeInt(u32, 0xcc1a241e);
+    try writer.writeInt(u32, @as(u32, 1) << 17);
+    try writer.writeInt(i32, 1000); // date
+    try writer.writeInt(i32, 2000); // expires
+    try writer.writeInt(u32, 0xbc799737); // boolFalse
+    try writer.writeInt(i32, 2); // this_dc
+    try writer.writeVectorHeader(0); // dc_options
+    try writer.writeString("example.invalid");
+    // Seventeen chat/notification limits, followed by four call timeouts.
+    for (0..21) |index| {
+        try writer.writeInt(i32, @intCast(index + 1));
+    }
+    try writer.writeString("https://example.invalid/");
+    try writer.writeInt(i32, 1024); // caption_length_max
+    try writer.writeInt(i32, 4096); // message_length_max
+    try writer.writeInt(i32, 2); // webfile_dc_id
+    const body = try writer.written();
+    const config = try api.full.Config.decode(body, .{});
+    try std.testing.expect(config.fpnv_allowed);
+    try std.testing.expectEqual(@as(i32, 2), config.this_dc);
+    try std.testing.expectEqual(@as(i32, 17), config.channels_read_media_period);
+    try std.testing.expectEqual(@as(i32, 21), config.call_packet_timeout_ms);
+    try std.testing.expectEqual(@as(i32, 1024), config.caption_length_max);
+    try std.testing.expectEqual(@as(i32, 4096), config.message_length_max);
+    try std.testing.expectEqual(@as(i32, 2), config.webfile_dc_id);
+
+    std.mem.writeInt(u32, bytes[4..8], @as(u32, 1) << 18, .little);
+    var reader: tl.Reader = .{ .input = body };
+    try std.testing.expectError(error.UnknownFlags, api.full.Config.decodePrefix(&reader, .{}));
+    try std.testing.expectEqual(@as(usize, 0), reader.position);
+}
+
+test "layer 234 wallet spam flag preserves transaction fields and rejects unknown bits" {
+    var bytes: [80]u8 = undefined;
+    var writer: tl.Writer = .{ .output = &bytes };
+    try writer.writeInt(u32, 0x952dc143);
+    try writer.writeInt(u32, @as(u32, 1) << 8);
+    try writer.writeString("tx-1");
+    try writer.writeInt(i64, 25);
+    try writer.writeInt(i64, 1);
+    try writer.writeInt(i32, 1000);
+    try writer.writeInt(u32, 0x728bed5a); // walletTransactionPeerUnsupported
+    const body = try writer.written();
+    const transaction = try api.full.WalletTransaction.decode(body, .{});
+    try std.testing.expect(transaction.suspected_spam);
+    try std.testing.expectEqualStrings("tx-1", transaction.id);
+    try std.testing.expectEqual(@as(i64, 25), transaction.amount);
+    try std.testing.expect(transaction.peer == .walletTransactionPeerUnsupported);
+
+    std.mem.writeInt(u32, bytes[4..8], @as(u32, 1) << 9, .little);
+    var reader: tl.Reader = .{ .input = body };
+    try std.testing.expectError(
+        error.UnknownFlags,
+        api.full.WalletTransaction.decodePrefix(&reader, .{}),
+    );
+    try std.testing.expectEqual(@as(usize, 0), reader.position);
+}
+
+test "layer 234 resale filters retain gift paging fields and transactional encoding" {
+    var bytes: [40]u8 = undefined;
+    var writer: tl.Writer = .{ .output = &bytes };
+    try writer.writeInt(u32, 0x7a5fa236);
+    try writer.writeInt(u32, 0xc0); // ton_only, fragment_only
+    try writer.writeInt(i64, 7);
+    try writer.writeString("next");
+    try writer.writeInt(i32, 3);
+    const body = try writer.written();
+    const request = try api.full.PaymentsGetResaleStarGifts.decode(body, .{});
+    try std.testing.expect(request.ton_only);
+    try std.testing.expect(request.fragment_only);
+    try std.testing.expectEqual(@as(i64, 7), request.gift_id);
+    try std.testing.expectEqualStrings("next", request.offset);
+    try std.testing.expectEqual(@as(i32, 3), request.limit);
+
+    var output: [40]u8 = undefined;
+    var encoded: tl.Writer = .{ .output = &output };
+    try request.encode(&encoded);
+    try std.testing.expectEqualSlices(u8, body, try encoded.written());
+    var short: [4]u8 = undefined;
+    var limited: tl.Writer = .{ .output = &short };
+    try std.testing.expectError(error.NoSpace, request.encode(&limited));
+    try std.testing.expectEqual(@as(usize, 0), limited.position);
+
+    std.mem.writeInt(u32, bytes[4..8], @as(u32, 1) << 8, .little);
+    var reader: tl.Reader = .{ .input = body };
+    try std.testing.expectError(
+        error.UnknownFlags,
+        api.full.PaymentsGetResaleStarGifts.decodePrefix(&reader, .{}),
+    );
+    try std.testing.expectEqual(@as(usize, 0), reader.position);
+}

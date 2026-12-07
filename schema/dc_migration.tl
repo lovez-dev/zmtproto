@@ -1,4 +1,4 @@
-// Exact declarations from TDLib commit 50fe7f080e249c0d5ce58086d9ba6e0e8de26a90, layer 232.
+// Exact declarations from TDLib commit d18edaa2992e9caf2968d44b5fb8bec52ebd1e66, layer 234.
 // Multi-DC subset: authorization transfer and DC address options.
 
 auth.exportedAuthorization#b434e2b8 id:long bytes:bytes = auth.ExportedAuthorization;

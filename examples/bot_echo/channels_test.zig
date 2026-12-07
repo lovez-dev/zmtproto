@@ -452,6 +452,7 @@ fn actionDifference(output: []u8, action: api.full.Update, channel: bool) ![]con
         try writer.writeVectorHeader(0);
     } else {
         try writer.writeInt(u32, api.constructor_ids.@"updates.difference");
+        try writer.writeInt(u32, 0); // flags: no topics
         try writer.writeVectorHeader(0);
         try writer.writeVectorHeader(0);
     }

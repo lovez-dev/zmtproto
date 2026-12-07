@@ -30,7 +30,7 @@ fn page(items: []const api.full.Message) !history.Page {
     };
 }
 
-test "history requests match pinned layer 232 and remain atomic on short output" {
+test "history requests match pinned layer 234 and remain atomic on short output" {
     var output: [128]u8 = undefined;
     var writer: tl.Writer = .{ .output = &output };
     try (history.Request{ .first_id = 41, .count = 2, .scope = .account }).encode(&writer);
@@ -64,7 +64,7 @@ test "history requests match pinned layer 232 and remain atomic on short output"
 test "history wire distinguishes real text and deleted placeholders from missing IDs" {
     var output: [256]u8 = undefined;
     var writer: tl.Writer = .{ .output = &output };
-    // Independent layer-232 messages.messages, message and messageEmpty words.
+    // Independent layer-234 messages.messages, message and messageEmpty words.
     for ([_]u32{
         0x1d73e7ea, 0x1cb5c415, 2, 0x7600b9d3, 0, 0, 42,
         0x59511722, 100,        0, 1001,

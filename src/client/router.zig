@@ -215,7 +215,7 @@ pub fn RouterWithBackend(comptime Backend: type, comptime capacity: usize) type 
             return client.call(query, output, deadline);
         }
 
-        /// Refresh exact layer-232 Config and CDN key objects atomically. Endpoint
+        /// Refresh exact layer-234 Config and CDN key objects atomically. Endpoint
         /// values and RSA keys are copied before the next control receive.
         pub fn refresh(self: *Self, deadline: u64) !void {
             var storage: [64 * 1024]u8 = undefined;

@@ -51,7 +51,7 @@ Use Zig 0.17.1. Runtime codecs use caller-provided storage; the socket backend i
 
 ### API codecs
 
-`schema/api.tl` and `schema/pfs.tl` generate the layer-232 type and method catalog in `api.full`, with constructor IDs in `api.constructor_ids`. Method types expose their response type as `Result`. The bounded message, synchronization, file-transfer and DC helpers use these codecs while retaining their application-specific validation. Regeneration and its checks run offline:
+`schema/api.tl` and `schema/pfs.tl` generate the layer-234 type and method catalog in `api.full`, with constructor IDs in `api.constructor_ids`. Method types expose their response type as `Result`. The bounded message, synchronization, file-transfer and DC helpers use these codecs while retaining their application-specific validation. Regeneration and its checks run offline:
 
 ```sh
 zig build generate-api
@@ -78,11 +78,11 @@ Generated `encode` uses a depth budget of 64. Use `encodeWithLimits(writer, limi
 
 `api.messages.SendMessage` encodes a text-only `messages.sendMessage` request with a selected user, chat, channel, or self peer. Set a nonzero `random_id` once per logical message and retain it if deliberately retrying. The local byte bound is 16384; Telegram also applies its own text and permission limits. Optional `silent` and `no_webpage` flags are supported. No automatic retry or recipient lookup is performed.
 
-`api.updates.Updates.decode` supports all seven Updates envelopes and validates every nested update, user and chat before returning borrowed views. Common updates retain their existing named variants; all other known layer-232 updates are available as validated `Update.other` views. `try update.cursor()` separates global pts, independent qts and per-channel pts. Unknown constructors and flags still fail atomically.
+`api.updates.Updates.decode` supports all seven Updates envelopes and validates every nested update, user and chat before returning borrowed views. Common updates retain their existing named variants; all other known layer-234 updates are available as validated `Update.other` views. `try update.cursor()` separates global pts, independent qts and per-channel pts. Unknown constructors and flags still fail atomically.
 
 `Message.media` accepts every pinned `MessageMedia` constructor, including photo, document, webpage, location, contact, poll, dice, game, invoice and story payloads. Absent media and `messageMediaEmpty` remain `.text`. Captions, rich reply/quote data, attached markup/reactions and the remaining pinned message metadata are validated borrowed values subject to configured limits. Call `.value()` before reusing the receive buffer.
 
-Selected standalone updates include `message_poll`, `message_poll_vote`, `message_reactions`, `bot_message_reaction` and `bot_message_reactions`. Their payloads retain the pinned layer-232 fields and borrowed nested views. The Bot ignores their business effects; vote and bot-reaction events still advance the independent `qts` sequence, with duplicate and gap checks.
+Selected standalone updates include `message_poll`, `message_poll_vote`, `message_reactions`, `bot_message_reaction` and `bot_message_reactions`. Their payloads retain the pinned layer-234 fields and borrowed nested views. The Bot ignores their business effects; vote and bot-reaction events still advance the independent `qts` sequence, with duplicate and gap checks.
 
 `Message.service` accepts all pinned service actions and reactions. Existing TTL/channel-create variants remain available; other actions retain generated typed views. The echo application creates no replies for service or media messages, while their update cursors still participate in recovery.
 
@@ -247,7 +247,7 @@ Each logical reply receives one nonzero random ID. The queue retains it through 
 
 An unresolved saved reply pauses automatic sending while update recovery continues. After checking the conversation, use `--discard-unknown` to remove that reply explicitly and resume the remaining queue. Its source message stays in the deduplication window. This operation does not count as a delivery confirmation. A rejected reply stops future runs using that checkpoint; retain it for diagnosis instead of bypassing it automatically.
 
-The default application remains an allowed-private-text echo. Explicit `--group`/`--channel` options add peer whitelists; removing a peer with queued sends is rejected. `--interactive` enables allowed-user callback acknowledgments and private inline echo answers, with copied durable queues and at most three conservative attempts. Media captions, service messages, poll notifications and reactions do not become text replies. `zmt.interactions` separately exposes executable poll creation/voting/closing/results, reaction add/remove and callback/inline-answer APIs. Protocol coverage is pinned to layer 232; limits remain explicit and no malformed or unknown TL object is silently skipped.
+The default application remains an allowed-private-text echo. Explicit `--group`/`--channel` options add peer whitelists; removing a peer with queued sends is rejected. `--interactive` enables allowed-user callback acknowledgments and private inline echo answers, with copied durable queues and at most three conservative attempts. Media captions, service messages, poll notifications and reactions do not become text replies. `zmt.interactions` separately exposes executable poll creation/voting/closing/results, reaction add/remove and callback/inline-answer APIs. Protocol coverage is pinned to layer 234; limits remain explicit and no malformed or unknown TL object is silently skipped.
 
 If authentication works but no updates arrive, check the selected DC and that the sender has started the Bot. Avoid running several subscribed sessions for the same test Bot during a one-message check: updates can be distributed across active sessions. The identity probe uses `invokeWithoutUpdates` and does not subscribe.
 

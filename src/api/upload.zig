@@ -1,4 +1,4 @@
-//! Bounded layer-232 file part uploads and media sends. Every request carries
+//! Bounded layer-234 file part uploads and media sends. Every request carries
 //! the exact part-size rules the server enforces; the caller owns the bytes.
 
 const std = @import("std");
@@ -147,7 +147,7 @@ pub const InputFile = union(enum) {
     }
 };
 
-/// Metadata for newly uploaded WebP, TGS or WebM stickers using layer-232 attributes.
+/// Metadata for newly uploaded WebP, TGS or WebM stickers using layer-234 attributes.
 /// The caller prepares compliant payload bytes. No image, animation or video is parsed.
 /// See https://core.telegram.org/api/stickers for codec, looping and frame-rate rules.
 pub const Sticker = struct {
@@ -352,7 +352,7 @@ pub const UploadFile = union(enum) {
     }
 };
 
-/// CDN helpers use only the pinned generated layer-232 field definitions.
+/// CDN helpers use only the pinned generated layer-234 field definitions.
 pub const cdn = @import("file_cdn.zig");
 pub const state = @import("file_state.zig");
 

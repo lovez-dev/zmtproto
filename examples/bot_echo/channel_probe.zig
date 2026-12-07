@@ -305,6 +305,9 @@ fn locateChannelDifference(bytes: []const u8) void {
         zmt.api.constructor_ids.@"updates.channelDifference" => { // channelDifference
             _ = r.readInt(i32) catch return; // pts
             if (flags & 0x2 != 0) _ = r.readInt(i32) catch return;
+            if (flags & 0x4 != 0) {
+                if (!locateVector(zmt.api.full.ForumTopic, &r, "topics")) return;
+            }
             if (!locateVector(zmt.api.channel_sync.Message, &r, "new_messages")) return;
             if (!locateVector(zmt.api.channel_sync.Update, &r, "other_updates")) return;
             if (!locateVector(zmt.api.channel_sync.Chat, &r, "chats")) return;
@@ -312,6 +315,9 @@ fn locateChannelDifference(bytes: []const u8) void {
         },
         zmt.api.constructor_ids.@"updates.channelDifferenceTooLong" => { // channelDifferenceTooLong
             if (flags & 0x2 != 0) _ = r.readInt(i32) catch return;
+            if (flags & 0x4 != 0) {
+                if (!locateVector(zmt.api.full.ForumTopic, &r, "topics")) return;
+            }
             const dialog_at = r.position;
             _ = zmt.api.channel_sync.Dialog.decodePrefix(&r, .{}) catch |err| {
                 std.debug.print("  dialog byte {d}: {s}; word 0x{x:0>8}.\n", .{ dialog_at, @errorName(err), wordAt(r.input, dialog_at) });

@@ -52,7 +52,7 @@ const Fake = struct {
             var reader: zmt.tl.Reader = .{ .input = try writer.written() };
             var id = try reader.readInt(u32);
             if (id == 0xda9b0d0d) {
-                try std.testing.expectEqual(@as(i32, 232), try reader.readInt(i32));
+                try std.testing.expectEqual(@as(i32, 234), try reader.readInt(i32));
                 try std.testing.expectEqual(@as(u32, 0xc1cd5ea9), try reader.readInt(u32));
                 _ = try reader.readInt(u32);
                 try std.testing.expectEqual(@as(i32, 123), try reader.readInt(i32));

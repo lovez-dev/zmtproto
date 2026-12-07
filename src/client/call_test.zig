@@ -891,7 +891,7 @@ const RestoredMigrationServer = struct {
                 var reader: zmt.tl.Reader = .{ .input = request.body };
                 try std.testing.expectEqual(@as(u32, 0xbf9459b7), try reader.readInt(u32));
                 try std.testing.expectEqual(@as(u32, 0xda9b0d0d), try reader.readInt(u32));
-                try std.testing.expectEqual(zmt.api.connection.layer, try reader.readInt(i32));
+                try std.testing.expectEqual(@as(i32, 234), try reader.readInt(i32));
                 try std.testing.expectEqual(@as(u32, 0xc1cd5ea9), try reader.readInt(u32));
                 try std.testing.expectEqual(@as(u32, 0), try reader.readInt(u32));
                 try std.testing.expectEqual(@as(i32, 123), try reader.readInt(i32));

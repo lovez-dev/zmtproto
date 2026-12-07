@@ -53,7 +53,7 @@ fn poll() interactions.Poll {
     };
 }
 
-test "poll creation executes sendMedia retaining random id and layer 232 poll hash" {
+test "poll creation executes sendMedia retaining random id and layer 234 poll hash" {
     var client: FakeClient = .{};
     var output: [128]u8 = undefined;
     const query: interactions.CreatePoll = .{

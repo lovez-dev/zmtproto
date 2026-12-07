@@ -56,7 +56,8 @@ fn differenceBytes(
     updates: []const full.Update,
 ) ![]const u8 {
     var writer: zmt.tl.Writer = .{ .output = output };
-    try writer.writeInt(u32, if (sliced) 0xa8fb1981 else 0x00f49ca0);
+    try writer.writeInt(u32, if (sliced) 0x07c52f53 else 0xb78fca40);
+    try writer.writeInt(u32, 0); // flags: no topics
     try writer.writeVectorHeader(@intCast(messages.len));
     for (messages) |item| try item.encode(&writer);
     try writer.writeVectorHeader(0);

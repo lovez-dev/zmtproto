@@ -1,4 +1,4 @@
-//! Bounded layer-232 channel difference requests and responses. Channel
+//! Bounded layer-234 channel difference requests and responses. Channel
 //! cursors advance per channel; the global pts/seq state is untouched.
 
 const std = @import("std");
@@ -137,6 +137,7 @@ pub const Difference = union(enum) {
     too_long: struct {
         final: bool,
         timeout: ?i32,
+        topics: ?Vector(api.full.ForumTopic) = null,
         dialog: Dialog,
         messages: Vector(Message),
         chats: Vector(Chat),
@@ -147,6 +148,7 @@ pub const Difference = union(enum) {
         final: bool,
         pts: i32,
         timeout: ?i32,
+        topics: ?Vector(api.full.ForumTopic) = null,
         new_messages: Vector(Message),
         other_updates: Vector(Update),
         chats: Vector(Chat),
@@ -167,6 +169,7 @@ pub const Difference = union(enum) {
             .channelDifferenceTooLong => |page| .{ .too_long = .{
                 .final = page.final,
                 .timeout = page.timeout,
+                .topics = page.topics,
                 .dialog = try Dialog.fromTl(page.dialog),
                 .messages = try Vector(Message).fromBytes(page.messages.bytes, page.messages.count, page.messages.limits),
                 .chats = try Vector(Chat).fromBytes(page.chats.bytes, page.chats.count, page.chats.limits),
@@ -176,6 +179,7 @@ pub const Difference = union(enum) {
                 .final = page.final,
                 .pts = page.pts,
                 .timeout = page.timeout,
+                .topics = page.topics,
                 .new_messages = try Vector(Message).fromBytes(page.new_messages.bytes, page.new_messages.count, page.new_messages.limits),
                 .other_updates = try Vector(Update).fromBytes(page.other_updates.bytes, page.other_updates.count, page.other_updates.limits),
                 .chats = try Vector(Chat).fromBytes(page.chats.bytes, page.chats.count, page.chats.limits),
@@ -239,7 +243,7 @@ test "empty, complete and too-long channel differences decode with final flags" 
     try std.testing.expectEqual(@as(i32, 11), empty.pts);
     try std.testing.expectEqual(@as(?i32, 60), empty.timeout);
 
-    // channelDifference#2064674e final, pts=12, empty vectors.
+    // channelDifference#d29de13d final, pts=12, empty vectors.
     w.position = 0;
     for ([_]u32{ api.constructor_ids.@"updates.channelDifference", 1, 12 }) |word| try w.writeInt(u32, word);
     for (0..4) |_| try w.writeVectorHeader(0);

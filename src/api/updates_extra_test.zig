@@ -39,7 +39,7 @@ fn expectTruncations(comptime T: type, body: []const u8) !void {
 }
 
 // Primitive independent fixtures exercise every remaining pinned media constructor.
-const MediaKind = enum { game, invoice, story, giveaway, giveaway_results, paid, todo, stream };
+const MediaKind = enum { game, invoice, story, giveaway, giveaway_results, paid, todo, stream, widget };
 
 fn remainingMedia(writer: *tl.Writer, kind: MediaKind) !void {
     switch (kind) {
@@ -112,6 +112,14 @@ fn remainingMedia(writer: *tl.Writer, kind: MediaKind) !void {
             try writer.writeInt(i64, 11);
             try writer.writeInt(i64, 22);
         },
+        .widget => {
+            try words(writer, &.{ 0x2238f214, 0x3f, 320, 240 });
+            try writer.writeBytes("widget-payload");
+            try writer.writeString("public");
+            try writer.writeInt(i64, 123);
+            try writer.writeString("chat");
+            try writer.writeInt(i64, 456);
+        },
     }
 }
 
@@ -125,7 +133,7 @@ fn mediaMessage(writer: *tl.Writer, kind: MediaKind) !void {
 
 test "all remaining media decode in messages and short sent responses with borrowed fields" {
     const kinds = [_]MediaKind{
-        .game, .invoice, .story, .giveaway, .giveaway_results, .paid, .todo, .stream,
+        .game, .invoice, .story, .giveaway, .giveaway_results, .paid, .todo, .stream, .widget,
     };
     inline for (kinds) |kind| {
         var storage: [1024]u8 = undefined;
@@ -169,6 +177,20 @@ test "all remaining media decode in messages and short sent responses with borro
                 @as(i64, 11),
                 media.messageMediaVideoStream.call.inputGroupCall.id,
             ),
+            .widget => {
+                const widget = media.messageMediaWidget;
+                try std.testing.expect(widget.is_copy and widget.can_query and widget.background_query);
+                try std.testing.expectEqual(@as(i32, 320), widget.width);
+                try std.testing.expectEqual(@as(i32, 240), widget.height);
+                try std.testing.expectEqualStrings("widget-payload", widget.payload);
+                try expectBorrowed(body, widget.payload);
+                try std.testing.expectEqualStrings("public", widget.public_data.?);
+                try expectBorrowed(body, widget.public_data.?);
+                try std.testing.expectEqual(@as(?i64, 123), widget.public_data_hash);
+                try std.testing.expectEqualStrings("chat", widget.chat_data.?);
+                try expectBorrowed(body, widget.chat_data.?);
+                try std.testing.expectEqual(@as(?i64, 456), widget.widget_id);
+            },
         }
         try expectTruncations(updates.Message, body);
 
@@ -591,4 +613,109 @@ test "community chat variants validate complete generated payloads and remain di
     try std.testing.expectEqual(@as(i64, 100), forbidden.id);
     try std.testing.expect(forbidden.access_hash == null);
     try std.testing.expectEqualStrings("Forbidden", forbidden.title);
+}
+
+test "layer 234 widget and transcription updates expose borrowed payloads and correct cursors" {
+    var storage: [512]u8 = undefined;
+    var writer: tl.Writer = .{ .output = &storage };
+    try words(&writer, &.{ 0xbbb078dd, 3 }); // updateMessageWidgetData
+    try peer(&writer, 0x59511722, 100);
+    try writer.writeInt(i32, 42);
+    try writer.writeString("public");
+    try writer.writeInt(i64, 123);
+    try writer.writeString("chat");
+    try words(&writer, &.{ 17, 2 });
+    const body = try writer.written();
+    var reader: tl.Reader = .{ .input = body };
+    const decoded = try updates.Update.decodePrefix(&reader, .{});
+    try reader.finish();
+    const widget = (try decoded.other.value()).updateMessageWidgetData;
+    try std.testing.expectEqualStrings("public", widget.public_data.?);
+    try expectBorrowed(body, widget.public_data.?);
+    try std.testing.expectEqual(@as(?i64, 123), widget.public_data_hash);
+    try std.testing.expectEqualStrings("chat", widget.chat_data.?);
+    try expectBorrowed(body, widget.chat_data.?);
+    try std.testing.expectEqualDeep(
+        updates.Update.Cursor{ .pts = .{ .pts = 17, .count = 2 } },
+        try decoded.cursor(),
+    );
+    const sync = @import("update_sync.zig");
+    var state: sync.State = .{ .pts = 15, .qts = 4, .date = 1000, .seq = 3, .unread_count = 0 };
+    try std.testing.expectEqual(sync.Decision.apply, try sync.advanceUpdate(&state, decoded));
+    try std.testing.expectEqual(@as(i32, 17), state.pts);
+    try std.testing.expectEqual(@as(i32, 4), state.qts);
+    try expectTruncations(updates.Update, body);
+
+    // A missing public_data_hash must not publish even the leading pts metadata.
+    reader = .{ .input = body[0..32] };
+    const initial_state = state;
+    try std.testing.expectError(error.EndOfInput, updates.Update.decodePrefix(&reader, .{}));
+    try std.testing.expectEqual(@as(usize, 0), reader.position);
+    try std.testing.expectEqualDeep(initial_state, state);
+    std.mem.writeInt(u32, storage[4..8], 4, .little);
+    reader = .{ .input = body };
+    try std.testing.expectError(error.UnknownFlags, updates.Update.decodePrefix(&reader, .{}));
+    try std.testing.expectEqual(@as(usize, 0), reader.position);
+
+    writer.position = 0;
+    try words(&writer, &.{ 0x734c2e7b, 1 }); // updateTranscribedAudioFile has no pts or qts.
+    try writer.writeInt(i64, 123);
+    try writer.writeString("transcript");
+    reader = .{ .input = try writer.written() };
+    const transcription = try updates.Update.decodePrefix(&reader, .{});
+    try reader.finish();
+    const audio = (try transcription.other.value()).updateTranscribedAudioFile;
+    try std.testing.expect(audio.pending);
+    try std.testing.expectEqual(@as(i64, 123), audio.transcription_id);
+    try std.testing.expectEqualStrings("transcript", audio.text);
+    try expectBorrowed(reader.input, audio.text);
+    try std.testing.expect((try transcription.cursor()) == .none);
+    try std.testing.expectEqual(sync.Decision.apply, try sync.advanceUpdate(&state, transcription));
+    try std.testing.expectEqualDeep(initial_state, state);
+    try expectTruncations(updates.Update, try writer.written());
+}
+
+test "layer 234 widget media rejects unknown flags and payload limits before publication" {
+    var storage: [256]u8 = undefined;
+    var writer: tl.Writer = .{ .output = &storage };
+    try mediaMessage(&writer, .widget);
+    const body = try writer.written();
+    var reader: tl.Reader = .{ .input = body };
+    try std.testing.expectError(
+        error.LengthLimit,
+        updates.Message.decodePrefix(&reader, .{ .max_blob_bytes = 1 }),
+    );
+    try std.testing.expectEqual(@as(usize, 0), reader.position);
+    // Message header, peer, date and padded caption precede the media flags.
+    std.mem.writeInt(u32, storage[44..48], 1 << 6, .little);
+    try std.testing.expectError(error.UnknownFlags, updates.Message.decodePrefix(&reader, .{}));
+    try std.testing.expectEqual(@as(usize, 0), reader.position);
+}
+
+test "channel widget pts never advances the global recovery cursor" {
+    var storage: [64]u8 = undefined;
+    var writer: tl.Writer = .{ .output = &storage };
+    try words(&writer, &.{ 0xbbb078dd, 0 }); // updateMessageWidgetData without data fields
+    try peer(&writer, 0xa2a5371e, 99); // peerChannel
+    try words(&writer, &.{ 42, 17, 2 }); // msg_id, pts, pts_count
+    const body = try writer.written();
+    var reader: tl.Reader = .{ .input = body };
+    const update = try updates.Update.decodePrefix(&reader, .{});
+    try reader.finish();
+    try std.testing.expectEqualDeep(
+        updates.Update.Cursor{ .channel = .{ .id = 99, .pts = 17, .count = 2 } },
+        try update.cursor(),
+    );
+
+    const sync = @import("update_sync.zig");
+    var global: sync.State = .{
+        .pts = 15,
+        .qts = 4,
+        .date = 1000,
+        .seq = 3,
+        .unread_count = 0,
+    };
+    const before = global;
+    try std.testing.expectEqual(sync.Decision.apply, try sync.advanceUpdate(&global, update));
+    try std.testing.expectEqualDeep(before, global);
 }
