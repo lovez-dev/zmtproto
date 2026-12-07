@@ -6,6 +6,8 @@ pub const mtproto = @import("mtproto/root.zig");
 pub const crypto = @import("crypto/root.zig");
 pub const auth = @import("auth/root.zig");
 pub const api = @import("api/generated.zig");
+pub const interactions = @import("api/interactions.zig");
+pub const history = @import("api/history.zig");
 
 test {
     _ = tl;
@@ -24,4 +26,6 @@ test {
     _ = api.channel_sync;
     _ = api.upload;
     _ = api.dc_migration;
+    _ = interactions;
+    _ = history;
 }

@@ -8,12 +8,26 @@ const tcp = @import("../transport/mox_tcp.zig");
 pub const Connection = tcp.Connection;
 pub const Kind = tcp.Kind;
 pub const Error = tcp.Error;
-pub const Client = ClientWithLimits(mox.DefaultLoop, 64 * 1024, 256 * 1024);
+/// Six fixed file buffers plus bounded session/event state. Allocate the default
+/// client in final heap storage; ClientWithLimits keeps smaller control/test uses
+/// explicit. The slack covers TL, MTProto, padding and transport envelopes.
+pub const file_frame_bytes = 1024 * 1024 + 16 * 1024;
+pub const Client = ClientWithLimits(mox.DefaultLoop, file_frame_bytes, file_frame_bytes);
 const operation_timeout = 15 * std.time.ns_per_s;
 const poll_interval = 100 * std.time.ns_per_ms;
 
-pub fn wallTime() !zmt.mtproto.message_id.Time {
-    const nanos = std.time.nanoTimestamp();
+fn randomInt(comptime T: type, io: std.Io) std.Io.RandomSecureError!T {
+    const bits = @typeInfo(T).int.bits;
+    const byte_count = @divCeil(bits, 8);
+    var bytes: [byte_count]u8 = undefined;
+    try io.randomSecure(&bytes);
+    const value = std.mem.readInt(@Int(.unsigned, byte_count * 8), &bytes, .little);
+    const truncated: @Int(.unsigned, bits) = @truncate(value);
+    return @bitCast(truncated);
+}
+
+pub fn wallTime(io: std.Io) !zmt.mtproto.message_id.Time {
+    const nanos = std.Io.Clock.real.now(io).nanoseconds;
     if (nanos < 0 or @divTrunc(nanos, std.time.ns_per_s) > std.math.maxInt(u32)) return error.ClockOutOfRange;
     return .{ .unix_seconds = @intCast(@divTrunc(nanos, std.time.ns_per_s)), .nanoseconds = @intCast(@mod(nanos, std.time.ns_per_s)) };
 }
@@ -22,6 +36,8 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
     return struct {
         const Self = @This();
         pub const Rpc = zmt.mtproto.rpc_session.State(256, 64, 128, 16);
+        pub const Role = enum { control, media, cdn };
+        io: std.Io,
         loop: *Loop,
         stop: ?*const std.atomic.Value(bool),
         handle: ?mox.types.Handle = null,
@@ -48,16 +64,223 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         last_rpc_error: ?i32 = null,
         migration_dc: ?i32 = null,
         retry_after_seconds: ?u32 = null,
+        role: Role = .control,
+        media_only: bool = false,
+        endpoint: ?mox.types.Address = null,
+        /// Additional cancellation source for a router borrowing this client.
+        call_stop: ?*const std.atomic.Value(bool) = null,
+        /// Optional authenticated CDN keys. Keep this slice alive through open.
+        trusted_keys: ?[]const zmt.crypto.rsa.PublicKey = null,
+        open_deadline: ?u64 = null,
+        is_temporary: bool = false,
+        /// Conservative monotonic expiry, measured before the temporary handshake.
+        temporary_deadline: ?u64 = null,
+        /// Sticky until the owner completes its own difference/resync operation.
+        notifications_pending: bool = false,
+        /// Synchronous call/identity notifications borrow receive storage only until
+        /// the handler returns. Copy retained fields and never reenter receive or
+        /// reset this client. A handler failure requires closing the connection.
+        on_notification: ?*const fn (?*anyopaque, zmt.api.updates.Updates) anyerror!void = null,
+        notification_context: ?*anyopaque = null,
+        notification_active: bool = false,
+        migration: ?zmt.api.dc_migration.Migration = null,
+        rpc_error_text: [128]u8 = @splat(0),
+        rpc_error_text_len: usize = 0,
+        account_id: ?i64 = null,
+
+        pub fn now(self: *const Self) u64 {
+            return self.loop.now();
+        }
+
+        fn requireActiveKey(self: *const Self) !void {
+            if (self.is_temporary) {
+                const expires = self.temporary_deadline orelse return error.TemporaryKeyExpired;
+                if (self.now() >= expires) return error.TemporaryKeyExpired;
+            }
+        }
+
+        fn encryptedDeadline(self: *const Self, until: u64) !u64 {
+            try self.requireActiveKey();
+            return @min(until, self.temporary_deadline orelse std.math.maxInt(u64));
+        }
+
+        fn deadline(self: *const Self) u64 {
+            return @min(@min(self.open_deadline orelse std.math.maxInt(u64), self.temporary_deadline orelse std.math.maxInt(u64)), self.now() +| operation_timeout);
+        }
+
+        fn notify(self: *Self, value: zmt.api.updates.Updates) !void {
+            self.notifications_pending = true;
+            if (self.on_notification) |handler| {
+                self.notification_active = true;
+                defer self.notification_active = false;
+                handler(self.notification_context, value) catch |err| {
+                    // Do not acknowledge any part of a batch whose application
+                    // callback failed, or permit later traffic to acknowledge it.
+                    self.broken = true;
+                    return err;
+                };
+            }
+        }
+
+        /// Serialized synchronous RPC. Results belong to output. No request is
+        /// resent, including a mutation with an ambiguous transport outcome.
+        /// Updates encountered while waiting set notifications_pending; the owner
+        /// must resynchronize before clearing that flag. This never advances an
+        /// application update cursor. Error details remain valid until next call.
+        pub fn call(self: *Self, query: anytype, output: []u8, until: u64) ![]const u8 {
+            if (self.notification_active) return error.NotificationReentry;
+            self.last_rpc_error = null;
+            self.migration_dc = null;
+            self.migration = null;
+            self.retry_after_seconds = null;
+            self.rpc_error_text_len = 0;
+            std.crypto.secureZero(u8, &self.rpc_error_text);
+            if (self.stopped()) return error.Canceled;
+            if (self.now() >= until) return error.RpcTimeout;
+            if (self.rpc == null or self.rpc.?.pendingCount() != 0) return error.ConnectionNotReady;
+            const request_id = try self.request(query, until);
+            defer {
+                self.rpc.?.cancel(request_id, self.now()) catch {};
+                var expired: [16]u64 = undefined;
+                _ = self.rpc.?.expire(self.now(), &expired) catch {};
+            }
+            while (self.now() < until) {
+                const received = (try self.next(until)) orelse return error.RpcTimeout;
+                var result_len: ?usize = null;
+                var failure: ?anyerror = null;
+                for (received) |event| {
+                    if (event.message.message == .updates) try self.notify(event.message.message.updates);
+                    if (event.message.message == .bad_server_salt or
+                        event.message.message == .bad_msg_notification)
+                    {
+                        failure = error.ServerRejectedRequest;
+                    }
+                    if (event.response) |response| {
+                        if (response != .completed) continue;
+                        if (event.message.message.rpc_result.request_message_id != request_id) {
+                            failure = error.UnexpectedReply;
+                            continue;
+                        }
+                        switch (response.completed) {
+                            .success => |bytes| {
+                                if (bytes.len > output.len) {
+                                    failure = error.NoSpace;
+                                } else {
+                                    @memcpy(output[0..bytes.len], bytes);
+                                    result_len = bytes.len;
+                                }
+                            },
+                            .rpc_error => |rpc_failure| {
+                                self.last_rpc_error = rpc_failure.code;
+                                self.migration = zmt.api.dc_migration.classify(rpc_failure);
+                                self.migration_dc = if (self.migration) |value| value.dc else null;
+                                self.retry_after_seconds = retryAfter(rpc_failure);
+                                const length = @min(rpc_failure.message.len, self.rpc_error_text.len);
+                                @memcpy(self.rpc_error_text[0..length], rpc_failure.message[0..length]);
+                                self.rpc_error_text_len = length;
+                                failure = if (self.migration != null) error.DcMigration else if (self.retry_after_seconds != null) error.FloodWait else if (rpc_failure.code == 401) error.AuthorizationExpired else error.RpcError;
+                            },
+                        }
+                    }
+                }
+                // All borrowed responses and notifications have been consumed
+                // before any subsequent receive can replace plaintext storage.
+                try self.acknowledgeUntil(until);
+                if (failure) |err| return err;
+                if (result_len) |length| return output[0..length];
+            }
+            return error.RpcTimeout;
+        }
+
+        /// Move this account's permanent authorization to another main DC.
+        /// The caller preserves its source saved authorization until success.
+        /// On failure after close, this client may hold an incomplete target
+        /// session; close it before restoring the caller's source snapshot.
+        pub fn migrateAuthorization(self: *Self, target_dc: i32, api_id: i32, until: u64) !void {
+            if (target_dc < 1 or target_dc > 5 or api_id <= 0) return error.InvalidDc;
+            if (self.is_temporary or self.role != .control) return error.MigrationNotPermitted;
+            const source_dc = (self.key orelse return error.ConnectionNotReady).dc;
+            if (target_dc == source_dc) return;
+            var result: [32 * 1024]u8 = undefined;
+            defer std.crypto.secureZero(u8, &result);
+            const account_id = self.account_id orelse blk: {
+                const users = [_]zmt.api.full.InputUser{.{ .inputUserSelf = .{} }};
+                const query = zmt.api.full.UsersGetUsers{
+                    .id = try zmt.api.full.Vector(zmt.api.full.InputUser).fromSlice(&users, .{}),
+                };
+                const identity = try zmt.api.full.UsersGetUsers.Result.decode(
+                    try self.call(query, &result, until),
+                    .{},
+                );
+                if (identity.count != 1) return error.UnexpectedAccountIdentity;
+                var iterator = identity.iterator();
+                const user = (try iterator.next()).?;
+                if (user != .user or !user.user.self) return error.UnexpectedAccountIdentity;
+                break :blk user.user.id;
+            };
+            var exported: [8192]u8 = undefined;
+            defer std.crypto.secureZero(u8, &exported);
+            const transfer = try zmt.api.dc_migration.ExportedAuthorization.decode(
+                try self.call(zmt.api.dc_migration.ExportAuthorization{ .dc_id = target_dc }, &exported, until),
+                .{},
+            );
+            // transfer.bytes belongs to exported, not the receive buffer erased
+            // by close, and remains alive until the import send completes.
+            try self.close();
+            self.open_deadline = until;
+            defer self.open_deadline = null;
+            try self.open(target_dc);
+            const Wrapped = struct {
+                api_id: i32,
+                transfer: zmt.api.full.AuthImportAuthorization,
+                pub fn encode(value: @This(), writer: *zmt.tl.Writer) !void {
+                    try (zmt.api.connection.Init{
+                        .api_id = value.api_id,
+                        .device_model = "zmtproto",
+                        .system_version = @tagName(@import("builtin").os.tag),
+                        .app_version = "0.1.0",
+                    }).encode(writer, value.transfer);
+                }
+            };
+            const imported = try zmt.api.full.AuthAuthorization.decode(try self.call(Wrapped{
+                .api_id = api_id,
+                .transfer = .{ .id = transfer.id, .bytes = transfer.bytes },
+            }, &result, until), .{});
+            if (imported != .authorization or imported.authorization.user != .user or
+                !imported.authorization.user.user.self or imported.authorization.user.user.id != account_id)
+            {
+                return error.UnexpectedAccountIdentity;
+            }
+            self.account_id = account_id;
+            self.notifications_pending = true;
+        }
 
         /// Initialize in final storage; do not copy an initialized client.
         /// The caller serializes calls, owns the loop and may atomically set stop.
-        pub fn init(self: *Self, loop: *Loop, stop: ?*const std.atomic.Value(bool)) !void {
-            self.* = .{ .loop = loop, .stop = stop, .stream = undefined };
+        /// The caller keeps the Io implementation alive until close completes.
+        pub fn init(self: *Self, io: std.Io, loop: *Loop, stop: ?*const std.atomic.Value(bool)) !void {
+            self.* = .{ .io = io, .loop = loop, .stop = stop, .stream = undefined };
             self.stream = try zmt.transport.receive.Stream.init(.abridged, &self.rx, frame_bytes);
         }
 
+        /// Reset an initialized, closed client while retaining its notification
+        /// handler/context. Initial allocation still requires init first.
+        pub fn reinitialize(self: *Self) !void {
+            if (self.notification_active or self.handle != null or self.pending != null or
+                self.read_id != null) return error.ConnectionStillOpen;
+            const io = self.io;
+            const loop = self.loop;
+            const stop = self.stop;
+            const handler = self.on_notification;
+            const context = self.notification_context;
+            try self.init(io, loop, stop);
+            self.on_notification = handler;
+            self.notification_context = context;
+        }
+
         fn stopped(self: *const Self) bool {
-            return if (self.stop) |flag| flag.load(.acquire) else false;
+            if (self.stop) |flag| if (flag.load(.acquire)) return true;
+            return if (self.call_stop) |flag| flag.load(.acquire) else false;
         }
 
         fn sameId(a: mox.types.OpId, b: mox.types.OpId) bool {
@@ -152,18 +375,31 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
 
         fn connect(self: *Self, dc: i32) !void {
             if (self.handle != null) return error.ConnectionNotReady;
-            const ip: [4]u8 = switch (dc) {
-                1 => .{ 149, 154, 175, 53 },
-                2 => .{ 149, 154, 167, 51 },
-                3 => .{ 149, 154, 175, 100 },
-                4 => .{ 149, 154, 167, 91 },
-                5 => .{ 91, 108, 56, 130 },
-                else => return error.InvalidDc,
+            if (dc <= 0) return error.InvalidDc;
+            if (self.stopped()) return error.Canceled;
+            const address = self.endpoint orelse blk: {
+                const ip: [4]u8 = switch (dc) {
+                    1 => .{ 149, 154, 175, 53 },
+                    2 => .{ 149, 154, 167, 51 },
+                    3 => .{ 149, 154, 175, 100 },
+                    4 => .{ 149, 154, 167, 91 },
+                    5 => .{ 91, 108, 56, 130 },
+                    else => return error.InvalidDc,
+                };
+                break :blk mox.types.Address.ipv4(ip, 443);
             };
-            const until = self.loop.now() + operation_timeout;
-            self.handle = try self.loop.openTcp(.ipv4);
+            const until = self.deadline();
+            if (self.now() >= until) return error.OperationTimeout;
+            self.stream = try zmt.transport.receive.Stream.init(.abridged, &self.rx, frame_bytes);
+            self.pending = null;
+            self.terminal = null;
+            self.read_status = null;
+            self.close_seen = false;
+            self.closing = false;
+            self.broken = false;
+            self.handle = try self.loop.openTcp(address.family);
             errdefer self.broken = true;
-            const id = try self.loop.connect(self.handle.?, mox.types.Address.ipv4(ip, 443), .{ .deadline = until });
+            const id = try self.loop.connect(self.handle.?, address, .{ .deadline = until });
             self.pending = .{ .id = id, .kind = .connect, .bytes = 0 };
             try self.wait(until);
             self.tx[0] = 0xef;
@@ -173,28 +409,55 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         }
 
         pub fn open(self: *Self, dc: i32) !void {
+            return self.openKey(dc, null);
+        }
+
+        /// Temporary keys must be bound before account API use. They are never
+        /// returned by savedAuthorization and are erased by close.
+        pub fn openTemporary(self: *Self, dc: i32, expires_in: u32) !void {
+            return self.openKey(dc, expires_in);
+        }
+
+        fn openKey(self: *Self, dc: i32, expires_in: ?u32) !void {
+            if (self.handle != null) return error.ConnectionNotReady;
+            if (expires_in) |seconds| {
+                if (seconds == 0 or seconds > std.math.maxInt(i32)) return error.InvalidLifetime;
+            }
+            self.is_temporary = expires_in != null;
+            self.temporary_deadline = if (expires_in) |seconds|
+                std.math.add(u64, self.now(), @as(u64, seconds) * std.time.ns_per_s) catch return error.InvalidLifetime
+            else
+                null;
+            if (self.role == .cdn and (self.trusted_keys == null or self.trusted_keys.?.len == 0)) {
+                return error.UntrustedServerKey;
+            }
             try self.connect(dc);
             errdefer self.broken = true;
-            const until = self.loop.now() + operation_timeout;
+            const until = self.deadline();
             var generator: zmt.mtproto.message_id.Generator = .{};
-            var packet = try self.handshake.start(dc);
+            const wire_dc = if (self.media_only and self.role != .cdn) -dc else dc;
+            var packet = if (expires_in) |seconds|
+                try self.handshake.startTemporary(self.io, wire_dc, seconds)
+            else
+                try self.handshake.start(self.io, wire_dc);
             defer std.crypto.secureZero(u8, std.mem.asBytes(&packet));
             for (0..8) |_| {
-                const envelope = try zmt.mtproto.plain_envelope.encode(.{ .message_id = try generator.next(try wallTime()), .body = packet.bytes() }, &self.encoded);
+                const envelope = try zmt.mtproto.plain_envelope.encode(.{ .message_id = try generator.next(try wallTime(self.io)), .body = packet.bytes() }, &self.encoded);
                 try self.sendFrame(envelope, until);
                 const payload = (try self.frame(until)) orelse return error.HandshakeTimeout;
                 const plain = try zmt.mtproto.plain_envelope.parse(payload, frame_bytes);
                 try zmt.mtproto.message_id.validateParity(plain.message_id, .server);
-                var step = try self.handshake.receive(plain.body, &.{zmt.auth.production_key.key});
+                var step = try self.handshake.receive(self.io, plain.body, self.trusted_keys orelse &.{zmt.auth.production_key.key});
                 defer std.crypto.secureZero(u8, std.mem.asBytes(&step));
                 switch (step) {
                     .send => |packet_to_send| packet = packet_to_send,
                     .authorized => |key| {
-                        if (key.dc != dc or key.server_time < 0) return error.UnexpectedDc;
+                        if (key.dc != wire_dc or key.server_time < 0) return error.UnexpectedDc;
                         self.key = key;
-                        var session_id = std.crypto.random.int(u64);
-                        while (session_id == 0) session_id = std.crypto.random.int(u64);
-                        self.rpc = try Rpc.init(session_id, key.server_salt, @intCast(key.server_time), try wallTime());
+                        self.key.?.dc = dc;
+                        var session_id = try randomInt(u64, self.io);
+                        while (session_id == 0) session_id = try randomInt(u64, self.io);
+                        self.rpc = try Rpc.init(session_id, key.server_salt, @intCast(key.server_time), try wallTime(self.io));
                         self.rpc.?.session.incoming_options.max_decompressed_bytes = expansion_bytes;
                         return;
                     },
@@ -206,21 +469,25 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         /// Reuses an authorization key on a fresh TCP/MTProto session. The saved
         /// value can be erased after return; the client stores its own key copy.
         pub fn openSaved(self: *Self, saved: *const zmt.auth.saved.Authorization) !void {
+            if (self.role == .cdn or self.media_only) return error.MigrationNotPermitted;
+            self.is_temporary = false;
+            self.temporary_deadline = null;
             try saved.validate();
             try self.connect(saved.key.dc);
             errdefer self.broken = true;
             self.key = saved.key;
-            var session_id = std.crypto.random.int(u64);
-            while (session_id == 0) session_id = std.crypto.random.int(u64);
-            const now = try wallTime();
-            self.rpc = try Rpc.init(session_id, saved.key.server_salt, now.unix_seconds, now);
+            var session_id = try randomInt(u64, self.io);
+            while (session_id == 0) session_id = try randomInt(u64, self.io);
+            const wall_now = try wallTime(self.io);
+            self.rpc = try Rpc.init(session_id, saved.key.server_salt, wall_now.unix_seconds, wall_now);
             self.rpc.?.session.offset_ns = saved.clock_offset_ns;
-            _ = try self.rpc.?.session.serverNow(now);
+            _ = try self.rpc.?.session.serverNow(wall_now);
             self.rpc.?.session.incoming_options.max_decompressed_bytes = expansion_bytes;
         }
 
         /// Returns an independent key copy; the caller protects/clears it.
         pub fn savedAuthorization(self: *const Self) ?zmt.auth.saved.Authorization {
+            if (self.is_temporary or self.role == .cdn or self.media_only) return null;
             var key = self.key orelse return null;
             const rpc = self.rpc orelse return null;
             key.server_salt = rpc.session.salt;
@@ -258,7 +525,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                             continue;
                         }
                         if (event.message.message == .bad_msg_notification) return error.ServerRejectedRequest;
-                        if (event.message.message == .updates) return error.UnexpectedNotification;
+                        if (event.message.message == .updates) try self.notify(event.message.message.updates);
                         if (event.response) |response| {
                             if (response == .unmatched) continue;
                             if (event.message.message.rpc_result.request_message_id != request_id) return error.UnexpectedReply;
@@ -267,7 +534,11 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                                 .rpc_error => |failure| {
                                     self.last_rpc_error = failure.code;
                                     self.migration_dc = migrationTarget(failure);
+                                    self.migration = zmt.api.dc_migration.classify(failure);
                                     self.retry_after_seconds = retryAfter(failure);
+                                    const length = @min(failure.message.len, self.rpc_error_text.len);
+                                    @memcpy(self.rpc_error_text[0..length], failure.message[0..length]);
+                                    self.rpc_error_text_len = length;
                                     if (failure.code == 401) return error.AuthorizationExpired;
                                     return error.IdentityRpcError;
                                 },
@@ -278,6 +549,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                             const user = (try it.next()).?;
                             if (user != .user or !user.user.bot or !user.user.self or user.user.id != expected_bot_id) return error.UnexpectedBotIdentity;
                             verified = true;
+                            self.account_id = expected_bot_id;
                         }
                     }
                     try self.acknowledge();
@@ -294,15 +566,35 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         /// Encodes immediately. Query slices need remain valid only during this
         /// call; accepted send storage remains in the client through completion.
         pub fn request(self: *Self, query: anytype, until: u64) !u64 {
+            try self.requireActiveKey();
+            if (self.stopped()) return error.Canceled;
+            if (self.now() >= until) return error.RpcTimeout;
             var writer: zmt.tl.Writer = .{ .output = &self.body };
             defer std.crypto.secureZero(u8, &self.body);
-            try query.encode(&writer);
-            return self.requestBody(try writer.written(), until);
+            const Query = switch (@typeInfo(@TypeOf(query))) {
+                .pointer => |pointer| pointer.child,
+                else => @TypeOf(query),
+            };
+            if (comptime @hasDecl(Query, "encodeForMessage")) {
+                const rpc = if (self.rpc) |*value| value else return error.ConnectionNotReady;
+                const header = try rpc.allocateRequest(try wallTime(self.io), self.now(), until);
+                errdefer {
+                    rpc.cancel(header.message_id.value, self.now()) catch {};
+                    self.broken = true;
+                }
+                try query.encodeForMessage(&writer, header.message_id.value);
+                try self.sendEncrypted(header, try writer.written(), until);
+                return header.message_id.value;
+            } else {
+                try query.encode(&writer);
+                return self.requestBody(try writer.written(), until);
+            }
         }
 
         pub fn requestBody(self: *Self, body: []const u8, until: u64) !u64 {
+            try self.requireActiveKey();
             const rpc = if (self.rpc) |*value| value else return error.ConnectionNotReady;
-            const header = try rpc.allocateRequest(try wallTime(), self.loop.now(), until);
+            const header = try rpc.allocateRequest(try wallTime(self.io), self.loop.now(), until);
             self.sendEncrypted(header, body, until) catch |err| {
                 self.broken = true;
                 return err;
@@ -311,13 +603,16 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         }
 
         fn sendEncrypted(self: *Self, header: zmt.mtproto.encrypted.Header, body: []const u8, until: u64) !void {
+            const send_until = try self.encryptedDeadline(until);
             const key = if (self.key) |*value| value else return error.ConnectionNotReady;
             var padding: [32]u8 = undefined;
-            std.crypto.random.bytes(&padding);
+            try self.io.randomSecure(&padding);
             defer std.crypto.secureZero(u8, &padding);
+            defer std.crypto.secureZero(u8, &self.encoded);
             const encrypted = try zmt.mtproto.encrypted.encode(.{ .auth_key_id = key.id, .header = header, .body = body }, &key.bytes, .client_to_server, &padding, &self.encoded);
-            try self.sendFrame(encrypted, until);
-            std.crypto.secureZero(u8, &self.encoded);
+            try self.requireActiveKey();
+            if (self.now() >= send_until) return error.RpcTimeout;
+            try self.sendFrame(encrypted, send_until);
         }
 
         /// Sends an already allocated service header. Failures require closing
@@ -332,11 +627,17 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         /// Consume every returned view before the next receive. Sending and ACKs
         /// use separate buffers and therefore do not invalidate these events.
         pub fn next(self: *Self, until: u64) !?[]zmt.mtproto.rpc_session.Event {
+            if (self.notification_active) return error.NotificationReentry;
             errdefer self.broken = true;
-            const payload = (try self.frame(until)) orelse return null;
+            const receive_until = try self.encryptedDeadline(until);
+            const payload = (try self.frame(receive_until)) orelse {
+                try self.requireActiveKey();
+                return null;
+            };
+            try self.requireActiveKey();
             const rpc = if (self.rpc) |*value| value else return error.ConnectionNotReady;
             const key = &self.key.?;
-            const time = try wallTime();
+            const time = try wallTime(self.io);
             const server_now = try rpc.session.serverNow(time);
             std.crypto.secureZero(u8, &self.plaintext);
             std.crypto.secureZero(u8, &self.expanded);
@@ -345,6 +646,8 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                 .expected_session = rpc.session.session_id,
                 .server_time = server_now.unix_seconds,
             });
+            rpc.session.limits.max_body_bytes = frame_bytes;
+            rpc.session.incoming_options.max_decompressed_bytes = expansion_bytes;
             const events = try rpc.receiveAuthenticatedWithStorage(view, time, self.loop.now(), &self.expanded, &self.scratch, &self.events);
             for (events) |event| switch (event.message.message) {
                 .pong => |pong| {
@@ -359,12 +662,17 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         }
 
         pub fn acknowledge(self: *Self) !void {
+            return self.acknowledgeUntil(self.now() +| operation_timeout);
+        }
+
+        pub fn acknowledgeUntil(self: *Self, until: u64) !void {
+            try self.requireActiveKey();
             const rpc = if (self.rpc) |*value| value else return error.ConnectionNotReady;
             const count = rpc.session.ackIds().len;
             if (count == 0) return;
             const body = try zmt.mtproto.service.encodeAck(rpc.session.ackIds(), &self.body, .{});
-            const header = try rpc.session.allocateSend(try wallTime(), false);
-            self.sendEncrypted(header, body, self.loop.now() + operation_timeout) catch |err| {
+            const header = try rpc.session.allocateSend(try wallTime(self.io), false);
+            self.sendEncrypted(header, body, until) catch |err| {
                 self.broken = true;
                 return err;
             };
@@ -372,11 +680,12 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         }
 
         pub fn heartbeat(self: *Self) !void {
+            try self.requireActiveKey();
             if (self.ping != null) return error.PingAlreadyPending;
             const rpc = if (self.rpc) |*value| value else return error.ConnectionNotReady;
-            const ping_id = std.crypto.random.int(u64);
+            const ping_id = try randomInt(u64, self.io);
             const body = try zmt.mtproto.service.encode(.{ .ping = ping_id }, &self.body, .{});
-            const header = try rpc.session.allocateSend(try wallTime(), false);
+            const header = try rpc.session.allocateSend(try wallTime(self.io), false);
             const until = self.loop.now() + operation_timeout;
             self.sendEncrypted(header, body, until) catch |err| {
                 self.broken = true;
@@ -417,6 +726,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                                 if (outcome == .rpc_error) {
                                     self.last_rpc_error = outcome.rpc_error.code;
                                     self.migration_dc = migrationTarget(outcome.rpc_error);
+                                    self.migration = zmt.api.dc_migration.classify(outcome.rpc_error);
                                     self.retry_after_seconds = retryAfter(outcome.rpc_error);
                                 }
                                 try flow.accept(outcome);
@@ -425,18 +735,19 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                             },
                             .unmatched => {},
                         };
-                        if (event.message.message == .updates) return error.UnexpectedNotification;
+                        if (event.message.message == .updates) try self.notify(event.message.message.updates);
                     }
                     try self.acknowledge();
                 }
             }
             if (flow != .done) return error.IncompleteAuthorization;
+            self.account_id = bot_id;
             return bot_id;
         }
 
         pub fn migrationTarget(failure: zmt.mtproto.rpc.RpcError) ?i32 {
             if (failure.code != 303) return null;
-            for ([_][]const u8{ "USER_MIGRATE_", "NETWORK_MIGRATE_", "PHONE_MIGRATE_" }) |prefix| {
+            for ([_][]const u8{ "USER_MIGRATE_", "NETWORK_MIGRATE_", "PHONE_MIGRATE_", "FILE_MIGRATE_" }) |prefix| {
                 if (!std.mem.startsWith(u8, failure.message, prefix)) continue;
                 const dc = std.fmt.parseInt(i32, failure.message[prefix.len..], 10) catch return null;
                 if (dc >= 1 and dc <= 5) return dc;
@@ -475,6 +786,26 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             self.key = null;
             if (self.rpc) |*rpc| std.crypto.secureZero(u8, std.mem.asBytes(rpc));
             self.rpc = null;
+            self.is_temporary = false;
+            self.temporary_deadline = null;
+            self.role = .control;
+            self.media_only = false;
+            self.endpoint = null;
+            self.trusted_keys = null;
+            self.open_deadline = null;
+            self.call_stop = null;
+            self.notifications_pending = false;
+            self.account_id = null;
+            self.migration = null;
+            self.migration_dc = null;
+            self.last_rpc_error = null;
+            self.retry_after_seconds = null;
+            self.rpc_error_text_len = 0;
+            self.ping = null;
+            self.pending = null;
+            self.terminal = null;
+            self.read_status = null;
+            std.crypto.secureZero(u8, &self.rpc_error_text);
             inline for (.{ "rx", "tx", "encoded", "plaintext", "body", "expanded", "scratch", "events" }) |field| std.crypto.secureZero(u8, std.mem.asBytes(&@field(self, field)));
         }
     };

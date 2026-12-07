@@ -5,9 +5,9 @@ const options = @import("full_schema_options");
 test "full-schema codecs reject truncated IDs and compile their encoders" {
     @setEvalBranchQuota(1000000);
     var checked: usize = 0;
-    inline for (@typeInfo(zmt.api.full).@"struct".decls, 0..) |declaration, index| {
+    inline for (@typeInfo(zmt.api.full).@"struct".decl_names, 0..) |decl_name, index| {
         if (comptime index % options.shard_count != options.shard_index) continue;
-        const T = @field(zmt.api.full, declaration.name);
+        const T = @field(zmt.api.full, decl_name);
         if (comptime @TypeOf(T) != type) continue;
         try std.testing.expectError(error.EndOfInput, T.decode("", .{}));
         var bytes: [1]u8 = undefined;

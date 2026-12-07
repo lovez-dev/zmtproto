@@ -56,7 +56,7 @@ test "driver drains both directions even when close completes before canceled op
     for (0..3) |close_index| {
         var loop: FakeLoop = .{};
         var client: Client = undefined;
-        try client.init(&loop, null);
+        try client.init(std.testing.io, &loop, null);
         client.handle = handle;
         @memset(&client.rx, 0xaa);
         @memset(&client.tx, 0xaa);
@@ -81,7 +81,7 @@ test "driver poll deadlines retain receive storage and cancellation is drained b
     var flag = std.atomic.Value(bool).init(false);
     var loop: FakeLoop = .{};
     var client: Client = undefined;
-    try client.init(&loop, &flag);
+    try client.init(std.testing.io, &loop, &flag);
     client.handle = handle;
     @memset(&client.rx, 0xaa);
     try std.testing.expect((try client.next(10)) == null);
@@ -102,7 +102,7 @@ test "driver poll deadlines retain receive storage and cancellation is drained b
 test "driver cleanup failures never erase buffers with pending I/O" {
     var loop: FakeLoop = .{};
     var client: Client = undefined;
-    try client.init(&loop, null);
+    try client.init(std.testing.io, &loop, null);
     client.handle = handle;
     @memset(&client.rx, 0xaa);
     @memset(&client.tx, 0xaa);
@@ -142,10 +142,10 @@ test "driver bounds numeric flood waits and does not interpret arbitrary RPC tex
 test "saved authorization copies current salt and clock state without retaining session IDs" {
     var loop: FakeLoop = .{};
     var client: Client = undefined;
-    try client.init(&loop, null);
+    try client.init(std.testing.io, &loop, null);
     const key: [256]u8 = @splat(7);
     client.key = .{ .bytes = key, .id = zmt.crypto.kdf.authKeyId(&key), .server_salt = 1, .dc = 5, .server_time = 1000 };
-    const now = try driver.wallTime();
+    const now = try driver.wallTime(std.testing.io);
     client.rpc = try Client.Rpc.init(9, 88, now.unix_seconds, now);
     client.rpc.?.session.offset_ns = 123;
     var saved = client.savedAuthorization().?;
@@ -161,12 +161,12 @@ test "driver heartbeat confirms both correlation IDs and enforces the pong deadl
     for (0..4) |case| {
         var loop: FakeLoop = .{};
         var client: Client = undefined;
-        try client.init(&loop, null);
+        try client.init(std.testing.io, &loop, null);
         defer client.close() catch @panic("fake client cleanup failed");
         const key: [256]u8 = @splat(7);
         const key_id = zmt.crypto.kdf.authKeyId(&key);
         client.key = .{ .bytes = key, .id = key_id, .server_salt = 7, .dc = 5, .server_time = 1000 };
-        client.rpc = try Client.Rpc.init(9, 7, 1000, try driver.wallTime());
+        client.rpc = try Client.Rpc.init(9, 7, 1000, try driver.wallTime(std.testing.io));
         client.ping = .{ .message_id = 4, .ping_id = 123, .deadline = 100 };
         var body_storage: [32]u8 = undefined;
         const body = try zmt.mtproto.service.encode(.{ .pong = .{ .msg_id = if (case == 1) 8 else 4, .ping_id = if (case == 2) 124 else 123 } }, &body_storage, .{});

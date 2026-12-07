@@ -20,7 +20,7 @@ pub const Declaration = struct {
 
 /// Source and parsed storage must share the caller's arena lifetime.
 pub fn parse(arena: std.mem.Allocator, source: []const u8) ![]const Declaration {
-    var body: std.ArrayList(u8) = .init(arena);
+    var body: std.array_list.Managed(u8) = .init(arena);
     var lines = std.mem.splitScalar(u8, source, '\n');
     while (lines.next()) |line| {
         const end = std.mem.indexOf(u8, line, "//") orelse line.len;
@@ -30,7 +30,7 @@ pub fn parse(arena: std.mem.Allocator, source: []const u8) ![]const Declaration 
         try body.append('\n');
     }
 
-    var declarations: std.ArrayList(Declaration) = .init(arena);
+    var declarations: std.array_list.Managed(Declaration) = .init(arena);
     var section: Section = .types;
     var statements = std.mem.splitScalar(u8, body.items, ';');
     while (statements.next()) |statement| {
@@ -52,7 +52,7 @@ pub fn parse(arena: std.mem.Allocator, source: []const u8) ![]const Declaration 
         if (std.mem.indexOfScalar(u8, text, '{') != null) continue;
         if (std.mem.eql(u8, name, "boolTrue") or std.mem.eql(u8, name, "boolFalse") or std.mem.eql(u8, name, "true")) continue;
 
-        var fields: std.ArrayList(Field) = .init(arena);
+        var fields: std.array_list.Managed(Field) = .init(arena);
         while (tokens.next()) |token| {
             if (std.mem.eql(u8, token, "=")) break;
             const colon = std.mem.indexOfScalar(u8, token, ':') orelse return error.InvalidField;
@@ -82,7 +82,12 @@ test "parse pinned API with separate flag groups" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    const source = try std.fs.cwd().readFileAlloc(allocator, "schema/api.tl", 1024 * 1024);
+    const source = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        "schema/api.tl",
+        allocator,
+        .limited(1024 * 1024),
+    );
     const declarations = try parse(allocator, source);
     try std.testing.expectEqual(@as(usize, 2573), declarations.len);
     var found = false;
@@ -118,12 +123,20 @@ pub fn emitCatalog(arena: std.mem.Allocator, writer: anytype, api: []const u8, p
 test "catalog deduplicates PFS and rejects conflicting wire IDs" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var output = std.ArrayList(u8).init(arena.allocator());
+    var output: std.Io.Writer.Allocating = .init(arena.allocator());
     const declaration = "auth.bindTempAuthKey#cdd42a05 perm_auth_key_id:long = Bool;";
-    try emitCatalog(arena.allocator(), output.writer(), declaration, declaration);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output.items, "auth.bindTempAuthKey"));
-    output.clearRetainingCapacity();
-    try std.testing.expectError(error.ConflictingConstructorId, emitCatalog(arena.allocator(), output.writer(), declaration, "auth.bindTempAuthKey#1 perm_auth_key_id:long = Bool;"));
+    try emitCatalog(arena.allocator(), &output.writer, declaration, declaration);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output.written(), "auth.bindTempAuthKey"));
+    output.writer.end = 0;
+    try std.testing.expectError(
+        error.ConflictingConstructorId,
+        emitCatalog(
+            arena.allocator(),
+            &output.writer,
+            declaration,
+            "auth.bindTempAuthKey#1 perm_auth_key_id:long = Bool;",
+        ),
+    );
 }
 
 test "parser handles comments, short IDs, bare vectors and flag bits" {

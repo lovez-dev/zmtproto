@@ -4,12 +4,6 @@ on:
   push:
   pull_request:
   workflow_dispatch:
-    inputs:
-      with_mox:
-        description: Run optional native mox loopback, offline probe, and example build checks
-        required: false
-        default: false
-        type: boolean
 
 permissions:
   contents: read
@@ -27,16 +21,16 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-2022, macos-15]
-        optimize: [Debug, ReleaseSafe]
+        optimize: [debug, safe]
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Zig 0.14.1
+      - name: Install Zig 0.17.1
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1 (last release; still node20)
         with:
-          version: '0.14.1'
+          version: '0.17.1'
           use-cache: false
       - name: Show compiler version
         run: zig version
@@ -56,17 +50,16 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Zig 0.14.1
+      - name: Install Zig 0.17.1
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1 (last release; still node20)
         with:
-          version: '0.14.1'
+          version: '0.17.1'
           use-cache: false
       - name: Check owned Zig source formatting
         run: zig fmt --check build.zig build.zig.zon src tests tools examples
 
   mox:
-    name: Mox (${{ matrix.os }}, ReleaseSafe)
-    if: github.event_name == 'workflow_dispatch' && inputs.with_mox
+    name: Mox (${{ matrix.os }}, safe)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -78,22 +71,29 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Zig 0.14.1
+      - name: Install Zig 0.17.1
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1 (last release; still node20)
         with:
-          version: '0.14.1'
+          version: '0.17.1'
           use-cache: false
       - name: Show compiler version
         run: zig version
+      - name: Run vendored native backend lifecycle tests
+        timeout-minutes: 5
+        working-directory: vendor/mox
+        run: zig build test -Doptimize=safe
+      - name: Run file, routing, and key-rotation runtime tests
+        timeout-minutes: 10
+        run: zig build test-runtime -Dwith-mox=true -Doptimize=safe -j1
       - name: Run core and native loopback tests
         timeout-minutes: 20
-        run: zig build test -Dwith-mox=true -Doptimize=ReleaseSafe
+        run: zig build test -Dwith-mox=true -Doptimize=safe -j1
       - name: Run socket-free probe tests
         timeout-minutes: 10
-        run: zig build test-auth-probe-offline -Dwith-mox=true -Dwith-auth-probe=true -Doptimize=ReleaseSafe
-      - name: Compile Bot and auth-key probe examples
+        run: zig build test-auth-probe-offline -Dwith-mox=true -Dwith-auth-probe=true -Doptimize=safe -j1
+      - name: Compile Bot and opt-in probe examples
         timeout-minutes: 10
-        run: zig build build-bot-echo build-auth-key-probe -Dwith-mox=true -Dwith-auth-probe=true -Doptimize=ReleaseSafe
+        run: zig build build-bot-echo build-file-transfer test-bot-options test-file-transfer build-auth-key-probe build-media-probe build-channel-probe -Dwith-mox=true -Dwith-auth-probe=true -Doptimize=safe -j1
       - name: Run offline process lifecycle checks
         timeout-minutes: 15
-        run: zig build test-process-lifecycle -Dwith-mox=true -Doptimize=ReleaseSafe
+        run: zig build test-process-lifecycle -Dwith-mox=true -Doptimize=safe -j1

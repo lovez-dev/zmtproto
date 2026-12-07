@@ -15,7 +15,8 @@ pub const Error = tl.Error || crypto.ige.Error || error{
 /// MTProto v1 message key: the lower 128 bits of SHA-1 over the plaintext with
 /// no padding appended yet. v1 uses bytes 4..20, unlike v2's SHA-256 bytes 8..24.
 pub fn messageKeyV1(plaintext: []const u8) [16]u8 {
-    const digest = crypto.hash.sha1(&.{plaintext});
+    var digest = crypto.hash.sha1(&.{plaintext});
+    defer std.crypto.secureZero(u8, &digest);
     return digest[4..20].*;
 }
 
@@ -135,6 +136,8 @@ pub const TemporaryKey = struct {
         std.crypto.secureZero(u8, std.mem.asBytes(self));
     }
 
+    /// Compares server Unix seconds. Runtime rotation must separately enforce
+    /// a monotonic deadline so wall-clock adjustments cannot extend the lifetime.
     /// A key whose lifetime has elapsed must never encrypt new traffic.
     pub fn expired(self: TemporaryKey, now: i64) bool {
         return now >= self.expires_at;
@@ -168,7 +171,7 @@ test "binding message layout matches an independent reference" {
     try std.testing.expectEqualSlices(u8, &want_inner, &inner_buf);
 
     var out: [128]u8 = undefined;
-    const message = try buildBindingMessage(&out, &perm, 0x2222222222222222, inner, 0x1122334455667788, @splat(0x11), &([_]u8{0x22} ** 8));
+    const message = try buildBindingMessage(&out, &perm, 0x2222222222222222, inner, 0x1122334455667788, @splat(0x11), &@as([8]u8, @splat(0x22)));
     // 8-byte key id + 16-byte msg_key + 80-byte ciphertext.
     try std.testing.expectEqual(@as(usize, 104), message.len);
     try std.testing.expectEqual(@as(u64, 0x2222222222222222), std.mem.readInt(u64, message[0..8], .little));
@@ -183,7 +186,7 @@ test "binding message rejects wrong padding length and small buffers" {
     var out: [64]u8 = undefined;
     try std.testing.expectError(error.PaddingRequired, buildBindingMessage(&out, &perm, 1, inner, 2, @splat(0), &.{}));
     var small: [32]u8 = undefined;
-    try std.testing.expectError(error.BufferTooSmall, buildBindingMessage(&small, &perm, 1, inner, 2, @splat(0), &([_]u8{0} ** 8)));
+    try std.testing.expectError(error.BufferTooSmall, buildBindingMessage(&small, &perm, 1, inner, 2, @splat(0), &@as([8]u8, @splat(0))));
 }
 
 test "bindTempAuthKey rejects zero ids and misaligned payloads" {

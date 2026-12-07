@@ -4,10 +4,12 @@ const service = @import("service.zig");
 const tl = @import("../tl/root.zig");
 
 fn gzip(body: []const u8, output: []u8) ![]const u8 {
-    var source = std.io.fixedBufferStream(body);
-    var target = std.io.fixedBufferStream(output);
-    try std.compress.gzip.store.compress(source.reader(), target.writer());
-    return target.getWritten();
+    var target = std.Io.Writer.fixed(output);
+    var buffer: [std.compress.flate.max_window_len]u8 = undefined;
+    var compressor = try std.compress.flate.Compress.Raw.init(&target, &buffer, .gzip);
+    try compressor.writer.writeAll(body);
+    try compressor.finish();
+    return target.buffered();
 }
 
 fn wrap(compressed: []const u8, output: []u8) ![]const u8 {
@@ -30,6 +32,10 @@ test "incoming decodes independent gzip bytes, validates checksum and rejects ap
 
     var corrupt = compressed;
     corrupt[16] ^= 1;
+    decoder.used = 0;
+    try std.testing.expectError(error.InvalidGzip, decoder.decode(try wrap(&corrupt, &packet), false));
+    corrupt = compressed;
+    corrupt[20] ^= 1;
     decoder.used = 0;
     try std.testing.expectError(error.InvalidGzip, decoder.decode(try wrap(&corrupt, &packet), false));
     for (0..compressed.len) |end| {
@@ -84,13 +90,15 @@ test "incoming limits expansion and nested compression including compressed RPC 
 test "incoming bounds CPU expansion and refuses unsupported decoded objects" {
     var expansion: [65536]u8 = @splat(0);
     var compressed: [66000]u8 = undefined;
-    var source = std.io.fixedBufferStream(&expansion);
-    var target = std.io.fixedBufferStream(&compressed);
-    try std.compress.gzip.compress(source.reader(), target.writer(), .{});
+    var target = std.Io.Writer.fixed(&compressed);
+    var buffer: [std.compress.flate.max_window_len]u8 = undefined;
+    var compressor = try std.compress.flate.Compress.init(&target, &buffer, .gzip, .default);
+    try compressor.writer.writeAll(&expansion);
+    try compressor.finish();
     var packet: [66008]u8 = undefined;
     var storage: [1024]u8 = undefined;
     var decoder: incoming.Decoder = .{ .storage = &storage };
-    try std.testing.expectError(error.DecompressionLimit, decoder.decode(try wrap(target.getWritten(), &packet), false));
+    try std.testing.expectError(error.DecompressionLimit, decoder.decode(try wrap(target.buffered(), &packet), false));
     decoder = .{ .storage = &storage };
     try std.testing.expectError(error.UnsupportedConstructor, decoder.decode(&.{ 0, 0, 0, 0 }, false));
     try std.testing.expectError(error.InvalidBodyLength, decoder.decode(&.{ 1, 2, 3 }, false));

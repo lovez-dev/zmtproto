@@ -57,7 +57,7 @@ test "selected sent and incoming short updates validate fields and optional enti
     try std.testing.expectEqual(@as(i32, 2), (try entities.next()).?.messageEntityBold.length);
     for (0..body.len) |len| try std.testing.expectError(error.EndOfInput, messages.Updates.decode(body[0..len], .{}));
     try std.testing.expectError(error.LengthLimit, messages.Updates.decode(body, .{ .max_vector_items = 0 }));
-    storage[5] |= 2; // unsupported media bit
+    storage[4] |= 1 << 6; // Undefined short-sent flag; media bit 9 is supported.
     try std.testing.expectError(error.UnknownFlags, messages.Updates.decode(body, .{}));
     w.position = 0;
     try w.writeInt(u32, api.constructor_ids.updateShortMessage);

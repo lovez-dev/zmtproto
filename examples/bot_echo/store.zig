@@ -2,6 +2,7 @@
 //! the replacement file before rename, then its parent directory on POSIX.
 
 const std = @import("std");
+const randomInt = @import("io.zig").randomInt;
 const builtin = @import("builtin");
 const zmt = @import("zmtproto");
 const Snapshot = @import("recovery.zig").Snapshot;
@@ -11,24 +12,31 @@ const capacity = 64 * 1024;
 const header = "ZMTBOT01";
 
 pub const Store = struct {
-    dir: std.fs.Dir,
-    lock: std.fs.File,
+    io: std.Io,
+    dir: std.Io.Dir,
+    lock: std.Io.File,
     key: [32]u8,
     plain: [capacity]u8 = undefined,
     wire: [capacity + 48]u8 = undefined,
 
-    pub fn init(self: *Store, path: []const u8, credentials: zmt.auth.bot.Credentials) !void {
+    pub fn init(self: *Store, io: std.Io, path: []const u8, credentials: zmt.auth.bot.Credentials) !void {
         // `iterate = true` keeps the directory fd a real O_RDONLY handle. Without it
         // Linux opens it with O_PATH, and fsync on an O_PATH fd returns EBADF, which
         // Zig maps to unreachable. The parent-directory fsync in save requires a
         // usable fd.
-        var dir = try std.fs.cwd().makeOpenPath(path, .{ .iterate = true });
-        errdefer dir.close();
-        const lock = dir.createFile("checkpoint.lock", .{ .truncate = false, .read = true, .lock = .exclusive, .lock_nonblocking = true, .mode = 0o600 }) catch |err| {
+        var dir = try std.Io.Dir.cwd().createDirPathOpen(io, path, .{ .open_options = .{ .iterate = true } });
+        errdefer dir.close(io);
+        const lock = dir.createFile(io, "checkpoint.lock", .{
+            .truncate = false,
+            .read = true,
+            .lock = .exclusive,
+            .lock_nonblocking = true,
+            .permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600),
+        }) catch |err| {
             if (err == error.WouldBlock) return error.StateInUse;
             return err;
         };
-        errdefer lock.close();
+        errdefer lock.close(io);
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         hash.update("zmtproto bot checkpoint encryption v1\x00");
         hash.update(credentials.api_hash);
@@ -37,15 +45,15 @@ pub const Store = struct {
         var key: [32]u8 = undefined;
         hash.final(&key);
         defer std.crypto.secureZero(u8, &key);
-        self.* = .{ .dir = dir, .lock = lock, .key = key };
+        self.* = .{ .io = io, .dir = dir, .lock = lock, .key = key };
     }
 
     pub fn deinit(self: *Store) void {
         std.crypto.secureZero(u8, &self.key);
         std.crypto.secureZero(u8, &self.plain);
         std.crypto.secureZero(u8, &self.wire);
-        self.lock.close();
-        self.dir.close();
+        self.lock.close(self.io);
+        self.dir.close(self.io);
     }
 
     pub fn save(self: *Store, value: *const Snapshot) !void {
@@ -54,30 +62,40 @@ pub const Store = struct {
         const bytes = try encode(value, &self.plain);
         @memcpy(self.wire[0..8], header);
         var nonce: [24]u8 = undefined;
-        std.crypto.random.bytes(&nonce);
+        try self.io.randomSecure(&nonce);
         @memcpy(self.wire[8..32], &nonce);
         var tag: [16]u8 = undefined;
         Aead.encrypt(self.wire[48..][0..bytes.len], &tag, bytes, header, nonce, self.key);
         @memcpy(self.wire[32..48], &tag);
-        var atomic = try self.dir.atomicFile("checkpoint.bin", .{ .mode = 0o600 });
-        defer atomic.deinit();
-        try atomic.file.writeAll(self.wire[0 .. 48 + bytes.len]);
-        try atomic.file.sync();
-        try atomic.finish();
-        if (builtin.os.tag != .windows) try std.posix.fsync(self.dir.fd);
+        var atomic = try self.dir.createFileAtomic(self.io, "checkpoint.bin", .{
+            .permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600),
+            .replace = true,
+        });
+        defer atomic.deinit(self.io);
+        try atomic.file.writeStreamingAll(self.io, self.wire[0 .. 48 + bytes.len]);
+        try atomic.file.sync(self.io);
+        try atomic.replace(self.io);
+        if (builtin.os.tag != .windows) {
+            // Borrow the readable directory handle for fsync; Store owns its lifetime.
+            const directory: std.Io.File = .{
+                .handle = self.dir.handle,
+                .flags = .{ .nonblocking = false },
+            };
+            try directory.sync(self.io);
+        }
     }
 
     pub fn load(self: *Store, echo: bool, allowed: ?i64) !?Snapshot {
         defer std.crypto.secureZero(u8, &self.plain);
         defer std.crypto.secureZero(u8, &self.wire);
-        const file = self.dir.openFile("checkpoint.bin", .{}) catch |err| {
+        const file = self.dir.openFile(self.io, "checkpoint.bin", .{}) catch |err| {
             if (err == error.FileNotFound) return null;
             return err;
         };
-        defer file.close();
-        const size = (try file.stat()).size;
+        defer file.close(self.io);
+        const size = (try file.stat(self.io)).size;
         if (size < 48 or size > self.wire.len) return error.InvalidCheckpoint;
-        const len = try file.readAll(self.wire[0..@intCast(size)]);
+        const len = try file.readPositionalAll(self.io, self.wire[0..@intCast(size)], 0);
         if (len != size or !std.mem.eql(u8, self.wire[0..8], header)) return error.InvalidCheckpoint;
         const body_len = len - 48;
         Aead.decrypt(self.plain[0..body_len], self.wire[48..len], self.wire[32..48].*, header, self.wire[8..32].*, self.key) catch return error.CheckpointAuthenticationFailed;
@@ -96,9 +114,82 @@ fn boolean(r: *zmt.tl.Reader) !bool {
     };
 }
 
+fn peerKind(reader: *zmt.tl.Reader) !@import("flow.zig").PeerKind {
+    return switch (try reader.readInt(u32)) {
+        0 => .private,
+        1 => .group,
+        2 => .channel,
+        else => error.InvalidCheckpoint,
+    };
+}
+
+fn writePeer(writer: *zmt.tl.Writer, peer: @import("flow.zig").PeerKey, fallback: i64) !void {
+    try writer.writeInt(u32, @backingInt(peer.kind));
+    try writer.writeInt(i64, if (peer.id == 0 and peer.kind == .private) fallback else peer.id);
+}
+
+fn readPeer(reader: *zmt.tl.Reader) !@import("flow.zig").PeerKey {
+    return .{ .kind = try peerKind(reader), .id = try reader.readInt(i64) };
+}
+
+fn validateSnapshot(value: *const Snapshot) !void {
+    try value.channels.validate();
+    const flow = &value.flow;
+    if (flow.len > flow.queue.len or flow.seen_len > flow.seen.len or
+        flow.targets_len > flow.targets.len) return error.InvalidCheckpoint;
+    if (flow.echo and flow.allowed_user_id == null and flow.targets_len == 0) {
+        return error.InvalidCheckpoint;
+    }
+    if ((!flow.echo and flow.len != 0) or (flow.uncertain and flow.len == 0) or
+        flow.seen_next >= flow.seen.len or
+        (flow.seen_len < flow.seen.len and flow.seen_next != flow.seen_len))
+    {
+        return error.InvalidCheckpoint;
+    }
+    for (flow.targets[0..flow.targets_len], 0..) |target, index| {
+        if (target.id <= 0 or target.kind == .private) return error.InvalidCheckpoint;
+        var count: usize = 0;
+        for (flow.targets[0..flow.targets_len]) |other| {
+            if (other.kind == target.kind) count += 1;
+        }
+        if (count > 16) return error.InvalidCheckpoint;
+        for (flow.targets[0..index]) |other| {
+            if (other.kind == target.kind and other.id == target.id) return error.DuplicatePeer;
+        }
+    }
+    for (value.channels.entries[0..value.channels.len]) |entry| {
+        if (!flow.permits(.{ .kind = .channel, .id = entry.id })) return error.InvalidCheckpoint;
+    }
+    for (flow.queue[0..flow.len], 0..) |reply, index| {
+        const peer_id = if (reply.target.id == 0 and reply.target.kind == .private)
+            reply.user_id
+        else
+            reply.target.id;
+        if (peer_id <= 0 or !flow.permits(.{ .kind = reply.target.kind, .id = peer_id }) or
+            (reply.target.kind == .private and peer_id != reply.user_id) or
+            reply.message_id <= 0 or reply.random_id == 0 or reply.len == 0 or
+            reply.len > reply.text.len or !std.unicode.utf8ValidateSlice(reply.text[0..reply.len]))
+        {
+            return error.InvalidCheckpoint;
+        }
+        for (flow.queue[0..index]) |other| {
+            if (other.random_id == reply.random_id) return error.InvalidCheckpoint;
+        }
+    }
+    for (flow.seen[0..flow.seen_len], flow.seen_peers[0..flow.seen_len], 0..) |id, peer, index| {
+        if (id <= 0 or peer.id < 0) return error.InvalidCheckpoint;
+        for (flow.seen[0..index], flow.seen_peers[0..index]) |other_id, other_peer| {
+            if (other_id == id and other_peer.kind == peer.kind and other_peer.id == peer.id) {
+                return error.InvalidCheckpoint;
+            }
+        }
+    }
+}
+
 pub fn encode(value: *const Snapshot, output: []u8) ![]const u8 {
     var w: zmt.tl.Writer = .{ .output = output };
-    try w.writeInt(u32, 1);
+    try validateSnapshot(value);
+    try w.writeInt(u32, 4);
     try w.writeInt(u32, @intFromBool(value.authorization != null));
     if (value.authorization) |authorization| {
         try authorization.validate();
@@ -119,6 +210,7 @@ pub fn encode(value: *const Snapshot, output: []u8) ![]const u8 {
     try w.writeInt(u32, @intFromBool(flow.echo));
     try w.writeInt(i64, flow.allowed_user_id orelse 0);
     try w.writeInt(u32, @intFromBool(flow.peer != null));
+
     if (flow.peer) |peer| {
         try w.writeInt(i64, peer.id);
         try w.writeInt(i64, peer.access_hash);
@@ -136,12 +228,45 @@ pub fn encode(value: *const Snapshot, output: []u8) ![]const u8 {
     try w.writeInt(u32, @intCast(flow.seen_next));
     for (flow.seen[0..flow.seen_len]) |id| try w.writeInt(i32, id);
     for ([_]usize{ flow.received, flow.ignored, flow.confirmed }) |count| try w.writeInt(u64, @intCast(count));
+    // Version 2 appends owned peer routing and channel recovery state to the
+    // unchanged version-1 prefix. Later versions may append further sections.
+    try w.writeInt(u32, @intCast(flow.targets_len));
+    for (flow.targets[0..flow.targets_len]) |target| {
+        try w.writeInt(u32, @backingInt(target.kind));
+        try w.writeInt(i64, target.id);
+        try w.writeInt(i64, target.access_hash);
+    }
+    try w.writeInt(u32, @intCast(value.channels.len));
+    for (value.channels.entries[0..value.channels.len]) |entry| {
+        try w.writeInt(i64, entry.id);
+        try w.writeInt(i64, entry.access_hash);
+        try w.writeInt(i32, entry.pts);
+        try w.writeInt(u32, @intFromBool(entry.needs_difference));
+        try w.writeInt(u32, entry.pages);
+        try w.writeInt(i32, entry.last_message_id);
+        try w.writeInt(i32, entry.rescan_top);
+        try w.writeInt(i32, entry.rescan_pts);
+        try w.writeInt(i32, entry.rescan_offset);
+    }
+    for (flow.queue[0..flow.len]) |reply| {
+        try writePeer(&w, reply.target, reply.user_id);
+    }
+    for (flow.seen_peers[0..flow.seen_len]) |peer| {
+        try writePeer(&w, peer, flow.allowed_user_id orelse 0);
+    }
+    try value.actions.encode(&w);
+    try value.history.encode(&w);
+    // Version 4 distinguishes first subscriptions from established cursors.
+    for (value.channels.entries[0..value.channels.len]) |entry| {
+        try w.writeInt(u32, @intFromBool(entry.initialized));
+    }
     return w.written();
 }
 
 pub fn decode(bytes: []const u8) !Snapshot {
     var r: zmt.tl.Reader = .{ .input = bytes };
-    if (try r.readInt(u32) != 1) return error.InvalidCheckpoint;
+    const version = try r.readInt(u32);
+    if (version < 1 or version > 4) return error.InvalidCheckpoint;
     var value: Snapshot = .{ .flow = undefined };
     errdefer value.clear();
     if (try boolean(&r)) {
@@ -157,7 +282,12 @@ pub fn decode(bytes: []const u8) !Snapshot {
     const bot_id = try r.readInt(i64);
     const echo = try boolean(&r);
     const allowed = try r.readInt(i64);
-    value.flow = try Flow.init(echo, if (allowed == 0) null else allowed, bot_id);
+    value.flow = try Flow.init(
+        if (version == 1) echo else false,
+        if (allowed == 0) null else allowed,
+        bot_id,
+    );
+    value.flow.echo = echo;
     const flow = &value.flow;
     if (try boolean(&r)) {
         const peer_id = try r.readInt(i64);
@@ -175,7 +305,11 @@ pub fn decode(bytes: []const u8) !Snapshot {
         const user_id = try r.readInt(i64);
         const random_id = try r.readInt(i64);
         const text = try r.readBytes(4096);
-        if (id <= 0 or user_id != allowed or random_id == 0 or text.len == 0 or !std.unicode.utf8ValidateSlice(text)) return error.InvalidCheckpoint;
+        if (id <= 0 or (version == 1 and user_id != allowed) or random_id == 0 or
+            text.len == 0 or !std.unicode.utf8ValidateSlice(text))
+        {
+            return error.InvalidCheckpoint;
+        }
         reply.* = .{ .message_id = id, .user_id = user_id, .random_id = random_id, .len = text.len };
         @memcpy(reply.text[0..text.len], text);
     }
@@ -190,6 +324,46 @@ pub fn decode(bytes: []const u8) !Snapshot {
     flow.received = std.math.cast(usize, try r.readInt(u64)) orelse return error.InvalidCheckpoint;
     flow.ignored = std.math.cast(usize, try r.readInt(u64)) orelse return error.InvalidCheckpoint;
     flow.confirmed = std.math.cast(usize, try r.readInt(u64)) orelse return error.InvalidCheckpoint;
+    if (version >= 2) {
+        flow.targets_len = try r.readInt(u32);
+        if (flow.targets_len > flow.targets.len) return error.InvalidCheckpoint;
+        for (flow.targets[0..flow.targets_len]) |*target| {
+            target.* = .{
+                .kind = try peerKind(&r),
+                .id = try r.readInt(i64),
+                .access_hash = try r.readInt(i64),
+            };
+        }
+        value.channels.len = try r.readInt(u32);
+        if (value.channels.len > value.channels.entries.len) return error.InvalidCheckpoint;
+        for (value.channels.entries[0..value.channels.len]) |*entry| {
+            entry.* = .{
+                .id = try r.readInt(i64),
+                .access_hash = try r.readInt(i64),
+                .pts = try r.readInt(i32),
+                .needs_difference = try boolean(&r),
+                .pages = std.math.cast(u16, try r.readInt(u32)) orelse
+                    return error.InvalidCheckpoint,
+                .last_message_id = try r.readInt(i32),
+                .rescan_top = try r.readInt(i32),
+                .rescan_pts = try r.readInt(i32),
+                .rescan_offset = try r.readInt(i32),
+            };
+        }
+        for (flow.queue[0..flow.len]) |*reply| reply.target = try readPeer(&r);
+        for (flow.seen_peers[0..flow.seen_len]) |*peer| peer.* = try readPeer(&r);
+    } else {
+        for (flow.queue[0..flow.len]) |*reply| reply.target = .{ .id = reply.user_id };
+        for (flow.seen_peers[0..flow.seen_len]) |*peer| peer.* = .{ .id = allowed };
+    }
+    if (version >= 3) {
+        value.actions = try @import("actions.zig").State.decodePrefix(&r);
+        value.history = try @import("history.zig").State.decodePrefix(&r);
+    }
+    for (value.channels.entries[0..value.channels.len]) |*entry| {
+        entry.initialized = if (version >= 4) try boolean(&r) else true;
+    }
+    try validateSnapshot(&value);
     try r.finish();
     return value;
 }
@@ -210,32 +384,37 @@ test "checkpoint roundtrip preserves queue IDs and restores an attempted send as
     try std.testing.expectEqualStrings("hello", restored.flow.queue[0].text[0..5]);
     try std.testing.expectEqualDeep(value.updates, restored.updates);
     try std.testing.expectError(error.SendOutcomeUnknown, restored.flow.next());
-    try restored.flow.update(.{ .message_id = .{ .id = 99, .random_id = 77 } });
+    try restored.flow.update(std.testing.io, .{ .message_id = .{ .id = 99, .random_id = 77 } });
     try std.testing.expect(!restored.flow.uncertain and restored.flow.len == 0);
     for (0..wire.len) |end| if (decode(wire[0..end])) |_| return error.AcceptedTruncatedCheckpoint else |_| {};
 }
 
 test "encrypted checkpoint replacement locks readers and fails closed on tampering or different credentials" {
     const allocator = std.testing.allocator;
-    const path = try std.fmt.allocPrint(allocator, "out/recovery-tests/{x}", .{std.crypto.random.int(u64)});
+    const path = try std.fmt.allocPrint(allocator, "out/recovery-tests/{x}", .{try randomInt(u64, std.testing.io)});
     defer allocator.free(path);
-    defer std.fs.cwd().deleteTree(path) catch {};
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, path) catch {};
     const credentials: zmt.auth.bot.Credentials = .{ .api_id = 42, .api_hash = "abcdef0123456789abcdef0123456789", .bot_token = "123:unit-test-token" };
     const store = try allocator.create(Store);
     defer allocator.destroy(store);
-    try store.init(path, credentials);
+    try store.init(std.testing.io, path, credentials);
     defer store.deinit();
     try std.testing.expect((try store.load(true, 100)) == null);
     const second = try allocator.create(Store);
     defer allocator.destroy(second);
-    try std.testing.expectError(error.StateInUse, second.init(path, credentials));
+    try std.testing.expectError(error.StateInUse, second.init(std.testing.io, path, credentials));
     var value: Snapshot = .{ .flow = try Flow.init(true, 100, 200), .updates = .{ .pts = 10, .qts = 0, .date = 1000, .seq = 2, .unread_count = 0 } };
     defer value.clear();
     value.flow.queue[0] = .{ .message_id = 42, .user_id = 100, .random_id = 77, .len = 12 };
     @memcpy(value.flow.queue[0].text[0..12], "private text");
     value.flow.len = 1;
     try store.save(&value);
-    const original = try store.dir.readFileAlloc(allocator, "checkpoint.bin", capacity + 48);
+    {
+        store.io = std.Io.failing;
+        defer store.io = std.testing.io;
+        try std.testing.expectError(error.EntropyUnavailable, store.save(&value));
+    }
+    const original = try store.dir.readFileAlloc(std.testing.io, "checkpoint.bin", allocator, .limited(capacity + 48));
     defer allocator.free(original);
     try std.testing.expect(std.mem.indexOf(u8, original, "private text") == null);
     var restored = (try store.load(true, 100)).?;
@@ -247,7 +426,7 @@ test "encrypted checkpoint replacement locks readers and fails closed on tamperi
     try std.testing.expectError(error.CheckpointAuthenticationFailed, store.load(true, 100));
     store.key[0] ^= 1;
     // An incomplete replacement never changes the published checkpoint.
-    try store.dir.writeFile(.{ .sub_path = "orphan.tmp", .data = "incomplete replacement" });
+    try store.dir.writeFile(std.testing.io, .{ .sub_path = "orphan.tmp", .data = "incomplete replacement" });
     restored.clear();
     restored = (try store.load(true, 100)).?;
     try std.testing.expectEqual(@as(i32, 10), restored.updates.?.pts);
@@ -257,23 +436,23 @@ test "encrypted checkpoint replacement locks readers and fails closed on tamperi
     restored = (try store.load(true, 100)).?;
     try std.testing.expectEqual(@as(i32, 11), restored.updates.?.pts);
     original[original.len - 1] ^= 1;
-    try store.dir.writeFile(.{ .sub_path = "checkpoint.bin", .data = original });
+    try store.dir.writeFile(std.testing.io, .{ .sub_path = "checkpoint.bin", .data = original });
     try std.testing.expectError(error.CheckpointAuthenticationFailed, store.load(true, 100));
-    try store.dir.writeFile(.{ .sub_path = "checkpoint.bin", .data = original[0..47] });
+    try store.dir.writeFile(std.testing.io, .{ .sub_path = "checkpoint.bin", .data = original[0..47] });
     try std.testing.expectError(error.InvalidCheckpoint, store.load(true, 100));
 }
 
 test "saved send intent remains unknown after store reopen until explicitly discarded" {
     const allocator = std.testing.allocator;
-    const path = try std.fmt.allocPrint(allocator, "out/recovery-tests/{x}", .{std.crypto.random.int(u64)});
+    const path = try std.fmt.allocPrint(allocator, "out/recovery-tests/{x}", .{try randomInt(u64, std.testing.io)});
     defer allocator.free(path);
-    defer std.fs.cwd().deleteTree(path) catch {};
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, path) catch {};
     const credentials: zmt.auth.bot.Credentials = .{ .api_id = 42, .api_hash = "abcdef0123456789abcdef0123456789", .bot_token = "123:unit-test-token" };
     const store = try allocator.create(Store);
     defer allocator.destroy(store);
     var open = false;
     defer if (open) store.deinit();
-    try store.init(path, credentials);
+    try store.init(std.testing.io, path, credentials);
     open = true;
 
     var intent: Snapshot = .{ .flow = try Flow.init(true, 100, 200), .updates = .{ .pts = 10, .qts = 0, .date = 1000, .seq = 2, .unread_count = 0 } };
@@ -286,7 +465,7 @@ test "saved send intent remains unknown after store reopen until explicitly disc
 
     store.deinit();
     open = false;
-    try store.init(path, credentials);
+    try store.init(std.testing.io, path, credentials);
     open = true;
     var recovered = (try store.load(true, 100)).?;
     defer recovered.clear();
@@ -297,7 +476,7 @@ test "saved send intent remains unknown after store reopen until explicitly disc
     try store.save(&recovered);
     store.deinit();
     open = false;
-    try store.init(path, credentials);
+    try store.init(std.testing.io, path, credentials);
     open = true;
     recovered.clear();
     recovered = (try store.load(true, 100)).?;
@@ -307,7 +486,7 @@ test "saved send intent remains unknown after store reopen until explicitly disc
 
     store.deinit();
     open = false;
-    try store.init(path, credentials);
+    try store.init(std.testing.io, path, credentials);
     open = true;
     var after_discard = (try store.load(true, 100)).?;
     defer after_discard.clear();
@@ -319,13 +498,13 @@ test "saved send intent remains unknown after store reopen until explicitly disc
 
 test "failed send-intent checkpoint leaves the last committed cursor and queue intact" {
     const allocator = std.testing.allocator;
-    const path = try std.fmt.allocPrint(allocator, "out/recovery-tests/{x}", .{std.crypto.random.int(u64)});
+    const path = try std.fmt.allocPrint(allocator, "out/recovery-tests/{x}", .{try randomInt(u64, std.testing.io)});
     defer allocator.free(path);
-    defer std.fs.cwd().deleteTree(path) catch {};
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, path) catch {};
     const credentials: zmt.auth.bot.Credentials = .{ .api_id = 42, .api_hash = "abcdef0123456789abcdef0123456789", .bot_token = "123:unit-test-token" };
     const store = try allocator.create(Store);
     defer allocator.destroy(store);
-    try store.init(path, credentials);
+    try store.init(std.testing.io, path, credentials);
     defer store.deinit();
 
     var committed: Snapshot = .{ .flow = try Flow.init(true, 100, 200), .updates = .{ .pts = 10, .qts = 0, .date = 1000, .seq = 2, .unread_count = 0 } };
@@ -352,12 +531,12 @@ test "failed send-intent checkpoint leaves the last committed cursor and queue i
 test "OS replacement failure preserves the isolated checkpoint and removes the temporary file" {
     const fixture = @import("store_test_fixture.zig");
     const allocator = std.testing.allocator;
-    const path = try std.fmt.allocPrint(allocator, "out/recovery-tests/{x}", .{std.crypto.random.int(u64)});
+    const path = try std.fmt.allocPrint(allocator, "out/recovery-tests/{x}", .{try randomInt(u64, std.testing.io)});
     defer allocator.free(path);
-    defer std.fs.cwd().deleteTree(path) catch {};
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, path) catch {};
     const store = try allocator.create(Store);
     defer allocator.destroy(store);
-    try store.init(path, .{ .api_id = 42, .api_hash = "abcdef0123456789abcdef0123456789", .bot_token = "123:unit-test-token" });
+    try store.init(std.testing.io, path, .{ .api_id = 42, .api_hash = "abcdef0123456789abcdef0123456789", .bot_token = "123:unit-test-token" });
     defer store.deinit();
 
     var committed: Snapshot = .{ .flow = try Flow.init(true, 100, 200), .updates = .{ .pts = 10, .qts = 0, .date = 1000, .seq = 2, .unread_count = 0 } };
@@ -366,21 +545,21 @@ test "OS replacement failure preserves the isolated checkpoint and removes the t
     @memcpy(committed.flow.queue[0].text[0..5], "hello");
     committed.flow.len = 1;
     try store.save(&committed);
-    const original = try store.dir.readFileAlloc(allocator, "checkpoint.bin", capacity + 48);
+    const original = try store.dir.readFileAlloc(std.testing.io, "checkpoint.bin", allocator, .limited(capacity + 48));
     defer allocator.free(original);
-    try fixture.blockReplacement(store.dir);
+    try fixture.blockReplacement(std.testing.io, store.dir);
 
     var candidate = committed;
     defer candidate.clear();
     try candidate.flow.prepare();
     candidate.updates.?.pts = 11;
     if (store.save(&candidate)) |_| return error.ExpectedReplacementFailure else |err| try fixture.expectReplacementError(err);
-    try fixture.expectOnlyFiles(store.dir, &.{ "checkpoint.lock", "checkpoint.saved", "checkpoint.bin" });
+    try fixture.expectOnlyFiles(std.testing.io, store.dir, &.{ "checkpoint.lock", "checkpoint.saved", "checkpoint.bin" });
     for (store.plain) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
     for (store.wire) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
 
-    try fixture.restoreCheckpoint(store.dir);
-    const unchanged = try store.dir.readFileAlloc(allocator, "checkpoint.bin", capacity + 48);
+    try fixture.restoreCheckpoint(std.testing.io, store.dir);
+    const unchanged = try store.dir.readFileAlloc(std.testing.io, "checkpoint.bin", allocator, .limited(capacity + 48));
     defer allocator.free(unchanged);
     try std.testing.expectEqualSlices(u8, original, unchanged);
     var restored = (try store.load(true, 100)).?;
@@ -394,5 +573,104 @@ test "OS replacement failure preserves the isolated checkpoint and removes the t
     restored = (try store.load(true, 100)).?;
     try std.testing.expectEqual(@as(i32, 11), restored.updates.?.pts);
     try std.testing.expect(restored.flow.uncertain);
-    try fixture.expectOnlyFiles(store.dir, &.{ "checkpoint.lock", "checkpoint.bin" });
+    try fixture.expectOnlyFiles(std.testing.io, store.dir, &.{ "checkpoint.lock", "checkpoint.bin" });
+}
+
+test "media checkpoints reopen with copied text and stable random IDs after buffer reuse" {
+    const fixture = @import("recovery.zig").MediaFixture;
+    const allocator = std.testing.allocator;
+    const path = try std.fmt.allocPrint(allocator, "out/recovery-tests/{x}", .{
+        try randomInt(u64, std.testing.io),
+    });
+    defer allocator.free(path);
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, path) catch {};
+    const credentials: zmt.auth.bot.Credentials = .{
+        .api_id = 42,
+        .api_hash = "abcdef0123456789abcdef0123456789",
+        .bot_token = "123:unit-test-token",
+    };
+    const store = try allocator.create(Store);
+    defer allocator.destroy(store);
+    var open = false;
+    defer if (open) store.deinit();
+    try store.init(std.testing.io, path, credentials);
+    open = true;
+
+    var current: Snapshot = .{
+        .flow = try Flow.init(true, 100, 200),
+        .updates = .{ .pts = 10, .qts = 0, .date = 1000, .seq = 2, .unread_count = 0 },
+    };
+    defer current.clear();
+    var storage: [2048]u8 = undefined;
+    const items = [_]fixture.Item{
+        .{ .id = 42, .kind = .photo },
+        .{ .id = 43, .kind = .document },
+        .{ .id = 44, .kind = .webpage },
+        .{ .id = 46, .kind = .geo },
+        .{ .id = 45, .kind = .vote, .qts = 1 },
+        .{ .id = 47, .kind = .contact },
+        .{ .id = 45, .kind = .text, .text = "persist only this text" },
+        .{ .id = 45, .kind = .reaction, .qts = 2 },
+        .{ .id = 48, .kind = .venue },
+        .{ .id = 49, .kind = .geo_live },
+        .{ .id = 50, .kind = .poll },
+        .{ .id = 45, .kind = .reactions, .qts = 3 },
+        .{ .id = 51, .kind = .dice },
+        .{ .id = 52, .kind = .unsupported },
+    };
+    const mixed = try zmt.api.updates.Updates.decode(
+        try fixture.envelope(&storage, &items, 11, 3),
+        .{},
+    );
+    try std.testing.expect(try current.ingest(std.testing.io, mixed));
+    const random_id = current.flow.queue[0].random_id;
+    @memset(&storage, 0xa5);
+    try store.save(&current);
+    current.clear();
+
+    store.deinit();
+    open = false;
+    try store.init(std.testing.io, path, credentials);
+    open = true;
+    var restored = (try store.load(true, 100)).?;
+    defer restored.clear();
+    try std.testing.expectEqual(@as(i32, 21), restored.updates.?.pts);
+    try std.testing.expectEqual(@as(i32, 3), restored.updates.?.qts);
+    try std.testing.expectEqual(@as(i32, 3), restored.updates.?.seq);
+    try std.testing.expectEqual(@as(i32, 1001), restored.updates.?.date);
+    try std.testing.expectEqual(@as(usize, 1), restored.flow.received);
+    try std.testing.expectEqual(@as(usize, 1), restored.flow.seen_len);
+    try std.testing.expectEqual(@as(i32, 45), restored.flow.seen[0]);
+    try std.testing.expectEqual(@as(usize, 1), restored.flow.len);
+    try std.testing.expectEqual(@as(i64, random_id), restored.flow.queue[0].random_id);
+    try std.testing.expectEqualStrings(
+        "persist only this text",
+        (try restored.flow.next()).?.message,
+    );
+
+    const replay = try zmt.api.updates.Updates.decode(
+        try fixture.envelope(&storage, &items, 11, 3),
+        .{},
+    );
+    try std.testing.expect(try restored.ingest(std.Io.failing, replay));
+    const final = try zmt.api.update_sync.Difference.decode(
+        try fixture.differenceQts(&storage, &items, false, 23, 8, 5),
+        .{},
+    );
+    try std.testing.expect(try restored.difference(std.Io.failing, final));
+    @memset(&storage, 0);
+    try store.save(&restored);
+    restored.clear();
+    restored = (try store.load(true, 100)).?;
+    try std.testing.expectEqual(@as(i32, 23), restored.updates.?.pts);
+    try std.testing.expectEqual(@as(i32, 8), restored.updates.?.qts);
+    try std.testing.expectEqual(@as(i32, 5), restored.updates.?.seq);
+    try std.testing.expectEqual(@as(usize, 1), restored.flow.received);
+    try std.testing.expectEqual(@as(usize, 1), restored.flow.seen_len);
+    try std.testing.expectEqual(@as(usize, 1), restored.flow.len);
+    try std.testing.expectEqual(random_id, restored.flow.queue[0].random_id);
+    try std.testing.expectEqualStrings(
+        "persist only this text",
+        (try restored.flow.next()).?.message,
+    );
 }

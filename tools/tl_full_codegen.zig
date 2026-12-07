@@ -3,7 +3,7 @@ const schema = @import("tl_schema.zig");
 
 /// Indented source builder. Failures are reported once, at `finish`.
 const Emitter = struct {
-    buffer: std.ArrayList(u8),
+    buffer: std.array_list.Managed(u8),
     failed: bool = false,
     level: usize = 0,
 
@@ -27,7 +27,7 @@ const Emitter = struct {
     }
 
     fn print(self: *Emitter, comptime format: []const u8, args: anytype) void {
-        self.buffer.writer().print(format, args) catch {
+        self.buffer.print(format, args) catch {
             self.failed = true;
         };
     }
@@ -67,7 +67,10 @@ const Cycles = struct {
     index: std.StringHashMap(usize),
     reaches: []std.DynamicBitSet,
 
-    fn init(allocator: std.mem.Allocator, groups: *std.StringArrayHashMap(std.ArrayList(schema.Declaration))) !Cycles {
+    fn init(
+        allocator: std.mem.Allocator,
+        groups: *std.array_hash_map.String(std.array_list.Managed(schema.Declaration)),
+    ) !Cycles {
         const names = groups.keys();
         var index = std.StringHashMap(usize).init(allocator);
         for (names, 0..) |key, position| try index.put(key, position);
@@ -110,7 +113,7 @@ const Cycles = struct {
     }
 };
 fn pascal(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
-    var result = std.ArrayList(u8).init(allocator);
+    var result = std.array_list.Managed(u8).init(allocator);
     var upper = true;
     for (text) |byte| {
         if (byte == '.' or byte == '_') {
@@ -401,7 +404,7 @@ fn emitGroup(allocator: std.mem.Allocator, emitter: *Emitter, key: []const u8, g
 }
 
 pub fn emit(allocator: std.mem.Allocator, writer: anytype, api: []const u8, pfs: []const u8) !void {
-    var groups = std.StringArrayHashMap(std.ArrayList(schema.Declaration)).init(allocator);
+    var groups = std.array_hash_map.String(std.array_list.Managed(schema.Declaration)){};
     var seen = std.StringHashMap(u32).init(allocator);
     for ([_][]const u8{ api, pfs }) |source| {
         for (try schema.parse(allocator, source)) |declaration| {
@@ -412,8 +415,8 @@ pub fn emit(allocator: std.mem.Allocator, writer: anytype, api: []const u8, pfs:
             }
             entry.value_ptr.* = declaration.id;
             const key = if (declaration.section == .types) declaration.result else declaration.name;
-            const group = try groups.getOrPut(key);
-            if (!group.found_existing) group.value_ptr.* = std.ArrayList(schema.Declaration).init(allocator);
+            const group = try groups.getOrPut(allocator, key);
+            if (!group.found_existing) group.value_ptr.* = std.array_list.Managed(schema.Declaration).init(allocator);
             try group.value_ptr.append(declaration);
         }
     }
@@ -441,10 +444,10 @@ pub fn emit(allocator: std.mem.Allocator, writer: anytype, api: []const u8, pfs:
     emitter.close(";");
 
     // Drop indentation trailing headings so the generated file has no whitespace-only lines.
-    var clean = std.ArrayList(u8).init(allocator);
+    var clean = std.array_list.Managed(u8).init(allocator);
     var lines = std.mem.splitScalar(u8, emitter.buffer.items, '\n');
     while (lines.next()) |line| {
-        try clean.appendSlice(std.mem.trimRight(u8, line, " \t"));
+        try clean.appendSlice(std.mem.trimEnd(u8, line, " \t"));
         if (lines.peek() != null) try clean.append('\n');
     }
     if (emitter.failed) return error.OutOfMemory;
@@ -462,10 +465,10 @@ test "recursive edges are indirect while acyclic objects and vectors remain cons
         "box#03 leaf:Leaf children:Vector<Node> = Box;\n" ++
         "pair#04 other:Other = Pair;\n" ++
         "other#05 pair:Pair = Other;\n";
-    var groups = std.StringArrayHashMap(std.ArrayList(schema.Declaration)).init(allocator);
+    var groups = std.array_hash_map.String(std.array_list.Managed(schema.Declaration)){};
     for (try schema.parse(allocator, source)) |declaration| {
-        const group = try groups.getOrPut(declaration.result);
-        if (!group.found_existing) group.value_ptr.* = std.ArrayList(schema.Declaration).init(allocator);
+        const group = try groups.getOrPut(allocator, declaration.result);
+        if (!group.found_existing) group.value_ptr.* = std.array_list.Managed(schema.Declaration).init(allocator);
         try group.value_ptr.append(declaration);
     }
     const cycles = try Cycles.init(allocator, &groups);

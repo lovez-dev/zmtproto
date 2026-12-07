@@ -11,7 +11,14 @@ const server_time: i32 = 1_700_000_000;
 const server_secret: [256]u8 = @splat(0x42);
 
 fn exchangePq(client: *handshake.Handshake) ![32]u8 {
-    const first = try client.start(2);
+    return exchangePqMode(client, null);
+}
+
+fn exchangePqMode(client: *handshake.Handshake, expires_in: ?u32) ![32]u8 {
+    const first = if (expires_in) |seconds|
+        try client.startTemporary(testing.io, 2, seconds)
+    else
+        try client.start(testing.io, 2);
     const request = (try tl.decode(first.bytes(), &.{}, .{})).req_pq_multi;
     const fingerprint = try rsa_key.fingerprint();
     var body: [64]u8 = undefined;
@@ -21,7 +28,7 @@ fn exchangePq(client: *handshake.Handshake) ![32]u8 {
         .pq = &.{15},
         .server_public_key_fingerprints = &.{ fingerprint ^ 1, fingerprint },
     } }, &body);
-    const step = try client.receive(response, &.{rsa_key});
+    const step = try client.receive(std.testing.io, response, &.{rsa_key});
     const dh = (try tl.decode(step.send.bytes(), &.{}, .{})).req_dh_params;
     try testing.expectEqual(request.nonce, dh.nonce);
     try testing.expectEqual(server_nonce, dh.server_nonce);
@@ -42,16 +49,62 @@ fn exchangePq(client: *handshake.Handshake) ![32]u8 {
     try testing.expectEqualSlices(u8, &crypto.hash.sha256(&.{ &temp_key, padded }), plain[192..]);
     const parsed = try tl.decodePrefix(padded, &.{}, .{ .bytes = 8 });
     try testing.expect(parsed.consumed <= 144);
-    const inner = parsed.object.pq_inner_data_dc;
-    try testing.expectEqual(request.nonce, inner.nonce);
-    try testing.expectEqual(server_nonce, inner.server_nonce);
-    try testing.expectEqualSlices(u8, &.{15}, inner.pq);
-    try testing.expectEqualSlices(u8, dh.p, inner.p);
-    try testing.expectEqualSlices(u8, dh.q, inner.q);
-    try testing.expectEqual(@as(i32, 2), inner.dc);
+    const nonce = if (expires_in) |seconds| blk: {
+        const inner = parsed.object.pq_inner_data_temp_dc;
+        try testing.expectEqual(@as(i32, @intCast(seconds)), inner.expires_in);
+        // Independent little-endian wire reference; no production TL encoder.
+        var expected: [88]u8 = @splat(0);
+        expected[0..16].* = .{ 0x88, 0xdf, 0xfd, 0x56, 1, 15, 0, 0, 1, 3, 0, 0, 1, 5, 0, 0 };
+        std.mem.writeInt(u128, expected[16..32], request.nonce, .little);
+        std.mem.writeInt(u128, expected[32..48], server_nonce, .little);
+        std.mem.writeInt(u256, expected[48..80], inner.new_nonce, .little);
+        std.mem.writeInt(i32, expected[80..84], 2, .little);
+        std.mem.writeInt(u32, expected[84..88], seconds, .little);
+        try testing.expectEqualSlices(u8, &expected, padded[0..parsed.consumed]);
+        break :blk inner.new_nonce;
+    } else blk: {
+        const inner = parsed.object.pq_inner_data_dc;
+        try testing.expectEqual(request.nonce, inner.nonce);
+        try testing.expectEqual(server_nonce, inner.server_nonce);
+        try testing.expectEqualSlices(u8, &.{15}, inner.pq);
+        try testing.expectEqualSlices(u8, dh.p, inner.p);
+        try testing.expectEqualSlices(u8, dh.q, inner.q);
+        try testing.expectEqual(@as(i32, 2), inner.dc);
+        break :blk inner.new_nonce;
+    };
     var new_nonce: [32]u8 = undefined;
-    std.mem.writeInt(u256, &new_nonce, inner.new_nonce, .little);
+    std.mem.writeInt(u256, &new_nonce, nonce, .little);
     return new_nonce;
+}
+
+test "temporary DH handshake emits the exact temp DC layout and agrees with the peer" {
+    var client: handshake.Handshake = .{};
+    defer client.clear();
+    const new_nonce = try exchangePqMode(&client, 600);
+    const request = try serverAnswer(&client, new_nonce, .valid);
+    var peer_key = try derivePeerKey(&client, new_nonce, &request.send, 0);
+    defer std.crypto.secureZero(u8, &peer_key);
+    var completed = try finish(&client, new_nonce, &peer_key, .ok, false);
+    defer completed.authorized.clear();
+    try testing.expectEqualSlices(u8, &peer_key, &completed.authorized.bytes);
+    try testing.expectEqual(server_time, completed.authorized.server_time);
+    try testing.expectEqual(@as(i32, 2), completed.authorized.dc);
+    try testing.expectEqual(@as(?i32, null), client.expires_in);
+    try expectCleared(&client);
+}
+
+test "temporary handshake validates expiry and preserves active attempts" {
+    var client: handshake.Handshake = .{};
+    defer client.clear();
+    try testing.expectError(error.InvalidExpiry, client.startTemporary(testing.io, 2, 0));
+    try testing.expectError(error.InvalidExpiry, client.startTemporary(testing.io, 2, 0x80000000));
+    try testing.expectError(error.InvalidDc, client.startTemporary(testing.io, 0, 600));
+    try testing.expectError(error.EntropyUnavailable, client.startTemporary(std.Io.failing, 2, 600));
+    try expectCleared(&client);
+    _ = try client.startTemporary(testing.io, -10002, 600);
+    try testing.expectError(error.InvalidState, client.startTemporary(testing.io, 2, 600));
+    try testing.expectEqual(@as(i32, -10002), client.dc);
+    try testing.expectEqual(@as(?i32, 600), client.expires_in);
 }
 
 fn serverMaterial(new_nonce: [32]u8) crypto.kdf.KeyIv {
@@ -87,7 +140,7 @@ fn serverAnswer(client: *handshake.Handshake, new_nonce: [32]u8, kind: ServerAns
         .server_nonce = server_nonce,
         .encrypted_answer = ciphertext[0..length],
     } }, &body);
-    return client.receive(response, &.{});
+    return client.receive(std.testing.io, response, &.{});
 }
 
 fn derivePeerKey(client: *const handshake.Handshake, new_nonce: [32]u8, packet: *const handshake.Packet, retry_id: u64) ![256]u8 {
@@ -119,13 +172,32 @@ fn finish(client: *handshake.Handshake, new_nonce: [32]u8, peer_key: *const [256
         .fail => .{ .dh_gen_fail = .{ .nonce = client.nonce, .server_nonce = server_nonce, .new_nonce_hash3 = wire_hash } },
     };
     var body: [52]u8 = undefined;
-    return client.receive(try tl.encode(reply, &body), &.{});
+    return client.receive(std.testing.io, try tl.encode(reply, &body), &.{});
 }
 
 fn expectCleared(client: *const handshake.Handshake) !void {
     try testing.expect(client.phase == .idle);
     try testing.expectEqualSlices(u8, &@as([256]u8, @splat(0)), &client.candidate);
     try testing.expectEqualSlices(u8, &@as([32]u8, @splat(0)), &client.new_nonce);
+}
+
+test "handshake entropy failures clear the attempt" {
+    var client: handshake.Handshake = .{ .candidate = @splat(0x55), .new_nonce = @splat(0x66) };
+    defer client.clear();
+    try testing.expectError(error.EntropyUnavailable, client.start(std.Io.failing, 2));
+    try expectCleared(&client);
+
+    _ = try client.start(testing.io, 2);
+    const fingerprint = try rsa_key.fingerprint();
+    var body: [64]u8 = undefined;
+    const response = try tl.encode(.{ .res_pq = .{
+        .nonce = client.nonce,
+        .server_nonce = server_nonce,
+        .pq = &.{15},
+        .server_public_key_fingerprints = &.{fingerprint},
+    } }, &body);
+    try testing.expectError(error.EntropyUnavailable, client.receive(std.Io.failing, response, &.{rsa_key}));
+    try expectCleared(&client);
 }
 
 test "local MTProto DH exchange handles retry and returns the agreed permanent key" {
@@ -155,14 +227,14 @@ test "local MTProto DH exchange handles retry and returns the agreed permanent k
 test "handshake rejects untrusted keys and out-of-order objects" {
     var client: handshake.Handshake = .{};
     defer client.clear();
-    const nonce = (try tl.decode((try client.start(2)).bytes(), &.{}, .{})).req_pq_multi.nonce;
+    const nonce = (try tl.decode((try client.start(std.testing.io, 2)).bytes(), &.{}, .{})).req_pq_multi.nonce;
     var body: [64]u8 = undefined;
     const pq = try tl.encode(.{ .res_pq = .{ .nonce = nonce, .server_nonce = server_nonce, .pq = &.{15}, .server_public_key_fingerprints = &.{0} } }, &body);
-    try testing.expectError(error.UntrustedServerKey, client.receive(pq, &.{rsa_key}));
+    try testing.expectError(error.UntrustedServerKey, client.receive(std.testing.io, pq, &.{rsa_key}));
     try expectCleared(&client);
-    _ = try client.start(2);
+    _ = try client.start(std.testing.io, 2);
     const wrong = try tl.encode(.{ .dh_gen_fail = .{ .nonce = nonce, .server_nonce = server_nonce, .new_nonce_hash3 = 0 } }, &body);
-    try testing.expectError(error.UnexpectedConstructor, client.receive(wrong, &.{rsa_key}));
+    try testing.expectError(error.UnexpectedConstructor, client.receive(std.testing.io, wrong, &.{rsa_key}));
     try expectCleared(&client);
 }
 

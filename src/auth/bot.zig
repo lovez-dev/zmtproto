@@ -10,7 +10,7 @@ pub const Credentials = struct {
     api_hash: []const u8,
     bot_token: []const u8,
 
-    pub fn fromEnvironment(env: *const std.process.EnvMap) !Credentials {
+    pub fn fromEnvironment(env: *const std.process.Environ.Map) !Credentials {
         const id = env.get("ZMTPROTO_API_ID") orelse return error.MissingApiId;
         const api_id = std.fmt.parseInt(i32, id, 10) catch return error.InvalidApiId;
         if (api_id <= 0) return error.InvalidApiId;

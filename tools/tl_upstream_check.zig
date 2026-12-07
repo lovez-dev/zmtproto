@@ -27,12 +27,12 @@ const Named = struct { name: []const u8, file: []const u8 };
 
 const Report = struct {
     allocator: std.mem.Allocator,
-    conflicts: std.ArrayList(Conflict),
-    consensus: std.ArrayList(Row),
-    vanished: std.ArrayList(Named),
-    expected: std.ArrayList(Named),
-    skew: std.ArrayList(Row),
-    partial: std.ArrayList(Row),
+    conflicts: std.array_list.Managed(Conflict),
+    consensus: std.array_list.Managed(Row),
+    vanished: std.array_list.Managed(Named),
+    expected: std.array_list.Managed(Named),
+    skew: std.array_list.Managed(Row),
+    partial: std.array_list.Managed(Row),
 
     fn init(allocator: std.mem.Allocator) Report {
         return .{
@@ -47,7 +47,7 @@ const Report = struct {
     }
 
     fn deinit(self: *Report) void {
-        for ([_]*std.ArrayList(Row){ &self.consensus, &self.skew, &self.partial }) |list| {
+        for ([_]*std.array_list.Managed(Row){ &self.consensus, &self.skew, &self.partial }) |list| {
             for (list.items) |row| self.allocator.free(row.cells);
             list.deinit();
         }
@@ -127,7 +127,7 @@ fn findNumber(text: []const u8, key: []const u8) ?u32 {
 
 fn insertPin(
     pins: *std.StringHashMap(Pin),
-    conflicts: *std.ArrayList(Conflict),
+    conflicts: *std.array_list.Managed(Conflict),
     name: []const u8,
     hash: []const u8,
     file: []const u8,
@@ -155,7 +155,7 @@ fn classify(allocator: std.mem.Allocator, pins: *const std.StringHashMap(Pin), c
     var report = Report.init(allocator);
     errdefer report.deinit();
 
-    var names = std.ArrayList([]const u8).init(allocator);
+    var names = std.array_list.Managed([]const u8).init(allocator);
     defer names.deinit();
     var pin_it = pins.iterator();
     while (pin_it.next()) |entry| try names.append(entry.key_ptr.*);
@@ -163,7 +163,7 @@ fn classify(allocator: std.mem.Allocator, pins: *const std.StringHashMap(Pin), c
 
     for (names.items) |name| {
         const pin = pins.get(name).?;
-        var cells = std.ArrayList(?[]const u8).init(allocator);
+        var cells = std.array_list.Managed(?[]const u8).init(allocator);
         defer cells.deinit();
         var containing: usize = 0;
         var changed: usize = 0;
@@ -234,9 +234,9 @@ fn writeNamedList(writer: anytype, rows: []const Named) !void {
 }
 
 fn render(allocator: std.mem.Allocator, report: *const Report, candidates: []const Candidate, pin_count: usize) ![]u8 {
-    var out = std.ArrayList(u8).init(allocator);
+    var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
-    const writer = out.writer();
+    const writer = &out.writer;
 
     try writer.writeAll("## Upstream TL source check\n\n");
     if (report.failed()) {
@@ -306,25 +306,22 @@ fn render(allocator: std.mem.Allocator, report: *const Report, candidates: []con
     return out.toOwnedSlice();
 }
 
-fn appendSummary(allocator: std.mem.Allocator, markdown: []const u8) !void {
-    const path = std.process.getEnvVarOwned(allocator, "GITHUB_STEP_SUMMARY") catch |err| {
-        if (err == error.OutOfMemory) return err;
-        return;
-    };
-    defer allocator.free(path);
-    var file = try std.fs.cwd().openFile(path, .{ .mode = .write_only });
-    defer file.close();
-    try file.seekFromEnd(0);
-    try file.writeAll(markdown);
+fn appendSummary(io: std.Io, environ: *const std.process.Environ.Map, markdown: []const u8) !void {
+    const path = environ.get("GITHUB_STEP_SUMMARY") orelse return;
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .write_only });
+    defer file.close(io);
+    const size = (try file.stat(io)).size;
+    try file.writePositionalAll(io, markdown, size);
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
     const allocator = std.heap.page_allocator;
-    var args = try std.process.argsWithAllocator(allocator);
+    var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, allocator);
     defer args.deinit();
     _ = args.next();
 
-    var paths = std.ArrayList([]const u8).init(allocator);
+    var paths = std.array_list.Managed([]const u8).init(allocator);
     defer paths.deinit();
     while (args.next()) |arg| try paths.append(arg);
     if (paths.items.len == 0) {
@@ -333,19 +330,19 @@ pub fn main() !void {
     }
 
     // Keep every read buffer alive: pins and declaration maps borrow from it.
-    var owned = std.ArrayList([]u8).init(allocator);
+    var owned = std.array_list.Managed([]u8).init(allocator);
     defer {
         for (owned.items) |text| allocator.free(text);
         owned.deinit();
     }
 
     var fallback_layer: ?u32 = null;
-    var tl_paths = std.ArrayList([]const u8).init(allocator);
+    var tl_paths = std.array_list.Managed([]const u8).init(allocator);
     defer tl_paths.deinit();
-    var tl_texts = std.ArrayList([]const u8).init(allocator);
+    var tl_texts = std.array_list.Managed([]const u8).init(allocator);
     defer tl_texts.deinit();
     for (paths.items) |path| {
-        const text = std.fs.cwd().readFileAlloc(allocator, path, max_bytes) catch |err| {
+        const text = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(max_bytes)) catch |err| {
             std.debug.print("cannot read {s}: {s}\n", .{ path, @errorName(err) });
             std.process.exit(2);
         };
@@ -362,7 +359,7 @@ pub fn main() !void {
         std.process.exit(2);
     }
 
-    var candidates = std.ArrayList(Candidate).init(allocator);
+    var candidates = std.array_list.Managed(Candidate).init(allocator);
     defer {
         for (candidates.items) |*candidate| candidate.decls.deinit();
         candidates.deinit();
@@ -387,18 +384,18 @@ pub fn main() !void {
 
     var pins = std.StringHashMap(Pin).init(allocator);
     defer pins.deinit();
-    var conflicts = std.ArrayList(Conflict).init(allocator);
+    var conflicts = std.array_list.Managed(Conflict).init(allocator);
     defer conflicts.deinit();
-    var schema_dir_handle = std.fs.cwd().openDir(schema_dir, .{ .iterate = true }) catch |err| {
+    var schema_dir_handle = std.Io.Dir.cwd().openDir(io, schema_dir, .{ .iterate = true }) catch |err| {
         std.debug.print("cannot open {s}/: {s}\n", .{ schema_dir, @errorName(err) });
         std.process.exit(2);
     };
-    defer schema_dir_handle.close();
-    var file_names = std.ArrayList([]const u8).init(allocator);
+    defer schema_dir_handle.close(io);
+    var file_names = std.array_list.Managed([]const u8).init(allocator);
     defer file_names.deinit();
     {
         var it = schema_dir_handle.iterate();
-        while (try it.next()) |entry| {
+        while (try it.next(io)) |entry| {
             if (!std.mem.endsWith(u8, entry.name, ".tl")) continue;
             const name = try allocator.dupe(u8, entry.name);
             try owned.append(name);
@@ -407,7 +404,7 @@ pub fn main() !void {
     }
     std.mem.sort([]const u8, file_names.items, {}, lessThanStrings);
     for (file_names.items) |file_name| {
-        const text = schema_dir_handle.readFileAlloc(allocator, file_name, max_bytes) catch |err| {
+        const text = schema_dir_handle.readFileAlloc(io, file_name, allocator, .limited(max_bytes)) catch |err| {
             std.debug.print("cannot read {s}/{s}: {s}\n", .{ schema_dir, file_name, @errorName(err) });
             std.process.exit(2);
         };
@@ -447,7 +444,7 @@ pub fn main() !void {
     };
     defer allocator.free(markdown);
     std.debug.print("{s}", .{markdown});
-    appendSummary(allocator, markdown) catch |err| {
+    appendSummary(io, init.environ_map, markdown) catch |err| {
         std.debug.print("cannot append GITHUB_STEP_SUMMARY: {s}\n", .{@errorName(err)});
         std.process.exit(2);
     };
@@ -482,7 +479,7 @@ test "insertPin records a hash conflict across schema files" {
     const allocator = std.testing.allocator;
     var pins = std.StringHashMap(Pin).init(allocator);
     defer pins.deinit();
-    var conflicts = std.ArrayList(Conflict).init(allocator);
+    var conflicts = std.array_list.Managed(Conflict).init(allocator);
     defer conflicts.deinit();
     try insertPin(&pins, &conflicts, "widget#1", "aaaaaaaa", "schema/a.tl");
     try insertPin(&pins, &conflicts, "widget#1", "aaaaaaaa", "schema/b.tl");

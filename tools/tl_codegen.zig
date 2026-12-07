@@ -22,60 +22,81 @@ const header =
     \\
 ;
 
-fn generate(allocator: Allocator) ![]u8 {
+fn generate(allocator: Allocator, io: std.Io) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
-    var out = std.ArrayList(u8).init(scratch);
+    var out: std.Io.Writer.Allocating = .init(scratch);
     defer out.deinit();
-    try out.writer().writeAll(header);
-    const cwd = std.fs.cwd();
-    const full_schema = try cwd.readFileAlloc(scratch, "schema/api.tl", 1024 * 1024);
-    const pfs_schema = try cwd.readFileAlloc(scratch, "schema/pfs.tl", max_schema_bytes);
-    try @import("tl_schema.zig").emitCatalog(scratch, out.writer(), full_schema, pfs_schema);
-    try @import("tl_full_codegen.zig").emit(scratch, out.writer(), full_schema, pfs_schema);
-    const source = try scratch.dupeZ(u8, out.items);
-    var tree = try std.zig.Ast.parse(scratch, source, .zig);
+    try out.writer.writeAll(header);
+    const cwd = std.Io.Dir.cwd();
+    const full_schema = try cwd.readFileAlloc(io, "schema/api.tl", scratch, .limited(1024 * 1024));
+    const pfs_schema = try cwd.readFileAlloc(
+        io,
+        "schema/pfs.tl",
+        scratch,
+        .limited(max_schema_bytes),
+    );
+    try @import("tl_schema.zig").emitCatalog(scratch, &out.writer, full_schema, pfs_schema);
+    try @import("tl_full_codegen.zig").emit(scratch, &out.writer, full_schema, pfs_schema);
+    const source = try scratch.dupeSentinel(u8, out.written(), 0);
+    var tree = try std.zig.Ast.parse(scratch, source, .{ .mode = .zig });
     defer tree.deinit(scratch);
     if (tree.errors.len != 0) return error.InvalidGeneratedSource;
-    return tree.render(allocator);
+    return tree.renderAlloc(allocator);
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
     const allocator = std.heap.page_allocator;
-    var args = try std.process.argsWithAllocator(allocator);
+    var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, allocator);
     defer args.deinit();
     _ = args.next();
     const mode_or_path = args.next() orelse return usage();
     if (args.next() != null) return usage();
-    const cwd = std.fs.cwd();
-    const output = try generate(allocator);
+    const cwd = std.Io.Dir.cwd();
+    const output = try generate(allocator, io);
     defer allocator.free(output);
     if (std.mem.eql(u8, mode_or_path, "--check")) {
-        const actual = cwd.readFileAlloc(allocator, "src/api/generated.zig", 8 * 1024 * 1024) catch return error.GeneratedFileMissing;
+        const actual = cwd.readFileAlloc(
+            io,
+            "src/api/generated.zig",
+            allocator,
+            .limited(8 * 1024 * 1024),
+        ) catch return error.GeneratedFileMissing;
         defer allocator.free(actual);
         if (!std.mem.eql(u8, output, actual)) return error.GeneratedFileOutOfDate;
         return;
     }
-    try cwd.writeFile(.{ .sub_path = mode_or_path, .data = output });
+    try cwd.writeFile(io, .{ .sub_path = mode_or_path, .data = output });
 }
 fn usage() error{InvalidArguments} {
     return error.InvalidArguments;
 }
 
 test "schema generation is deterministic and matches committed output" {
-    const actual = try generate(std.testing.allocator);
+    const actual = try generate(std.testing.allocator, std.testing.io);
     defer std.testing.allocator.free(actual);
-    const expected = try std.fs.cwd().readFileAlloc(std.testing.allocator, "src/api/generated.zig", 8 * 1024 * 1024);
+    const expected = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        "src/api/generated.zig",
+        std.testing.allocator,
+        .limited(8 * 1024 * 1024),
+    );
     defer std.testing.allocator.free(expected);
     try std.testing.expectEqualSlices(u8, expected, actual);
-    const repeated = try generate(std.testing.allocator);
+    const repeated = try generate(std.testing.allocator, std.testing.io);
     defer std.testing.allocator.free(repeated);
     try std.testing.expectEqualSlices(u8, actual, repeated);
 }
 
 test "handwritten text and service update codecs use the pinned schema declarations" {
-    const schema = try std.fs.cwd().readFileAlloc(std.testing.allocator, "schema/message_updates.tl", max_schema_bytes);
+    const schema = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        "schema/message_updates.tl",
+        std.testing.allocator,
+        .limited(max_schema_bytes),
+    );
     defer std.testing.allocator.free(schema);
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(schema, &digest, .{});
@@ -83,7 +104,12 @@ test "handwritten text and service update codecs use the pinned schema declarati
 }
 
 test "PFS codecs retain their exact upstream declarations" {
-    const schema = try std.fs.cwd().readFileAlloc(std.testing.allocator, "schema/pfs.tl", max_schema_bytes);
+    const schema = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        "schema/pfs.tl",
+        std.testing.allocator,
+        .limited(max_schema_bytes),
+    );
     defer std.testing.allocator.free(schema);
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(schema, &digest, .{});
@@ -91,7 +117,12 @@ test "PFS codecs retain their exact upstream declarations" {
 }
 
 test "multi-DC codecs retain their exact upstream declarations" {
-    const schema = try std.fs.cwd().readFileAlloc(std.testing.allocator, "schema/dc_migration.tl", max_schema_bytes);
+    const schema = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        "schema/dc_migration.tl",
+        std.testing.allocator,
+        .limited(max_schema_bytes),
+    );
     defer std.testing.allocator.free(schema);
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(schema, &digest, .{});
@@ -99,7 +130,12 @@ test "multi-DC codecs retain their exact upstream declarations" {
 }
 
 test "file upload codecs retain their exact upstream declarations" {
-    const schema = try std.fs.cwd().readFileAlloc(std.testing.allocator, "schema/file_upload.tl", max_schema_bytes);
+    const schema = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        "schema/file_upload.tl",
+        std.testing.allocator,
+        .limited(max_schema_bytes),
+    );
     defer std.testing.allocator.free(schema);
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(schema, &digest, .{});
@@ -107,7 +143,12 @@ test "file upload codecs retain their exact upstream declarations" {
 }
 
 test "channel difference codecs retain their exact upstream declarations" {
-    const schema = try std.fs.cwd().readFileAlloc(std.testing.allocator, "schema/channel_sync.tl", max_schema_bytes);
+    const schema = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        "schema/channel_sync.tl",
+        std.testing.allocator,
+        .limited(max_schema_bytes),
+    );
     defer std.testing.allocator.free(schema);
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(schema, &digest, .{});
@@ -115,7 +156,12 @@ test "channel difference codecs retain their exact upstream declarations" {
 }
 
 test "difference codecs retain their exact upstream declarations" {
-    const schema = try std.fs.cwd().readFileAlloc(std.testing.allocator, "schema/update_sync.tl", max_schema_bytes);
+    const schema = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        "schema/update_sync.tl",
+        std.testing.allocator,
+        .limited(max_schema_bytes),
+    );
     defer std.testing.allocator.free(schema);
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(schema, &digest, .{});

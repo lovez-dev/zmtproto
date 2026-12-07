@@ -81,7 +81,7 @@ fn decodeObject(body: []const u8, limits: Limits, inner: bool, validate_children
     if (body.len < 4 or body.len % 4 != 0) return error.InvalidBodyLength;
     if (body.len > limits.max_body_bytes) return error.LengthLimit;
     var r: tl.Reader = .{ .input = body };
-    const tag = std.meta.intToEnum(Constructor, try r.readInt(u32)) catch return error.UnsupportedConstructor;
+    const tag = std.enums.fromInt(Constructor, try r.readInt(u32)) orelse return error.UnsupportedConstructor;
     const result: Message = switch (tag) {
         .ping => .{ .ping = try r.readInt(u64) },
         .pong => .{ .pong = .{ .msg_id = try r.readInt(u64), .ping_id = try r.readInt(u64) } },
@@ -162,7 +162,7 @@ pub fn encode(message: Message, output: []u8, limits: Limits) Error![]const u8 {
     if (length > limits.max_body_bytes) return error.LengthLimit;
     if (output.len < length) return error.NoSpace;
     var w: tl.Writer = .{ .output = output[0..length] };
-    try w.writeInt(u32, @intFromEnum(std.meta.activeTag(message)));
+    try w.writeInt(u32, @backingInt(std.meta.activeTag(message)));
     switch (message) {
         .ping => |id| try w.writeInt(u64, id),
         .pong => |p| {
@@ -210,7 +210,7 @@ pub fn encodeAck(ids: []const u64, output: []u8, limits: Limits) Error![]const u
     if (length > limits.max_body_bytes) return error.LengthLimit;
     if (output.len < length) return error.NoSpace;
     var w: tl.Writer = .{ .output = output[0..length] };
-    try w.writeInt(u32, @intFromEnum(Constructor.msgs_ack));
+    try w.writeInt(u32, @backingInt(Constructor.msgs_ack));
     try w.writeInt(u32, tl.vector_constructor);
     try w.writeInt(i32, @intCast(ids.len));
     for (ids) |id| try w.writeInt(u64, id);

@@ -3,17 +3,17 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-pub fn blockReplacement(dir: std.fs.Dir) !void {
+pub fn blockReplacement(io: std.Io, dir: std.Io.Dir) !void {
     // Keep the old checkpoint separately: a file cannot replace this directory.
-    try dir.rename("checkpoint.bin", "checkpoint.saved");
-    try dir.makeDir("checkpoint.bin");
-    try dir.writeFile(.{ .sub_path = "checkpoint.bin/blocker", .data = "replacement must fail" });
+    try dir.rename("checkpoint.bin", dir, "checkpoint.saved", io);
+    try dir.createDir(io, "checkpoint.bin", .default_dir);
+    try dir.writeFile(io, .{ .sub_path = "checkpoint.bin/blocker", .data = "replacement must fail" });
 }
 
-pub fn restoreCheckpoint(dir: std.fs.Dir) !void {
-    try dir.deleteFile("checkpoint.bin/blocker");
-    try dir.deleteDir("checkpoint.bin");
-    try dir.rename("checkpoint.saved", "checkpoint.bin");
+pub fn restoreCheckpoint(io: std.Io, dir: std.Io.Dir) !void {
+    try dir.deleteFile(io, "checkpoint.bin/blocker");
+    try dir.deleteDir(io, "checkpoint.bin");
+    try dir.rename("checkpoint.saved", dir, "checkpoint.bin", io);
 }
 
 pub fn expectReplacementError(err: anyerror) !void {
@@ -26,12 +26,12 @@ pub fn expectReplacementError(err: anyerror) !void {
     std.debug.print("(OS replacement error: {s}) ", .{@errorName(err)});
 }
 
-pub fn expectOnlyFiles(dir: std.fs.Dir, expected: []const []const u8) !void {
-    var iterable = try dir.openDir(".", .{ .iterate = true });
-    defer iterable.close();
+pub fn expectOnlyFiles(io: std.Io, dir: std.Io.Dir, expected: []const []const u8) !void {
+    var iterable = try dir.openDir(io, ".", .{ .iterate = true });
+    defer iterable.close(io);
     var iterator = iterable.iterate();
     var count: usize = 0;
-    while (try iterator.next()) |entry| {
+    while (try iterator.next(io)) |entry| {
         var found = false;
         for (expected) |name| {
             if (std.mem.eql(u8, entry.name, name)) found = true;

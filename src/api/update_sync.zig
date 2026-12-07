@@ -1,4 +1,4 @@
-//! Global private-message update sequencing and bounded difference codecs.
+//! Global update sequencing and bounded difference codecs.
 
 const std = @import("std");
 const tl = @import("../tl/root.zig");
@@ -16,19 +16,54 @@ pub fn validate(state: State) Error!void {
 pub const GetDifference = struct {
     state: State,
     pts_limit: i32 = 8,
+    qts_limit: i32 = 8,
 
     pub fn encode(self: GetDifference, writer: *tl.Writer) response.Error!void {
         validate(self.state) catch return error.InvalidLength;
-        if (self.pts_limit <= 0 or self.pts_limit > 1024) return error.LengthLimit;
+        if (self.pts_limit <= 0 or self.pts_limit > 1024 or
+            self.qts_limit <= 0 or self.qts_limit > 1024) return error.LengthLimit;
+        var next = writer.*;
         try (api.full.UpdatesGetDifference{
-            .flags = 2,
+            .flags = 6,
             .pts = self.state.pts,
             .pts_limit = self.pts_limit,
             .date = self.state.date,
             .qts = self.state.qts,
-        }).encode(writer);
+            .qts_limit = self.qts_limit,
+        }).encode(&next);
+        writer.* = next;
     }
 };
+
+test "difference qts limits preserve writer position on invalid input and short output" {
+    var output: [64]u8 = undefined;
+    var writer: tl.Writer = .{ .output = &output, .position = 4 };
+    const state: State = .{ .pts = 10, .qts = 2, .date = 1000, .seq = 3, .unread_count = 0 };
+    for ([_]i32{ -1, 0, 1025 }) |limit| {
+        try std.testing.expectError(error.LengthLimit, (GetDifference{
+            .state = state,
+            .qts_limit = limit,
+        }).encode(&writer));
+        try std.testing.expectEqual(@as(usize, 4), writer.position);
+    }
+    for ([_]i32{ 1, 1024 }) |limit| {
+        writer.position = 4;
+        try (GetDifference{ .state = state, .qts_limit = limit }).encode(&writer);
+        const request = try api.full.UpdatesGetDifference.decode(output[4..writer.position], .{});
+        try std.testing.expectEqual(@as(?i32, limit), request.qts_limit);
+    }
+    var invalid = state;
+    invalid.qts = -1;
+    writer.position = 4;
+    try std.testing.expectError(
+        error.InvalidLength,
+        (GetDifference{ .state = invalid }).encode(&writer),
+    );
+    try std.testing.expectEqual(@as(usize, 4), writer.position);
+    writer = .{ .output = output[0..27], .position = 4 };
+    try std.testing.expectError(error.NoSpace, (GetDifference{ .state = state }).encode(&writer));
+    try std.testing.expectEqual(@as(usize, 4), writer.position);
+}
 
 const EncryptedMessage = struct {
     pub fn decodePrefix(_: *tl.Reader, _: response.Limits) response.Error!EncryptedMessage {
@@ -99,14 +134,22 @@ pub fn advancePts(state: *State, pts: i32, count: i32) Error!Decision {
     return .apply;
 }
 
+/// Advances only qts on a caller's candidate state. Each qts update counts as one;
+/// publish the candidate only after the entire envelope and its effects succeed.
+pub fn advanceQts(state: *State, qts: i32) Error!Decision {
+    if (state.qts < 0 or qts < 0) return error.InvalidUpdateState;
+    if (qts <= state.qts) return .duplicate;
+    const expected = std.math.add(i32, state.qts, 1) catch return error.InvalidUpdateState;
+    if (expected != qts) return .gap;
+    state.qts = qts;
+    return .apply;
+}
+
 pub fn advanceUpdate(state: *State, update: api.updates.Update) Error!Decision {
-    return switch (update) {
-        .new_message, .edit_message => |value| advancePts(state, value.pts, value.pts_count),
-        .delete_messages => |value| advancePts(state, value.pts, value.pts_count),
-        .read_history_inbox => |value| advancePts(state, value.pts, value.pts_count),
-        .read_history_outbox => |value| advancePts(state, value.pts, value.pts_count),
-        .read_messages_contents => |value| advancePts(state, value.pts, value.pts_count),
-        else => .apply,
+    return switch (try update.cursor()) {
+        .pts => |value| advancePts(state, value.pts, value.count),
+        .qts => |value| advanceQts(state, value),
+        .channel, .none => .apply,
     };
 }
 
@@ -129,7 +172,7 @@ pub fn beginEnvelope(state: State, value: api.updates.Updates) Error!Decision {
 pub fn finishEnvelope(state: *State, value: api.updates.Updates) void {
     switch (value) {
         .updates, .combined => |container| {
-            if (container.seq != 0) state.seq = container.seq;
+            if (container.seq != 0) state.seq = @max(state.seq, container.seq);
             state.date = @max(state.date, container.date);
         },
         .short_message, .short_chat_message => |short| state.date = @max(state.date, short.date),
@@ -137,6 +180,34 @@ pub fn finishEnvelope(state: *State, value: api.updates.Updates) void {
         .short => |short| state.date = @max(state.date, short.date),
         else => {},
     }
+}
+
+test "qts counts each event once and preserves other cursors on duplicates gaps and invalid input" {
+    var state: State = .{ .pts = 10, .qts = 0, .date = 1000, .seq = 3, .unread_count = 2 };
+    const initial = state;
+    try std.testing.expectEqual(Decision.duplicate, try advanceQts(&state, 0));
+    try std.testing.expectEqual(Decision.gap, try advanceQts(&state, 2));
+    try std.testing.expectError(error.InvalidUpdateState, advanceQts(&state, -1));
+    try std.testing.expectEqualDeep(initial, state);
+
+    try std.testing.expectEqual(Decision.apply, try advanceQts(&state, 1));
+    try std.testing.expectEqual(Decision.duplicate, try advanceQts(&state, 1));
+    try std.testing.expectEqual(Decision.duplicate, try advanceQts(&state, 0));
+    var expected = initial;
+    expected.qts = 1;
+    try std.testing.expectEqualDeep(expected, state);
+
+    state.qts = std.math.maxInt(i32) - 1;
+    try std.testing.expectEqual(Decision.apply, try advanceQts(&state, std.math.maxInt(i32)));
+    try std.testing.expectEqual(Decision.duplicate, try advanceQts(&state, std.math.maxInt(i32)));
+    try std.testing.expectEqual(Decision.duplicate, try advanceQts(&state, 0));
+    expected.qts = std.math.maxInt(i32);
+    try std.testing.expectEqualDeep(expected, state);
+
+    state.qts = -1;
+    expected.qts = -1;
+    try std.testing.expectError(error.InvalidUpdateState, advanceQts(&state, 0));
+    try std.testing.expectEqualDeep(expected, state);
 }
 
 test "pts handles duplicates gaps zero-count events and overflow without advancing gaps" {
@@ -157,8 +228,14 @@ test "difference request wire encoding and empty/sliced responses are bounded" {
     var w: tl.Writer = .{ .output = &storage };
     const state: State = .{ .pts = 10, .qts = 2, .date = 1000, .seq = 3, .unread_count = 0 };
     try (GetDifference{ .state = state }).encode(&w);
-    const expected = [_]u8{ 0x63, 0xf7, 0xc2, 0x19, 2, 0, 0, 0, 10, 0, 0, 0, 8, 0, 0, 0, 0xe8, 3, 0, 0, 2, 0, 0, 0 };
+    const expected = [_]u8{
+        0x63, 0xf7, 0xc2, 0x19, 6, 0, 0, 0, 10, 0, 0, 0, 8, 0, 0, 0,
+        0xe8, 3,    0,    0,    2, 0, 0, 0, 8,  0, 0, 0,
+    };
     try std.testing.expectEqualSlices(u8, &expected, try w.written());
+    const decoded = try api.full.UpdatesGetDifference.decode(try w.written(), .{});
+    try std.testing.expectEqual(@as(u32, 6), decoded.flags);
+    try std.testing.expectEqual(@as(?i32, 8), decoded.qts_limit);
     w.position = 0;
     try w.writeInt(u32, api.constructor_ids.@"updates.differenceSlice");
     for (0..5) |_| try w.writeVectorHeader(0);

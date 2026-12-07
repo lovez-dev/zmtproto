@@ -6,6 +6,10 @@ const zmt = @import("zmtproto");
 const driver = @import("zmtproto_mox");
 const runtime = @import("runtime.zig");
 const stop = @import("stop.zig");
+const builtin = @import("builtin");
+const console = @import("process_console.zig");
+
+var signal_console = false;
 
 var port: u16 = 0;
 const credentials: zmt.auth.bot.Credentials = .{
@@ -14,20 +18,30 @@ const credentials: zmt.auth.bot.Credentials = .{
     .bot_token = "123:offline-process-test",
 };
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
     const allocator = std.heap.page_allocator;
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
-    if (args.len != 4) return error.InvalidArgument;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    signal_console = builtin.os.tag == .windows and args.len == 5 and
+        std.mem.eql(u8, args[4], "--windows-signal");
+    if (args.len != 4 and !signal_console) return error.InvalidArgument;
     port = try std.fmt.parseInt(u16, args[3], 10);
     if (port == 0) return error.InvalidArgument;
+    // Allocate before installing Guard: changing consoles resets handlers.
+    if (builtin.os.tag == .windows) {
+        if (signal_console) try console.init();
+    }
+    defer {
+        if (builtin.os.tag == .windows) {
+            if (signal_console) console.deinit();
+        }
+    }
     var guard = try stop.Guard.init();
     defer guard.deinit();
     var loop: mox.DefaultLoop = undefined;
     try loop.init(mox.mem.PageAllocator.allocator(), .{ .operations = 16, .resources = 1, .events = 16, .inbox = 0, .file_threads = 0 });
     const client = try allocator.create(driver.Client);
     defer allocator.destroy(client);
-    try client.init(&loop, &stop.requested);
+    try client.init(init.io, &loop, &stop.requested);
     defer {
         client.close() catch @panic("client cleanup failed");
         loop.shutdown() catch @panic("loop shutdown failed");
@@ -67,8 +81,8 @@ fn localSession(rt: anytype, _: zmt.auth.bot.Credentials, _: i32) !void {
     } else {
         client.key = .{ .bytes = bytes, .id = zmt.crypto.kdf.authKeyId(&bytes), .server_salt = 9, .dc = 2, .server_time = 1000 };
     }
-    const session_id = std.crypto.random.int(u64);
-    const now = try driver.wallTime();
+    const session_id = try @import("io.zig").randomInt(u64, client.io);
+    const now = try driver.wallTime(client.io);
     client.rpc = try driver.Client.Rpc.init(session_id, client.key.?.server_salt, now.unix_seconds, now);
     rt.valid_authorization = true;
     rt.candidate.* = rt.current.*;
@@ -88,6 +102,9 @@ fn localSession(rt: anytype, _: zmt.auth.bot.Credentials, _: i32) !void {
     _ = try client.next(loop.now() + 50 * std.time.ns_per_ms);
     if (client.read_id == null) return error.PendingReceiveMissing;
     std.debug.print("READY restored={} previous_pts={d} pts={d} queue={d} uncertain={} session={d} pending_receive=true\n", .{ restored, previous_pts, rt.current.updates.?.pts, rt.current.flow.len, rt.current.flow.uncertain, session_id });
+    if (builtin.os.tag == .windows) {
+        if (signal_console) try console.deliver(client.io);
+    }
     while (!try rt.stopped()) {
         _ = client.next(loop.now() + 100 * std.time.ns_per_ms) catch |err| {
             if (err == error.Canceled and stop.requested.load(.acquire)) return;

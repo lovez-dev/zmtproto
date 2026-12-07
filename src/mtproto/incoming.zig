@@ -56,16 +56,21 @@ pub const Decoder = struct {
             try reader.finish();
             const end = @min(self.storage.len, self.options.max_decompressed_bytes);
             if (self.used >= end) return error.DecompressionLimit;
-            var source = std.io.fixedBufferStream(compressed);
-            var target = std.io.fixedBufferStream(self.storage[self.used..end]);
-            var inflater = std.compress.gzip.decompressor(source.reader());
-            inflater.decompress(target.writer()) catch |err| switch (err) {
-                error.NoSpaceLeft => return error.DecompressionLimit,
-                else => return error.InvalidGzip,
+            var source = std.Io.Reader.fixed(compressed);
+            var target = std.Io.Writer.fixed(self.storage[self.used..end]);
+            // Direct mode keeps the history in the bounded output buffer.
+            var inflater = std.compress.flate.Decompress.init(&source, .gzip, &.{});
+            _ = inflater.reader.streamRemaining(&target) catch |err| switch (err) {
+                error.WriteFailed => return error.DecompressionLimit,
+                error.ReadFailed => return error.InvalidGzip,
             };
-            // Reject extra members and garbage, including bytes read into lookahead.
-            if (source.pos - inflater.unreadBytes() != compressed.len) return error.InvalidGzip;
-            body = target.getWritten();
+            // The inflater records the footer; checksum validation is the caller's responsibility.
+            const expanded = target.buffered();
+            const footer = inflater.container_metadata.gzip;
+            if (footer.crc != std.hash.Crc32.hash(expanded) or footer.count != expanded.len) return error.InvalidGzip;
+            // The fixed reader tracks consumed bytes without an external lookahead buffer.
+            if (source.seek != compressed.len) return error.InvalidGzip;
+            body = expanded;
             self.used += body.len;
         }
     }

@@ -22,9 +22,9 @@ pub const max_parts: u32 = 4096;
 pub const FileId = struct {
     value: i64,
 
-    pub fn random() FileId {
+    pub fn random(io: std.Io) std.Io.RandomSecureError!FileId {
         var bytes: [8]u8 = undefined;
-        std.crypto.random.bytes(&bytes);
+        try io.randomSecure(&bytes);
         // Negative IDs below 10^15 keep the client range disjoint from server IDs.
         const magnitude = std.mem.readInt(u64, &bytes, .little) % 9_000_000_000_000_000;
         return .{ .value = -1 - @as(i64, @intCast(magnitude)) };
@@ -44,10 +44,11 @@ pub fn checkPart(bytes: []const u8, part_size: usize, is_final: bool) Error!void
 
 /// Number of parts needed for `total` bytes at the given `part_size`.
 pub fn partCount(total: u64, part_size: usize) Error!u32 {
-    if (part_size == 0 or part_size > max_part_bytes) return error.InvalidLength;
+    if (part_size == 0 or part_size > max_part_bytes or part_size % 1024 != 0 or
+        max_part_bytes % part_size != 0) return error.InvalidLength;
     if (total == 0) return error.InvalidLength;
     const size: u64 = part_size;
-    const count = (total + size - 1) / size;
+    const count = 1 + (total - 1) / size;
     if (count > max_parts) return error.LengthLimit;
     return @intCast(count);
 }
@@ -146,6 +147,56 @@ pub const InputFile = union(enum) {
     }
 };
 
+/// Metadata for newly uploaded WebP, TGS or WebM stickers using layer-232 attributes.
+/// The caller prepares compliant payload bytes. No image, animation or video is parsed.
+/// See https://core.telegram.org/api/stickers for codec, looping and frame-rate rules.
+pub const Sticker = struct {
+    pub const Format = enum { static_webp, animated_tgs, video_webm };
+
+    format: Format = .static_webp,
+    /// Seconds, required only for video_webm. Must be finite, positive and at most 3.
+    /// Caller duties include TGS <=3s/60 FPS/looping and WebM VP9/no-audio/<=30 FPS.
+    duration: ?f64 = null,
+    alt: []const u8,
+    stickerset: api.full.InputStickerSet = .{ .inputStickerSetEmpty = .{} },
+
+    fn validate(self: Sticker) Error!void {
+        if (self.alt.len == 0 or !std.unicode.utf8ValidateSlice(self.alt)) {
+            return error.InvalidLength;
+        }
+        if (self.alt.len > (Limits{}).max_string_bytes) return error.LengthLimit;
+        switch (self.format) {
+            .static_webp, .animated_tgs => {
+                if (self.duration != null) return error.InvalidLength;
+            },
+            .video_webm => {
+                const duration = self.duration orelse return error.InvalidLength;
+                // These comparisons also reject NaN and both infinities.
+                if (!(duration > 0 and duration <= 3)) return error.InvalidLength;
+            },
+        }
+        switch (self.stickerset) {
+            .inputStickerSetEmpty => {},
+            .inputStickerSetID => |set| {
+                if (set.id <= 0 or set.access_hash == 0) return error.InvalidLength;
+            },
+            .inputStickerSetShortName => |set| {
+                if (set.short_name.len == 0 or set.short_name.len > 64) {
+                    return error.InvalidLength;
+                }
+                for (set.short_name) |byte| {
+                    if (!std.ascii.isAlphanumeric(byte) and byte != '_') {
+                        return error.InvalidLength;
+                    }
+                }
+            },
+            else => return error.InvalidLength,
+        }
+    }
+};
+
+pub const max_document_attributes: usize = 4;
+
 /// `inputMediaUploadedDocument` restricted to the attributes this subset emits.
 pub const UploadedDocument = struct {
     file: InputFile,
@@ -154,11 +205,44 @@ pub const UploadedDocument = struct {
     width: ?i32 = null,
     height: ?i32 = null,
     force_file: bool = false,
+    thumb: ?InputFile = null,
+    /// Adds typed sticker attributes. Dimensions are required: TGS needs 512x512;
+    /// WebP/WebM need positive sides up to 512, with at least one equal to 512.
+    sticker: ?Sticker = null,
 
     /// Borrows the supplied attribute storage until the returned value is encoded.
-    pub fn toTl(self: UploadedDocument, storage: *[2]api.full.DocumentAttribute) Error!api.full.InputMedia {
+    /// Ordinary documents need at most two slots, static stickers three, motion four.
+    /// Insufficient storage returns NoSpace before any attribute slot is written.
+    pub fn toTl(
+        self: UploadedDocument,
+        storage: []api.full.DocumentAttribute,
+    ) Error!api.full.InputMedia {
         if (self.mime_type.len == 0 or self.file_name.len == 0) return error.InvalidLength;
         if ((self.width == null) != (self.height == null)) return error.InvalidLength;
+        if (self.width) |width| {
+            if (width <= 0 or self.height.? <= 0) return error.InvalidLength;
+        }
+        if (self.sticker) |sticker| {
+            try sticker.validate();
+            const mime = switch (sticker.format) {
+                .static_webp => "image/webp",
+                .animated_tgs => "application/x-tgsticker",
+                .video_webm => "video/webm",
+            };
+            if (!std.mem.eql(u8, self.mime_type, mime) or self.force_file or
+                self.width == null) return error.InvalidLength;
+            const width = self.width.?;
+            const height = self.height.?;
+            if (sticker.format == .animated_tgs) {
+                if (width != 512 or height != 512) return error.InvalidLength;
+            } else if (width > 512 or height > 512 or (width != 512 and height != 512)) {
+                return error.InvalidLength;
+            }
+        }
+        const motion = if (self.sticker) |sticker| sticker.format != .static_webp else false;
+        const needed: usize = 1 + @as(usize, @intFromBool(self.width != null)) +
+            @as(usize, @intFromBool(self.sticker != null)) + @as(usize, @intFromBool(motion));
+        if (storage.len < needed) return error.NoSpace;
         var count: usize = 0;
         if (self.width) |width| {
             storage[count] = .{ .documentAttributeImageSize = .{ .w = width, .h = self.height.? } };
@@ -166,17 +250,44 @@ pub const UploadedDocument = struct {
         }
         storage[count] = .{ .documentAttributeFilename = .{ .file_name = self.file_name } };
         count += 1;
+        if (self.sticker) |sticker| {
+            storage[count] = .{ .documentAttributeSticker = .{
+                .flags = 0,
+                .alt = sticker.alt,
+                .stickerset = sticker.stickerset,
+            } };
+            count += 1;
+            switch (sticker.format) {
+                .static_webp => {},
+                .animated_tgs => {
+                    storage[count] = .{ .documentAttributeAnimated = .{} };
+                    count += 1;
+                },
+                .video_webm => {
+                    storage[count] = .{ .documentAttributeVideo = .{
+                        .flags = 8,
+                        .nosound = true,
+                        .duration = sticker.duration.?,
+                        .w = self.width.?,
+                        .h = self.height.?,
+                    } };
+                    count += 1;
+                },
+            }
+        }
         return .{ .inputMediaUploadedDocument = .{
-            .flags = if (self.force_file) 16 else 0,
+            .flags = @as(u32, if (self.force_file) 16 else 0) |
+                @as(u32, if (self.thumb != null) 4 else 0),
             .force_file = self.force_file,
             .file = try self.file.toTl(),
+            .thumb = if (self.thumb) |thumb| try thumb.toTl() else null,
             .mime_type = self.mime_type,
             .attributes = try Vector(api.full.DocumentAttribute).fromSlice(storage[0..count], .{}),
         } };
     }
 
     pub fn encode(self: UploadedDocument, writer: *tl.Writer) Error!void {
-        var attributes: [2]api.full.DocumentAttribute = undefined;
+        var attributes: [max_document_attributes]api.full.DocumentAttribute = undefined;
         try (try self.toTl(&attributes)).encode(writer);
     }
 };
@@ -187,7 +298,7 @@ pub const UploadMedia = struct {
     media: UploadedDocument,
 
     pub fn encode(self: UploadMedia, writer: *tl.Writer) Error!void {
-        var attributes: [2]api.full.DocumentAttribute = undefined;
+        var attributes: [max_document_attributes]api.full.DocumentAttribute = undefined;
         try (api.full.MessagesUploadMedia{ .flags = 0, .peer = self.peer.toTl(), .media = try self.media.toTl(&attributes) }).encode(writer);
     }
 };
@@ -204,7 +315,7 @@ pub const SendMedia = struct {
     pub fn encode(self: SendMedia, writer: *tl.Writer) Error!void {
         if (self.random_id == 0) return error.InvalidLength;
         if (self.message.len > 16384) return error.LengthLimit;
-        var attributes: [2]api.full.DocumentAttribute = undefined;
+        var attributes: [max_document_attributes]api.full.DocumentAttribute = undefined;
         try (api.full.MessagesSendMedia{
             .flags = if (self.silent) 32 else 0,
             .silent = self.silent,
@@ -219,13 +330,42 @@ pub const SendMedia = struct {
 /// `upload.File` response. CDN redirects are surfaced rather than followed.
 pub const UploadFile = union(enum) {
     file: struct { mtime: i32, bytes: []const u8 },
-    cdn_redirect: struct { dc_id: i32 },
+    cdn_redirect: struct {
+        dc_id: i32,
+        file_token: []const u8,
+        encryption_key: []const u8,
+        encryption_iv: []const u8,
+        file_hashes: Vector(api.full.FileHash),
+    },
 
     pub fn decode(body: []const u8, limits: Limits) Error!UploadFile {
         return switch (try api.full.UploadFile.decode(body, limits)) {
             .file => |file| .{ .file = .{ .mtime = file.mtime, .bytes = file.bytes } },
-            .fileCdnRedirect => |redirect| .{ .cdn_redirect = .{ .dc_id = redirect.dc_id } },
+            .fileCdnRedirect => |redirect| .{ .cdn_redirect = .{
+                .dc_id = redirect.dc_id,
+                .file_token = redirect.file_token,
+                .encryption_key = redirect.encryption_key,
+                .encryption_iv = redirect.encryption_iv,
+                .file_hashes = redirect.file_hashes,
+            } },
         };
+    }
+};
+
+/// CDN helpers use only the pinned generated layer-232 field definitions.
+pub const cdn = @import("file_cdn.zig");
+pub const state = @import("file_state.zig");
+
+pub const UploadedPhoto = struct {
+    file: InputFile,
+    spoiler: bool = false,
+
+    pub fn toTl(self: UploadedPhoto) Error!api.full.InputMedia {
+        return .{ .inputMediaUploadedPhoto = .{
+            .flags = if (self.spoiler) 4 else 0,
+            .spoiler = self.spoiler,
+            .file = try self.file.toTl(),
+        } };
     }
 };
 
@@ -259,10 +399,14 @@ test "save part requests encode exactly and reject malformed ids" {
 
 test "random client file ids stay negative and inside the big-file range" {
     for (0..32) |_| {
-        const id = FileId.random();
+        const id = try FileId.random(std.testing.io);
         try std.testing.expect(id.value < 0);
         try std.testing.expect(id.value >= -9_000_000_000_000_001);
     }
+}
+
+test "random client file ids propagate unavailable entropy" {
+    try std.testing.expectError(error.EntropyUnavailable, FileId.random(std.Io.failing));
 }
 
 test "getFile rejects unaligned offsets and chunks crossing a window" {
@@ -350,4 +494,290 @@ test "CDN redirect responses validate the mandatory file-hash vector" {
     const body = try writer.written();
     try std.testing.expectEqual(@as(i32, 2), (try UploadFile.decode(body, .{})).cdn_redirect.dc_id);
     try std.testing.expectError(error.EndOfInput, UploadFile.decode(body[0 .. body.len - 4], .{}));
+}
+
+test {
+    _ = cdn;
+    _ = state;
+}
+
+fn testStickerDocument() UploadedDocument {
+    return .{
+        .file = .{ .small = .{
+            .id = -7,
+            .parts = 1,
+            .name = "sticker.webp",
+            .md5_checksum = "",
+        } },
+        .mime_type = "image/webp",
+        .file_name = "sticker.webp",
+        .width = 512,
+        .height = 256,
+        .sticker = .{ .alt = "wave" },
+    };
+}
+
+test "static WebP sticker encodes image size filename and typed sticker attributes" {
+    const document = testStickerDocument();
+    var storage: [2048]u8 = undefined;
+    var writer: tl.Writer = .{ .output = &storage };
+    try document.encode(&writer);
+    const decoded = (try api.full.InputMedia.decode(try writer.written(), .{}))
+        .inputMediaUploadedDocument;
+    try std.testing.expectEqualStrings("image/webp", decoded.mime_type);
+    try std.testing.expect(decoded.file == .inputFile);
+    try std.testing.expectEqual(@as(u32, 3), decoded.attributes.count);
+    var iterator = decoded.attributes.iterator();
+    const dimensions = (try iterator.next()).?.documentAttributeImageSize;
+    try std.testing.expectEqual(@as(i32, 512), dimensions.w);
+    try std.testing.expectEqual(@as(i32, 256), dimensions.h);
+    try std.testing.expectEqualStrings(
+        "sticker.webp",
+        (try iterator.next()).?.documentAttributeFilename.file_name,
+    );
+    const sticker = (try iterator.next()).?.documentAttributeSticker;
+    try std.testing.expectEqual(@as(u32, 0), sticker.flags);
+    try std.testing.expect(!sticker.mask and sticker.mask_coords == null);
+    try std.testing.expectEqualStrings("wave", sticker.alt);
+    try std.testing.expect(sticker.stickerset == .inputStickerSetEmpty);
+    try std.testing.expect((try iterator.next()) == null);
+
+    writer.position = 0;
+    try (UploadMedia{ .peer = .self, .media = document }).encode(&writer);
+    const resolve = try api.full.MessagesUploadMedia.decode(try writer.written(), .{});
+    try std.testing.expectEqual(
+        @as(u32, 3),
+        resolve.media.inputMediaUploadedDocument.attributes.count,
+    );
+    writer.position = 0;
+    try (SendMedia{ .peer = .self, .media = document, .random_id = 12 }).encode(&writer);
+    const sent = try api.full.MessagesSendMedia.decode(try writer.written(), .{});
+    try std.testing.expectEqual(
+        @as(u32, 3),
+        sent.media.inputMediaUploadedDocument.attributes.count,
+    );
+}
+
+test "document attribute slices preserve legacy capacity and reject short storage" {
+    var document = testStickerDocument();
+    var legacy: [2]api.full.DocumentAttribute = @splat(.{
+        .documentAttributeFilename = .{ .file_name = "untouched" },
+    });
+    try std.testing.expectError(error.NoSpace, document.toTl(&legacy));
+    for (legacy) |attribute| {
+        try std.testing.expectEqualStrings(
+            "untouched",
+            attribute.documentAttributeFilename.file_name,
+        );
+    }
+    document.sticker = null;
+    const ordinary = try document.toTl(&legacy);
+    try std.testing.expectEqual(@as(u32, 2), ordinary.inputMediaUploadedDocument.attributes.count);
+    document.width = null;
+    document.height = null;
+    var single: [1]api.full.DocumentAttribute = undefined;
+    try std.testing.expectEqual(
+        @as(u32, 1),
+        (try document.toTl(&single)).inputMediaUploadedDocument.attributes.count,
+    );
+    var none: [0]api.full.DocumentAttribute = .{};
+    try std.testing.expectError(error.NoSpace, document.toTl(&none));
+}
+
+test "sticker metadata validates dimensions MIME rendering mode and sticker set identity" {
+    const dimensions = [_][2]?i32{
+        .{ 0, 512 },    .{ 512, 0 },    .{ -1, 512 },    .{ 512, -1 },
+        .{ null, 512 }, .{ 512, null }, .{ null, null }, .{ 513, 512 },
+        .{ 512, 513 },  .{ 256, 256 },
+    };
+    var attributes: [max_document_attributes]api.full.DocumentAttribute = undefined;
+    for (dimensions) |size| {
+        var document = testStickerDocument();
+        document.width = size[0];
+        document.height = size[1];
+        try std.testing.expectError(error.InvalidLength, document.toTl(&attributes));
+    }
+    const invalid = [_]Sticker{
+        .{ .alt = "" },
+        .{ .alt = "\xff" },
+        .{ .alt = "wave", .stickerset = .{ .inputStickerSetID = .{ .id = 0, .access_hash = 1 } } },
+        .{ .alt = "wave", .stickerset = .{ .inputStickerSetID = .{ .id = 1, .access_hash = 0 } } },
+        .{ .alt = "wave", .stickerset = .{ .inputStickerSetShortName = .{
+            .short_name = "bad/name",
+        } } },
+        .{ .alt = "wave", .stickerset = .{ .inputStickerSetAnimatedEmoji = .{} } },
+    };
+    for (invalid) |sticker| {
+        var document = testStickerDocument();
+        document.sticker = sticker;
+        try std.testing.expectError(error.InvalidLength, document.toTl(&attributes));
+    }
+    var document = testStickerDocument();
+    document.mime_type = "image/png";
+    try std.testing.expectError(error.InvalidLength, document.toTl(&attributes));
+    document.mime_type = "image/webp";
+    document.force_file = true;
+    try std.testing.expectError(error.InvalidLength, document.toTl(&attributes));
+    document.force_file = false;
+    document.sticker.?.stickerset = .{ .inputStickerSetID = .{ .id = 7, .access_hash = -8 } };
+    _ = try document.toTl(&attributes);
+    try std.testing.expectEqual(
+        @as(i64, 7),
+        attributes[2].documentAttributeSticker.stickerset.inputStickerSetID.id,
+    );
+    document.sticker.?.stickerset = .{ .inputStickerSetShortName = .{ .short_name = "my_set" } };
+    _ = try document.toTl(&attributes);
+    try std.testing.expectEqualStrings(
+        "my_set",
+        attributes[2].documentAttributeSticker.stickerset.inputStickerSetShortName.short_name,
+    );
+    document.sticker = null;
+    document.width = -1;
+    try std.testing.expectError(error.InvalidLength, document.toTl(&attributes));
+}
+
+fn testMotionSticker(format: Sticker.Format) UploadedDocument {
+    var document = testStickerDocument();
+    document.sticker.?.format = format;
+    if (format == .animated_tgs) {
+        document.mime_type = "application/x-tgsticker";
+        document.file_name = "sticker.tgs";
+        document.height = 512;
+    } else {
+        document.mime_type = "video/webm";
+        document.file_name = "sticker.webm";
+        document.sticker.?.duration = 3;
+    }
+    return document;
+}
+
+fn expectMotionAttributes(media: api.full.InputMedia, document: UploadedDocument) !void {
+    const uploaded = media.inputMediaUploadedDocument;
+    try std.testing.expectEqualStrings(document.mime_type, uploaded.mime_type);
+    try std.testing.expectEqual(@as(u32, 4), uploaded.attributes.count);
+    var attributes = uploaded.attributes.iterator();
+    const image = (try attributes.next()).?.documentAttributeImageSize;
+    try std.testing.expectEqual(document.width.?, image.w);
+    try std.testing.expectEqual(document.height.?, image.h);
+    try std.testing.expectEqualStrings(
+        document.file_name,
+        (try attributes.next()).?.documentAttributeFilename.file_name,
+    );
+    try std.testing.expectEqualStrings(
+        "wave",
+        (try attributes.next()).?.documentAttributeSticker.alt,
+    );
+    const motion = (try attributes.next()).?;
+    if (document.sticker.?.format == .animated_tgs) {
+        try std.testing.expect(motion == .documentAttributeAnimated);
+    } else {
+        const video = motion.documentAttributeVideo;
+        try std.testing.expectEqual(@as(u32, 8), video.flags);
+        try std.testing.expect(
+            video.nosound and !video.round_message and !video.supports_streaming,
+        );
+        try std.testing.expectEqual(document.sticker.?.duration.?, video.duration);
+        try std.testing.expectEqual(document.width.?, video.w);
+        try std.testing.expectEqual(document.height.?, video.h);
+        try std.testing.expect(video.video_codec == null and video.video_start_ts == null);
+        try std.testing.expect(video.preload_prefix_size == null);
+    }
+    try std.testing.expect((try attributes.next()) == null);
+}
+
+test "TGS and WebM sticker wire attributes survive document upload and send encoders" {
+    for ([_]Sticker.Format{ .animated_tgs, .video_webm }) |format| {
+        const document = testMotionSticker(format);
+        var bytes: [4096]u8 = undefined;
+        var writer: tl.Writer = .{ .output = &bytes };
+        try document.encode(&writer);
+        try expectMotionAttributes(
+            try api.full.InputMedia.decode(try writer.written(), .{}),
+            document,
+        );
+        writer.position = 0;
+        try (UploadMedia{ .peer = .self, .media = document }).encode(&writer);
+        const uploaded = try api.full.MessagesUploadMedia.decode(try writer.written(), .{});
+        try expectMotionAttributes(uploaded.media, document);
+        writer.position = 0;
+        try (SendMedia{ .peer = .self, .media = document, .random_id = 19 }).encode(&writer);
+        const sent = try api.full.MessagesSendMedia.decode(try writer.written(), .{});
+        try expectMotionAttributes(sent.media, document);
+    }
+}
+
+fn expectInvalidStickerUnchanged(document: UploadedDocument) !void {
+    var attributes: [max_document_attributes]api.full.DocumentAttribute = @splat(.{
+        .documentAttributeFilename = .{ .file_name = "untouched" },
+    });
+    try std.testing.expectError(error.InvalidLength, document.toTl(&attributes));
+    for (attributes) |attribute| {
+        try std.testing.expectEqualStrings(
+            "untouched",
+            attribute.documentAttributeFilename.file_name,
+        );
+    }
+}
+
+test "motion stickers reject invalid metadata and short slices before writing attributes" {
+    for ([_]Sticker.Format{ .static_webp, .animated_tgs, .video_webm }) |format| {
+        const base = if (format == .static_webp)
+            testStickerDocument()
+        else
+            testMotionSticker(format);
+        for ([_][]const u8{ "image/webp", "application/x-tgsticker", "video/webm" }) |mime| {
+            if (std.mem.eql(u8, mime, base.mime_type)) continue;
+            var document = base;
+            document.mime_type = mime;
+            try expectInvalidStickerUnchanged(document);
+        }
+        var forced = base;
+        forced.force_file = true;
+        try expectInvalidStickerUnchanged(forced);
+        for ([_][2]?i32{
+            .{ null, 512 }, .{ 512, null }, .{ 0, 512 },   .{ 512, -1 },
+            .{ 513, 512 },  .{ 512, 513 },  .{ 256, 256 },
+        }) |size| {
+            var document = base;
+            document.width = size[0];
+            document.height = size[1];
+            try expectInvalidStickerUnchanged(document);
+        }
+        if (format != .video_webm) {
+            var document = base;
+            document.sticker.?.duration = 1;
+            try expectInvalidStickerUnchanged(document);
+        } else {
+            const invalid = [_]?f64{
+                null,              0,                  -1, 3.001, std.math.nan(f64),
+                std.math.inf(f64), -std.math.inf(f64),
+            };
+            for (invalid) |duration| {
+                var document = base;
+                document.sticker.?.duration = duration;
+                try expectInvalidStickerUnchanged(document);
+            }
+            var document = base;
+            document.sticker.?.duration = 0.001;
+            var attributes: [max_document_attributes]api.full.DocumentAttribute = undefined;
+            _ = try document.toTl(&attributes);
+        }
+        if (format == .animated_tgs) {
+            var document = base;
+            document.height = 256;
+            try expectInvalidStickerUnchanged(document);
+        }
+        if (format != .static_webp) {
+            var short: [3]api.full.DocumentAttribute = @splat(.{
+                .documentAttributeFilename = .{ .file_name = "untouched" },
+            });
+            try std.testing.expectError(error.NoSpace, base.toTl(&short));
+            for (short) |attribute| {
+                try std.testing.expectEqualStrings(
+                    "untouched",
+                    attribute.documentAttributeFilename.file_name,
+                );
+            }
+        }
+    }
 }

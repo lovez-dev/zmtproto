@@ -280,12 +280,14 @@ test "encrypted send RPC exposes a decoded short sent update" {
 
 fn compressedObject(body: []const u8, output: []u8) ![]const u8 {
     var compressed: [768]u8 = undefined;
-    var source = std.io.fixedBufferStream(body);
-    var target = std.io.fixedBufferStream(&compressed);
-    try std.compress.gzip.store.compress(source.reader(), target.writer());
+    var target = std.Io.Writer.fixed(&compressed);
+    var buffer: [std.compress.flate.max_window_len]u8 = undefined;
+    var compressor = try std.compress.flate.Compress.Raw.init(&target, &buffer, .gzip);
+    try compressor.writer.writeAll(body);
+    try compressor.finish();
     var writer: zmt.tl.Writer = .{ .output = output };
     try writer.writeInt(u32, 0x3072cfa1);
-    try writer.writeBytes(target.getWritten());
+    try writer.writeBytes(target.buffered());
     return writer.written();
 }
 

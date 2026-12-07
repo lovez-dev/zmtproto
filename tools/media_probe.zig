@@ -15,8 +15,18 @@ const Client = driver.ClientWithLimits(mox.DefaultLoop, frame_bytes, 64 * 1024);
 const upload = zmt.api.upload;
 const timeout = 20 * std.time.ns_per_s;
 
-pub fn main() !void {
-    var env = try std.process.getEnvMap(std.heap.page_allocator);
+fn randomInt(comptime T: type, io: std.Io) std.Io.RandomSecureError!T {
+    const bits = @typeInfo(T).int.bits;
+    const byte_count = @divCeil(bits, 8);
+    var bytes: [byte_count]u8 = undefined;
+    try io.randomSecure(&bytes);
+    const value = std.mem.readInt(@Int(.unsigned, byte_count * 8), &bytes, .little);
+    const truncated: @Int(.unsigned, bits) = @truncate(value);
+    return @bitCast(truncated);
+}
+
+pub fn main(init: std.process.Init) !void {
+    var env = try init.minimal.environ.createMap(std.heap.page_allocator);
     defer {
         for ([_][]const u8{ "ZMTPROTO_API_ID", "ZMTPROTO_API_HASH", "ZMTPROTO_BOT_TOKEN" }) |name| {
             if (env.get(name)) |value| std.crypto.secureZero(u8, @constCast(value));
@@ -37,14 +47,14 @@ pub fn main() !void {
     // Client carries several frame-sized arrays; keep it off the stack.
     const client = try std.heap.page_allocator.create(Client);
     defer std.heap.page_allocator.destroy(client);
-    try client.init(&loop, null);
+    try client.init(init.io, &loop, null);
     defer {
         client.close() catch |err| fatal("connection close", err);
         loop.shutdown() catch |err| fatal("loop shutdown", err);
         loop.deinit() catch |err| fatal("loop deinit", err);
     }
     try client.open(dc);
-    const bot_id = client.authorizeBot(credentials) catch |err| {
+    _ = client.authorizeBot(credentials) catch |err| {
         if (client.last_rpc_error) |code| std.debug.print("Authorization RPC error: {d}\n", .{code});
         if (client.migration_dc) |dc_target| std.debug.print("Authorization requires DC {d}\n", .{dc_target});
         return err;
@@ -55,7 +65,7 @@ pub fn main() !void {
     std.debug.print("Resolved peer {d} (access_hash present).\n", .{peer.id});
 
     const count = try upload.partCount(total, part_size);
-    const file_id = upload.FileId.random();
+    const file_id = try upload.FileId.random(init.io);
     std.debug.print("Uploading {d} bytes in {d} parts of {d} bytes (file id {d}).\n", .{ total, count, part_size, file_id.value });
 
     var part_index: u32 = 0;
@@ -90,7 +100,7 @@ pub fn main() !void {
         .peer = .{ .user = .{ .id = peer.id, .access_hash = peer.access_hash } },
         .media = media,
         .message = "zmtproto upload probe",
-        .random_id = @intCast(std.crypto.random.int(i63)),
+        .random_id = @intCast(try randomInt(i63, init.io)),
     }, loop.now() + timeout);
     std.debug.print("sendMedia submitted as message {d}; awaiting result.\n", .{request_id});
 
@@ -110,12 +120,10 @@ pub fn main() !void {
                             return error.SendMediaRejected;
                         },
                         .success => |bytes| {
-                            // The server accepted the media. Decoding the returned
-                            // envelope can still fail because a media message body
-                            // is outside the pinned text subset; that is a client
-                            // coverage boundary, not an upload failure.
+                            // RPC success confirms server acceptance. Preserve that
+                            // outcome if an unsupported response still cannot decode.
                             confirmed = sentMessageId(bytes) catch |err| blk: {
-                                std.debug.print("Response envelope outside the text subset ({s}); raw tag 0x{x:0>8}.\n", .{ @errorName(err), if (bytes.len >= 4) std.mem.readInt(u32, bytes[0..4], .little) else 0 });
+                                std.debug.print("Response envelope outside the supported update subset ({s}); raw tag 0x{x:0>8}.\n", .{ @errorName(err), if (bytes.len >= 4) std.mem.readInt(u32, bytes[0..4], .little) else 0 });
                                 break :blk -1;
                             };
                         },
@@ -214,7 +222,10 @@ fn sentMessageId(bytes: []const u8) !i32 {
         .updates, .combined => |container| blk: {
             var it = container.updates.iterator();
             while (try it.next()) |item| if (item == .new_message) {
-                break :blk item.new_message.message.text.id;
+                switch (item.new_message.message) {
+                    .text, .media => |message| break :blk message.id,
+                    else => {},
+                }
             };
             return error.MissingSentMessage;
         },

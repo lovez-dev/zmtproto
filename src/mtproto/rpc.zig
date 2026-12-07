@@ -5,7 +5,7 @@
 const tl = @import("../tl/root.zig");
 
 /// Maximum TL byte length of a successful rpc_result payload by default.
-pub const default_max_result_bytes = 1024 * 1024;
+pub const default_max_result_bytes = 1024 * 1024 + 16 * 1024;
 /// Maximum byte length retained in a decoded rpc_error message.
 pub const max_error_message_bytes = 256;
 

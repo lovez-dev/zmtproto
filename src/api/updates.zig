@@ -1,4 +1,4 @@
-//! Bounded layer-232 text and selected service updates. Views retain their input; unknown flags fail closed.
+//! Bounded layer-232 updates and messages. All views borrow caller-owned input.
 
 const tl = @import("../tl/root.zig");
 const api = @import("generated.zig");
@@ -42,6 +42,8 @@ pub const ForwardHeader = struct {
     saved_from_name: ?[]const u8,
     saved_date: ?i32,
     psa_type: ?[]const u8,
+    imported: bool = false,
+    saved_out: bool = false,
 
     fn decode(r: *tl.Reader, limits: Limits) Error!ForwardHeader {
         if (try r.readInt(u32) != api.constructor_ids.messageFwdHeader) return error.UnexpectedConstructor;
@@ -49,6 +51,8 @@ pub const ForwardHeader = struct {
         if (flags & ~@as(u32, 0xffd) != 0) return error.UnknownFlags;
         return .{
             .flags = flags,
+            .imported = has(flags, 7),
+            .saved_out = has(flags, 11),
             .from_id = if (has(flags, 0)) try Peer.decodePrefix(r, limits) else null,
             .from_name = if (has(flags, 5)) try r.readString(limits.max_string_bytes) else null,
             .date = try r.readInt(i32),
@@ -70,12 +74,18 @@ pub const ReplyHeader = union(enum) {
         message_id: ?i32,
         peer_id: ?Peer,
         from: ?ForwardHeader,
+        reply_media: ?Media = null,
         top_id: ?i32,
         quote_text: ?[]const u8,
         quote_entities: ?Vector(api.full.MessageEntity),
         quote_offset: ?i32,
         todo_item_id: ?i32,
         poll_option: ?[]const u8,
+        quote_rich: ?Vector(api.full.RichText) = null,
+        reply_to_scheduled: bool = false,
+        forum_topic: bool = false,
+        quote: bool = false,
+        reply_to_ephemeral: bool = false,
     },
     story: struct { peer: Peer, story_id: i32 },
 
@@ -84,23 +94,42 @@ pub const ReplyHeader = union(enum) {
         if (tag == api.constructor_ids.messageReplyStoryHeader) return .{ .story = .{ .peer = try Peer.decodePrefix(r, limits), .story_id = try r.readInt(i32) } };
         if (tag != api.constructor_ids.messageReplyHeader) return error.UnexpectedConstructor;
         const flags = try r.readInt(u32);
-        // Rich quotes and embedded reply media require additional schema families.
-        if (flags & ~@as(u32, 0x3eff) != 0) return error.UnknownFlags;
+        if (flags & ~@as(u32, 0x7fff) != 0) return error.UnknownFlags;
         return .{ .message = .{
             .flags = flags,
+            .reply_to_scheduled = has(flags, 2),
+            .forum_topic = has(flags, 3),
+            .quote = has(flags, 9),
+            .reply_to_ephemeral = has(flags, 13),
             .message_id = if (has(flags, 4)) try r.readInt(i32) else null,
             .peer_id = if (has(flags, 0)) try Peer.decodePrefix(r, limits) else null,
             .from = if (has(flags, 5)) try ForwardHeader.decode(r, limits) else null,
+            .reply_media = if (has(flags, 8)) try Media.decodePrefix(r, limits) else null,
             .top_id = if (has(flags, 1)) try r.readInt(i32) else null,
             .quote_text = if (has(flags, 6)) try r.readString(limits.max_string_bytes) else null,
             .quote_entities = if (has(flags, 7)) try Vector(api.full.MessageEntity).decodePrefix(r, limits) else null,
             .quote_offset = if (has(flags, 10)) try r.readInt(i32) else null,
             .todo_item_id = if (has(flags, 11)) try r.readInt(i32) else null,
             .poll_option = if (has(flags, 12)) try r.readBytes(limits.max_blob_bytes) else null,
+            .quote_rich = if (has(flags, 14))
+                try Vector(api.full.RichText).decodePrefix(r, limits)
+            else
+                null,
         } };
     }
 };
 
+/// A fully validated media object borrowing caller-owned receive storage.
+pub const Media = response.Object(api.full.MessageMedia);
+
+fn decodeMedia(reader: *tl.Reader, limits: Limits) Error!?Media {
+    var peek = reader.*;
+    const tag = try peek.readInt(u32);
+    const value = try Media.decodePrefix(reader, limits);
+    return if (tag == api.constructor_ids.messageMediaEmpty) null else value;
+}
+
+/// Shared message fields; Message.text has no nonempty media, while Message.media may carry a caption.
 pub const TextMessage = struct {
     flags: u32,
     flags2: u32,
@@ -131,13 +160,35 @@ pub const TextMessage = struct {
     paid_message_stars: ?i64,
     schedule_repeat_period: ?i32,
     summary_from_language: ?[]const u8,
+    media: ?Media = null,
+    reply_markup: ?response.Object(api.full.ReplyMarkup) = null,
+    replies: ?response.Object(api.full.MessageReplies) = null,
+    reactions: ?response.Object(api.full.MessageReactions) = null,
+    out: bool = false,
+    mentioned: bool = false,
+    media_unread: bool = false,
+    silent: bool = false,
+    post: bool = false,
+    from_scheduled: bool = false,
+    legacy: bool = false,
+    edit_hide: bool = false,
+    pinned: bool = false,
+    noforwards: bool = false,
+    invert_media: bool = false,
+    offline: bool = false,
+    video_processing_pending: bool = false,
+    paid_suggested_post_stars: bool = false,
+    paid_suggested_post_ton: bool = false,
+    factcheck: ?response.Object(api.full.FactCheck) = null,
+    suggested_post: ?response.Object(api.full.SuggestedPost) = null,
+    rich_message: ?response.Object(api.full.RichMessage) = null,
 
     fn decode(r: *tl.Reader, limits: Limits) Error!TextMessage {
         const flags = try r.readInt(u32);
         const flags2 = try r.readInt(u32);
-        // Excludes reply markup, replies counters and reactions; media is empty-only.
-        const allowed: u32 = 0x7fffffbe & ~@as(u32, (1 << 12) | (1 << 20) | (1 << 23));
-        const allowed2: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 19);
+        // The exact layer-232 Message flag masks.
+        const allowed: u32 = 0x7fffeffe;
+        const allowed2: u32 = 0x83fff;
         if (flags & ~allowed != 0 or flags2 & ~allowed2 != 0) return error.UnknownFlags;
         const id = try r.readInt(i32);
         const from = if (has(flags, 8)) try Peer.decodePrefix(r, limits) else null;
@@ -152,10 +203,25 @@ pub const TextMessage = struct {
         const reply = if (has(flags, 3)) try ReplyHeader.decode(r, limits) else null;
         const date = try r.readInt(i32);
         const text = try r.readString(limits.max_string_bytes);
-        if (has(flags, 9) and try r.readInt(u32) != api.constructor_ids.messageMediaEmpty) return error.UnexpectedConstructor;
+        const media = if (has(flags, 9)) try decodeMedia(r, limits) else null;
         return .{
             .flags = flags,
             .flags2 = flags2,
+            .out = has(flags, 1),
+            .mentioned = has(flags, 4),
+            .media_unread = has(flags, 5),
+            .silent = has(flags, 13),
+            .post = has(flags, 14),
+            .from_scheduled = has(flags, 18),
+            .legacy = has(flags, 19),
+            .edit_hide = has(flags, 21),
+            .pinned = has(flags, 24),
+            .noforwards = has(flags, 26),
+            .invert_media = has(flags, 27),
+            .offline = has(flags2, 1),
+            .video_processing_pending = has(flags2, 4),
+            .paid_suggested_post_stars = has(flags2, 8),
+            .paid_suggested_post_ton = has(flags2, 9),
             .id = id,
             .from_id = from,
             .from_boosts_applied = boosts,
@@ -169,20 +235,45 @@ pub const TextMessage = struct {
             .reply_to = reply,
             .date = date,
             .message = text,
+            .media = media,
+            .reply_markup = if (has(flags, 6))
+                try response.Object(api.full.ReplyMarkup).decodePrefix(r, limits)
+            else
+                null,
             .entities = if (has(flags, 7)) try Vector(api.full.MessageEntity).decodePrefix(r, limits) else null,
             .views = if (has(flags, 10)) try r.readInt(i32) else null,
             .forwards = if (has(flags, 10)) try r.readInt(i32) else null,
+            .replies = if (has(flags, 23))
+                try response.Object(api.full.MessageReplies).decodePrefix(r, limits)
+            else
+                null,
             .edit_date = if (has(flags, 15)) try r.readInt(i32) else null,
             .post_author = if (has(flags, 16)) try r.readString(limits.max_string_bytes) else null,
             .grouped_id = if (has(flags, 17)) try r.readInt(i64) else null,
+            .reactions = if (has(flags, 20))
+                try response.Object(api.full.MessageReactions).decodePrefix(r, limits)
+            else
+                null,
             .restriction_reason = if (has(flags, 22)) try Vector(api.full.RestrictionReason).decodePrefix(r, limits) else null,
             .ttl_period = if (has(flags, 25)) try r.readInt(i32) else null,
             .quick_reply_shortcut_id = if (has(flags, 30)) try r.readInt(i32) else null,
             .effect = if (has(flags2, 2)) try r.readInt(i64) else null,
+            .factcheck = if (has(flags2, 3))
+                try response.Object(api.full.FactCheck).decodePrefix(r, limits)
+            else
+                null,
             .report_delivery_until_date = if (has(flags2, 5)) try r.readInt(i32) else null,
             .paid_message_stars = if (has(flags2, 6)) try r.readInt(i64) else null,
+            .suggested_post = if (has(flags2, 7))
+                try response.Object(api.full.SuggestedPost).decodePrefix(r, limits)
+            else
+                null,
             .schedule_repeat_period = if (has(flags2, 10)) try r.readInt(i32) else null,
             .summary_from_language = if (has(flags2, 11)) try r.readString(limits.max_string_bytes) else null,
+            .rich_message = if (has(flags2, 13))
+                try response.Object(api.full.RichMessage).decodePrefix(r, limits)
+            else
+                null,
         };
     }
 };
@@ -190,6 +281,7 @@ pub const TextMessage = struct {
 pub const MessageAction = union(enum) {
     set_messages_ttl: struct { period: i32, auto_setting_from: ?i64 },
     channel_create: struct { title: []const u8 },
+    other: response.Object(api.full.MessageAction),
 
     fn decode(r: *tl.Reader, limits: Limits) Error!MessageAction {
         return switch (try r.readInt(u32)) {
@@ -205,7 +297,13 @@ pub const MessageAction = union(enum) {
             // channel history carries, so the channel diff cannot decode
             // without it.
             api.constructor_ids.messageActionChannelCreate => .{ .channel_create = .{ .title = try r.readString(limits.max_string_bytes) } },
-            else => return error.UnexpectedConstructor,
+            else => blk: {
+                r.position -= 4; // Generated decoding includes the constructor.
+                break :blk .{ .other = try response.Object(api.full.MessageAction).decodePrefix(
+                    r,
+                    limits,
+                ) };
+            },
         };
     }
 };
@@ -220,14 +318,28 @@ pub const ServiceMessage = struct {
     date: i32,
     action: MessageAction,
     ttl_period: ?i32,
+    reactions: ?response.Object(api.full.MessageReactions) = null,
+    out: bool = false,
+    mentioned: bool = false,
+    media_unread: bool = false,
+    reactions_are_possible: bool = false,
+    silent: bool = false,
+    post: bool = false,
+    legacy: bool = false,
 
     fn decode(r: *tl.Reader, limits: Limits) Error!ServiceMessage {
         const flags = try r.readInt(u32);
-        // Reactions require another schema family; presence-only bit 9 has no payload.
-        const allowed: u32 = (1 << 1) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 8) | (1 << 9) | (1 << 13) | (1 << 14) | (1 << 19) | (1 << 25) | (1 << 28);
+        const allowed: u32 = 0x1218633a;
         if (flags & ~allowed != 0) return error.UnknownFlags;
         return .{
             .flags = flags,
+            .out = has(flags, 1),
+            .mentioned = has(flags, 4),
+            .media_unread = has(flags, 5),
+            .reactions_are_possible = has(flags, 9),
+            .silent = has(flags, 13),
+            .post = has(flags, 14),
+            .legacy = has(flags, 19),
             .id = try r.readInt(i32),
             .from_id = if (has(flags, 8)) try Peer.decodePrefix(r, limits) else null,
             .peer_id = try Peer.decodePrefix(r, limits),
@@ -235,6 +347,10 @@ pub const ServiceMessage = struct {
             .reply_to = if (has(flags, 3)) try ReplyHeader.decode(r, limits) else null,
             .date = try r.readInt(i32),
             .action = try MessageAction.decode(r, limits),
+            .reactions = if (has(flags, 20))
+                try response.Object(api.full.MessageReactions).decodePrefix(r, limits)
+            else
+                null,
             .ttl_period = if (has(flags, 25)) try r.readInt(i32) else null,
         };
     }
@@ -243,6 +359,8 @@ pub const ServiceMessage = struct {
 pub const Message = union(enum) {
     empty: struct { id: i32, peer: ?Peer },
     text: TextMessage,
+    /// A supported nonempty media object, including any caption; text-only handlers ignore it.
+    media: TextMessage,
     service: ServiceMessage,
 
     pub fn decodePrefix(reader: *tl.Reader, limits: Limits) Error!Message {
@@ -253,7 +371,10 @@ pub const Message = union(enum) {
                 if (flags & ~@as(u32, 1) != 0) return error.UnknownFlags;
                 break :blk .{ .empty = .{ .id = try r.readInt(i32), .peer = if (has(flags, 0)) try Peer.decodePrefix(&r, limits) else null } };
             },
-            api.constructor_ids.message => .{ .text = try TextMessage.decode(&r, limits) },
+            api.constructor_ids.message => blk: {
+                const message = try TextMessage.decode(&r, limits);
+                break :blk if (message.media != null) .{ .media = message } else .{ .text = message };
+            },
             api.constructor_ids.messageService => .{ .service = try ServiceMessage.decode(&r, limits) },
             else => return error.UnexpectedConstructor,
         };
@@ -262,51 +383,15 @@ pub const Message = union(enum) {
     }
 };
 
-fn skipChatPhoto(reader: *tl.Reader, limits: Limits) Error!void {
-    var r = reader.*;
-    switch (try r.readInt(u32)) {
-        api.constructor_ids.chatPhotoEmpty => {}, // chatPhotoEmpty
-        api.constructor_ids.chatPhoto => { // chatPhoto
-            const flags = try r.readInt(u32);
-            if (flags & ~@as(u32, 3) != 0) return error.UnknownFlags;
-            _ = try r.readInt(i64); // photo_id
-            if (has(flags, 1)) _ = try r.readBytes(limits.max_blob_bytes);
-            _ = try r.readInt(i32); // dc_id
-        },
-        else => return error.UnexpectedConstructor,
-    }
-    reader.* = r;
-}
-
-/// chatAdminRights#5fb224d5 carries only presence flags, so the wire shape is
-/// tag plus one int. Unknown permission bits still fail closed: a later layer
-/// that attaches payload to a new bit must not silently shift the stream.
-fn skipChatAdminRights(reader: *tl.Reader) Error!void {
-    var r = reader.*;
-    if (try r.readInt(u32) != api.constructor_ids.chatAdminRights) return error.UnexpectedConstructor;
-    const flags = try r.readInt(u32);
-    const allowed: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15) | (1 << 16) | (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
-    if (flags & ~allowed != 0) return error.UnknownFlags;
-    reader.* = r;
-}
-
-/// chatBannedRights#9f120418 is one flags:int plus the required until_date:int.
-/// Its permission bits fail closed for the same reason as chatAdminRights.
-fn skipChatBannedRights(reader: *tl.Reader) Error!void {
-    var r = reader.*;
-    if (try r.readInt(u32) != api.constructor_ids.chatBannedRights) return error.UnexpectedConstructor;
-    const flags = try r.readInt(u32);
-    const allowed: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 10) | (1 << 15) | (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20) | (1 << 21) | (1 << 22) | (1 << 23) | (1 << 24) | (1 << 25) | (1 << 26) | (1 << 27) | (1 << 28);
-    if (flags & ~allowed != 0) return error.UnknownFlags;
-    _ = try r.readInt(i32); // until_date
-    reader.* = r;
-}
-
 pub const Chat = union(enum) {
     empty: i64,
+    /// The complete ordinary-group payload, including its optional migration target.
+    group: @TypeOf(@as(api.full.Chat, undefined).chat),
     forbidden: struct { id: i64, title: []const u8 },
     channel_forbidden: struct { flags: u32, id: i64, access_hash: i64, title: []const u8, until_date: ?i32 },
     channel: struct { flags: u32, flags2: u32, id: i64, access_hash: i64, title: []const u8, date: i32, participants_count: ?i32 },
+    community: @TypeOf(@as(api.full.Chat, undefined).community),
+    community_forbidden: @TypeOf(@as(api.full.Chat, undefined).communityForbidden),
 
     /// True for real channels and channel-forbidden placeholders.
     pub fn isChannel(self: Chat) bool {
@@ -335,57 +420,29 @@ pub const Chat = union(enum) {
 
     pub fn decodePrefix(reader: *tl.Reader, limits: Limits) Error!Chat {
         var r = reader.*;
-        const value: Chat = switch (try r.readInt(u32)) {
-            api.constructor_ids.chatEmpty => .{ .empty = try r.readInt(i64) },
-            api.constructor_ids.chatForbidden => .{ .forbidden = .{ .id = try r.readInt(i64), .title = try r.readString(limits.max_string_bytes) } },
-            api.constructor_ids.channelForbidden => blk: {
-                const flags = try r.readInt(u32);
-                if (flags & ~@as(u32, (1 << 5) | (1 << 8) | (1 << 10) | (1 << 16)) != 0) return error.UnknownFlags;
-                break :blk .{ .channel_forbidden = .{ .flags = flags, .id = try r.readInt(i64), .access_hash = try r.readInt(i64), .title = try r.readString(limits.max_string_bytes), .until_date = if (has(flags, 16)) try r.readInt(i32) else null } };
-            },
-            api.constructor_ids.channel => blk: {
-                // Real channel. Every optional field is consumed with its exact
-                // wire shape; flag bits this layer does not define fail closed.
-                const flags = try r.readInt(u32);
-                const flags_allowed: u32 = (1 << 0) | (1 << 2) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 11) | (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15) | (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20) | (1 << 21) | (1 << 22) | (1 << 23) | (1 << 24) | (1 << 25) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29) | (1 << 30);
-                if (flags & ~flags_allowed != 0) return error.UnknownFlags;
-                const flags2 = try r.readInt(u32);
-                const flags2_allowed: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15) | (1 << 16) | (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20) | (1 << 21) | (1 << 22);
-                if (flags2 & ~flags2_allowed != 0) return error.UnknownFlags;
-                const id = try r.readInt(i64);
-                const access_hash: i64 = if (has(flags, 13)) try r.readInt(i64) else 0;
-                const title = try r.readString(limits.max_string_bytes);
-                if (has(flags, 6)) _ = try r.readString(limits.max_string_bytes); // username
-                try skipChatPhoto(&r, limits);
-                const date = try r.readInt(i32);
-                if (has(flags, 9)) _ = try Vector(api.full.RestrictionReason).decodePrefix(&r, limits);
-                if (has(flags, 14)) try skipChatAdminRights(&r);
-                if (has(flags, 15)) try skipChatBannedRights(&r);
-                if (has(flags, 18)) try skipChatBannedRights(&r);
-                const participants_count: ?i32 = if (has(flags, 17)) try r.readInt(i32) else null;
-                if (has(flags2, 0)) _ = try Vector(api.full.Username).decodePrefix(&r, limits);
-                if (has(flags2, 4)) _ = try api.full.RecentStory.decodePrefix(&r, limits);
-                if (has(flags2, 7)) _ = try api.full.PeerColor.decodePrefix(&r, limits);
-                if (has(flags2, 8)) _ = try api.full.PeerColor.decodePrefix(&r, limits);
-                if (has(flags2, 9)) _ = try api.full.EmojiStatus.decodePrefix(&r, limits);
-                if (has(flags2, 10)) _ = try r.readInt(i32); // level
-                if (has(flags2, 11)) _ = try r.readInt(i32); // subscription_until_date
-                if (has(flags2, 13)) _ = try r.readInt(i64); // bot_verification_icon
-                if (has(flags2, 14)) _ = try r.readInt(i64); // send_paid_messages_stars
-                if (has(flags2, 18)) _ = try r.readInt(i64); // linked_monoforum_id
-                if (has(flags2, 20)) _ = try r.readInt(i64); // linked_community_id
-                if (has(flags2, 22)) _ = try r.readInt(i32); // pinned_msg_id
-                break :blk .{ .channel = .{
-                    .flags = flags,
-                    .flags2 = flags2,
-                    .id = id,
-                    .access_hash = access_hash,
-                    .title = title,
-                    .date = date,
-                    .participants_count = participants_count,
-                } };
-            },
-            else => return error.UnexpectedConstructor,
+        const decoded = try api.full.Chat.decodePrefix(&r, limits);
+        const value: Chat = switch (decoded) {
+            .chatEmpty => |v| .{ .empty = v.id },
+            .chat => |v| .{ .group = v },
+            .chatForbidden => |v| .{ .forbidden = .{ .id = v.id, .title = v.title } },
+            .community => |v| .{ .community = v },
+            .communityForbidden => |v| .{ .community_forbidden = v },
+            .channelForbidden => |v| .{ .channel_forbidden = .{
+                .flags = v.flags,
+                .id = v.id,
+                .access_hash = v.access_hash,
+                .title = v.title,
+                .until_date = v.until_date,
+            } },
+            .channel => |v| .{ .channel = .{
+                .flags = v.flags,
+                .flags2 = v.flags2,
+                .id = v.id,
+                .access_hash = v.access_hash orelse 0,
+                .title = v.title,
+                .date = v.date,
+                .participants_count = v.participants_count,
+            } },
         };
         reader.* = r;
         return value;
@@ -402,13 +459,125 @@ pub const Update = union(enum) {
     read_messages_contents: struct { messages: Vector(i32), pts: i32, pts_count: i32, date: ?i32 },
     user_typing: struct { user_id: i64, top_msg_id: ?i32, action: enum { typing, cancel } },
     user_status: struct { user_id: i64, status: api.full.UserStatus },
+    message_poll: struct {
+        flags: u32,
+        peer: ?Peer,
+        msg_id: ?i32,
+        top_msg_id: ?i32,
+        poll_id: i64,
+        poll: ?response.Object(api.full.Poll),
+        results: response.Object(api.full.PollResults),
+    },
+    message_poll_vote: struct {
+        poll_id: i64,
+        peer: Peer,
+        options: Vector([]const u8),
+        positions: Vector(i32),
+        qts: i32,
+    },
+    message_reactions: struct {
+        flags: u32,
+        peer: Peer,
+        msg_id: i32,
+        top_msg_id: ?i32,
+        saved_peer_id: ?Peer,
+        reactions: response.Object(api.full.MessageReactions),
+    },
+    bot_message_reaction: struct {
+        peer: Peer,
+        msg_id: i32,
+        date: i32,
+        actor: Peer,
+        old_reactions: Vector(api.full.Reaction),
+        new_reactions: Vector(api.full.Reaction),
+        qts: i32,
+    },
+    bot_message_reactions: struct {
+        peer: Peer,
+        msg_id: i32,
+        date: i32,
+        reactions: Vector(api.full.ReactionCount),
+        qts: i32,
+    },
     new_channel_message: struct { message: Message, pts: i32, pts_count: i32 },
     edit_channel_message: struct { message: Message, pts: i32, pts_count: i32 },
     delete_channel_messages: struct { channel_id: i64, messages: Vector(i32), pts: i32, pts_count: i32 },
     channel_too_long: struct { channel_id: i64, pts: ?i32 },
     channel: struct { channel_id: i64 },
+    /// A known generated Update, fully validated before publication.
+    other: response.Object(api.full.Update),
 
     pub const NewMessage = struct { message: Message, pts: i32, pts_count: i32 };
+
+    pub const Cursor = union(enum) {
+        none,
+        pts: struct { pts: i32, count: i32 },
+        qts: i32,
+        channel: struct { id: i64, pts: i32, count: i32 },
+    };
+
+    /// Reads ordering metadata without advancing any runtime state. Channel-too-long
+    /// is a recovery signal handled by the channel runtime, not an ordered event.
+    pub fn cursor(self: Update) Error!Cursor {
+        return switch (self) {
+            .channel_too_long => .none,
+            inline .new_channel_message, .edit_channel_message => |v| .{ .channel = .{
+                .id = try messageChannel(v.message),
+                .pts = v.pts,
+                .count = v.pts_count,
+            } },
+            .other => |object| switch (try object.value()) {
+                .updateChannelTooLong => .none,
+                inline .updateNewChannelMessage, .updateEditChannelMessage => |v| .{ .channel = .{
+                    .id = try generatedMessageChannel(v.message),
+                    .pts = v.pts,
+                    .count = v.pts_count,
+                } },
+                inline else => |v| payloadCursor(v),
+            },
+            inline else => |v| payloadCursor(v),
+        };
+    }
+
+    fn payloadCursor(value: anytype) Cursor {
+        const T = @TypeOf(value);
+        // Channel participant updates carry qts despite also having channel_id.
+        if (@hasField(T, "qts")) return .{ .qts = value.qts };
+        if (@hasField(T, "pts")) {
+            const count = if (@hasField(T, "pts_count")) value.pts_count else 0;
+            if (@hasField(T, "channel_id")) return .{ .channel = .{
+                .id = value.channel_id,
+                .pts = value.pts,
+                .count = count,
+            } };
+            return .{ .pts = .{ .pts = value.pts, .count = count } };
+        }
+        return .none;
+    }
+
+    fn messageChannel(message: Message) Error!i64 {
+        const peer = switch (message) {
+            .empty => |v| v.peer orelse return error.InvalidFlags,
+            .text, .media => |v| v.peer_id,
+            .service => |v| v.peer_id,
+        };
+        return switch (peer) {
+            .channel => |id| id,
+            else => error.InvalidFlags,
+        };
+    }
+
+    fn generatedMessageChannel(message: api.full.Message) Error!i64 {
+        const peer = switch (message) {
+            .messageEmpty => |v| v.peer_id orelse return error.InvalidFlags,
+            .message => |v| v.peer_id,
+            .messageService => |v| v.peer_id,
+        };
+        return switch (peer) {
+            .peerChannel => |v| v.channel_id,
+            else => error.InvalidFlags,
+        };
+    }
 
     pub fn decodePrefix(reader: *tl.Reader, limits: Limits) Error!Update {
         var r = reader.*;
@@ -433,13 +602,82 @@ pub const Update = union(enum) {
                 if (flags & ~@as(u32, 1) != 0) return error.UnknownFlags;
                 const user_id = try r.readInt(i64);
                 const top = if (has(flags, 0)) try r.readInt(i32) else null;
-                break :blk .{ .user_typing = .{ .user_id = user_id, .top_msg_id = top, .action = switch (try r.readInt(u32)) {
-                    api.constructor_ids.sendMessageTypingAction => .typing,
-                    api.constructor_ids.sendMessageCancelAction => .cancel,
-                    else => return error.UnexpectedConstructor,
-                } } };
+                const action = try api.full.SendMessageAction.decodePrefix(&r, limits);
+                break :blk switch (action) {
+                    .sendMessageTypingAction => .{ .user_typing = .{
+                        .user_id = user_id,
+                        .top_msg_id = top,
+                        .action = .typing,
+                    } },
+                    .sendMessageCancelAction => .{ .user_typing = .{
+                        .user_id = user_id,
+                        .top_msg_id = top,
+                        .action = .cancel,
+                    } },
+                    else => blk_other: {
+                        r = reader.*;
+                        break :blk_other .{ .other = try response.Object(api.full.Update).decodePrefix(
+                            &r,
+                            limits,
+                        ) };
+                    },
+                };
             },
             api.constructor_ids.updateUserStatus => .{ .user_status = .{ .user_id = try r.readInt(i64), .status = try api.full.UserStatus.decodePrefix(&r, limits) } },
+            api.constructor_ids.updateMessagePoll => blk: {
+                const flags = try r.readInt(u32);
+                if (flags & ~@as(u32, 7) != 0) return error.UnknownFlags;
+                break :blk .{ .message_poll = .{
+                    .flags = flags,
+                    .peer = if (has(flags, 1)) try Peer.decodePrefix(&r, limits) else null,
+                    .msg_id = if (has(flags, 1)) try r.readInt(i32) else null,
+                    .top_msg_id = if (has(flags, 2)) try r.readInt(i32) else null,
+                    .poll_id = try r.readInt(i64),
+                    .poll = if (has(flags, 0))
+                        try response.Object(api.full.Poll).decodePrefix(&r, limits)
+                    else
+                        null,
+                    .results = try response.Object(api.full.PollResults).decodePrefix(&r, limits),
+                } };
+            },
+            api.constructor_ids.updateMessagePollVote => .{ .message_poll_vote = .{
+                .poll_id = try r.readInt(i64),
+                .peer = try Peer.decodePrefix(&r, limits),
+                .options = try Vector([]const u8).decodePrefix(&r, limits),
+                .positions = try Vector(i32).decodePrefix(&r, limits),
+                .qts = try r.readInt(i32),
+            } },
+            api.constructor_ids.updateMessageReactions => blk: {
+                const flags = try r.readInt(u32);
+                if (flags & ~@as(u32, 3) != 0) return error.UnknownFlags;
+                break :blk .{ .message_reactions = .{
+                    .flags = flags,
+                    .peer = try Peer.decodePrefix(&r, limits),
+                    .msg_id = try r.readInt(i32),
+                    .top_msg_id = if (has(flags, 0)) try r.readInt(i32) else null,
+                    .saved_peer_id = if (has(flags, 1)) try Peer.decodePrefix(&r, limits) else null,
+                    .reactions = try response.Object(api.full.MessageReactions).decodePrefix(
+                        &r,
+                        limits,
+                    ),
+                } };
+            },
+            api.constructor_ids.updateBotMessageReaction => .{ .bot_message_reaction = .{
+                .peer = try Peer.decodePrefix(&r, limits),
+                .msg_id = try r.readInt(i32),
+                .date = try r.readInt(i32),
+                .actor = try Peer.decodePrefix(&r, limits),
+                .old_reactions = try Vector(api.full.Reaction).decodePrefix(&r, limits),
+                .new_reactions = try Vector(api.full.Reaction).decodePrefix(&r, limits),
+                .qts = try r.readInt(i32),
+            } },
+            api.constructor_ids.updateBotMessageReactions => .{ .bot_message_reactions = .{
+                .peer = try Peer.decodePrefix(&r, limits),
+                .msg_id = try r.readInt(i32),
+                .date = try r.readInt(i32),
+                .reactions = try Vector(api.full.ReactionCount).decodePrefix(&r, limits),
+                .qts = try r.readInt(i32),
+            } },
             api.constructor_ids.updateNewChannelMessage => .{ .new_channel_message = .{ .message = try Message.decodePrefix(&r, limits), .pts = try r.readInt(i32), .pts_count = try r.readInt(i32) } },
             api.constructor_ids.updateEditChannelMessage => .{ .edit_channel_message = .{ .message = try Message.decodePrefix(&r, limits), .pts = try r.readInt(i32), .pts_count = try r.readInt(i32) } },
             api.constructor_ids.updateDeleteChannelMessages => .{ .delete_channel_messages = .{ .channel_id = try r.readInt(i64), .messages = try Vector(i32).decodePrefix(&r, limits), .pts = try r.readInt(i32), .pts_count = try r.readInt(i32) } },
@@ -450,7 +688,13 @@ pub const Update = union(enum) {
                 break :blk .{ .channel_too_long = .{ .channel_id = channel_id, .pts = if (has(flags, 0)) try r.readInt(i32) else null } };
             },
             api.constructor_ids.updateChannel => .{ .channel = .{ .channel_id = try r.readInt(i64) } },
-            else => return error.UnexpectedConstructor,
+            else => blk: {
+                r.position -= 4; // Restore the tag for the generated decoder.
+                break :blk .{ .other = try response.Object(api.full.Update).decodePrefix(
+                    &r,
+                    limits,
+                ) };
+            },
         };
         reader.* = r;
         return value;
@@ -478,7 +722,16 @@ pub const ShortMessage = struct {
 
 pub const Updates = union(enum) {
     too_long,
-    short_sent_message: struct { out: bool, id: i32, pts: i32, pts_count: i32, date: i32, entities: ?Vector(api.full.MessageEntity), ttl_period: ?i32 },
+    short_sent_message: struct {
+        out: bool,
+        id: i32,
+        pts: i32,
+        pts_count: i32,
+        date: i32,
+        media: ?Media = null,
+        entities: ?Vector(api.full.MessageEntity),
+        ttl_period: ?i32,
+    },
     short_message: ShortMessage,
     /// user_id carries from_id; chat_id identifies the group.
     short_chat_message: ShortMessage,
@@ -527,7 +780,10 @@ pub const Updates = union(enum) {
         if (tag != api.constructor_ids.updateShortSentMessage and tag != api.constructor_ids.updateShortMessage and tag != api.constructor_ids.updateShortChatMessage) return error.UnexpectedConstructor;
         const flags = try r.readInt(u32);
         const common: u32 = 2 | 128 | (1 << 25);
-        const allowed = if (tag == api.constructor_ids.updateShortSentMessage) common else common | 16 | 32 | 8192 | 2048 | 4 | 8;
+        const allowed = if (tag == api.constructor_ids.updateShortSentMessage)
+            common | (1 << 9)
+        else
+            common | 16 | 32 | 8192 | 2048 | 4 | 8;
         if (flags & ~allowed != 0) return error.UnknownFlags;
         const id = try r.readInt(i32);
         if (tag == api.constructor_ids.updateShortSentMessage) return .{ .short_sent_message = .{
@@ -536,6 +792,7 @@ pub const Updates = union(enum) {
             .pts = try r.readInt(i32),
             .pts_count = try r.readInt(i32),
             .date = try r.readInt(i32),
+            .media = if (has(flags, 9)) try decodeMedia(r, limits) else null,
             .entities = if (has(flags, 7)) try Vector(api.full.MessageEntity).decodePrefix(r, limits) else null,
             .ttl_period = if (has(flags, 25)) try r.readInt(i32) else null,
         } };

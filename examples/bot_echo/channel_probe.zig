@@ -68,8 +68,8 @@ const Obs = struct {
     }
 };
 
-pub fn main() !void {
-    var env = try std.process.getEnvMap(std.heap.page_allocator);
+pub fn main(init: std.process.Init) !void {
+    var env = try init.minimal.environ.createMap(std.heap.page_allocator);
     defer {
         for ([_][]const u8{ "ZMTPROTO_API_ID", "ZMTPROTO_API_HASH", "ZMTPROTO_BOT_TOKEN" }) |name| {
             if (env.get(name)) |value| std.crypto.secureZero(u8, @constCast(value));
@@ -80,9 +80,9 @@ pub fn main() !void {
     // it into this process when the caller did not already source it; no value
     // is copied into source control or into this binary.
     if (env.get("ZMTPROTO_BOT_TOKEN") == null) {
-        if (std.fs.cwd().openFile("out/bot-test.env", .{})) |file| {
-            defer file.close();
-            const content = try file.readToEndAlloc(std.heap.page_allocator, 4096);
+        if (std.Io.Dir.cwd().openFile(init.io, "out/bot-test.env", .{})) |file| {
+            defer file.close(init.io);
+            const content = try readConfig(file, init.io);
             defer std.heap.page_allocator.free(content);
             var lines = std.mem.splitScalar(u8, content, '\n');
             while (lines.next()) |raw| {
@@ -110,7 +110,7 @@ pub fn main() !void {
     var loop: mox.DefaultLoop = undefined;
     try loop.init(mox.mem.PageAllocator.allocator(), .{ .operations = 8, .resources = 1, .events = 8, .inbox = 0, .file_threads = 0 });
     var client: Client = undefined;
-    try client.init(&loop, null);
+    try client.init(init.io, &loop, null);
     defer {
         client.close() catch |err| fatal("connection close", err);
         loop.shutdown() catch |err| fatal("loop shutdown", err);
@@ -125,7 +125,7 @@ pub fn main() !void {
     var expected_bot_id: i64 = 0;
     if (state_dir) |path| {
         var store: @import("store.zig").Store = undefined;
-        if (store.init(path, credentials)) |_| {
+        if (store.init(init.io, path, credentials)) |_| {
             defer store.deinit();
             var snapshot = store.load(true, allowed) catch store.load(false, null) catch null;
             if (snapshot == null) {
@@ -438,6 +438,7 @@ fn messageId(message: zmt.api.updates.Message) i32 {
     return switch (message) {
         .empty => |value| value.id,
         .text => |value| value.id,
+        .media => |value| value.id,
         .service => |value| value.id,
     };
 }
@@ -445,4 +446,9 @@ fn messageId(message: zmt.api.updates.Message) i32 {
 fn fatal(phase: []const u8, err: anyerror) noreturn {
     std.debug.print("Fatal cleanup error ({s}): {s}\n", .{ phase, @errorName(err) });
     std.process.exit(1);
+}
+
+fn readConfig(file: std.Io.File, io: std.Io) ![]u8 {
+    var reader = file.reader(io, &.{});
+    return reader.interface.allocRemaining(std.heap.page_allocator, .limited(4096));
 }
