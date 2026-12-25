@@ -1,4 +1,4 @@
-//! Opt-in Session verification. Media, album and recovery modes send test messages;
+//! Opt-in Session verification. Media, album, recovery and pair send test messages;
 //! --live-login creates and logs out a disposable user authorization.
 
 const std = @import("std");
@@ -10,7 +10,9 @@ const store = zmt.auth.user_store;
 
 const usage =
     \\Usage: session-probe --live-bot | --live-user | --live-login | --live-media | --live-album | --live-recovery | --help
-    \\All live modes contact Telegram production. Set ZMTPROTO_API_ID unless prompted.
+    \\       session-probe --live-enroll | --live-resume | --live-pair | --live-logout
+    \\All live modes contact Telegram production. Resume and logout use the saved API ID.
+    \\For other live modes set ZMTPROTO_API_ID unless prompted.
     \\Bot: ZMTPROTO_API_HASH, ZMTPROTO_BOT_TOKEN, optional ZMTPROTO_DC (1-5, default 2).
     \\Media: Bot settings and ZMTPROTO_STATE_DIR (existing private absolute directory).
     \\       A new private challenge triggers one test document and one photo.
@@ -25,10 +27,15 @@ const usage =
     \\      ZMTPROTO_DC defaults to 2.
     \\      Checks a temporary encrypted store, identity, dialogs and Saved Messages,
     \\      then logs out only this new login. No messages are sent.
+    \\Windows profile (separate from --live-login): --live-enroll keeps a new login
+    \\      under LOCALAPPDATA with current-user DPAPI protection. --live-resume
+    \\      verifies it; --live-logout revokes it and deletes the local authorization.
+    \\Pair: --live-pair requires a saved profile, Bot settings and ZMTPROTO_BOT_USERNAME.
+    \\      On confirmation send one synthetic user message and one Bot reply.
     \\
 ;
 
-const Mode = enum { bot, user, login, media, album, recovery };
+const Mode = enum { bot, user, login, media, album, recovery, enroll, resume_profile, pair, logout };
 
 fn parse(first: ?[]const u8, extra: ?[]const u8) !?Mode {
     const arg = first orelse return error.ExpectedOneMode;
@@ -40,6 +47,10 @@ fn parse(first: ?[]const u8, extra: ?[]const u8) !?Mode {
     if (std.mem.eql(u8, arg, "--live-recovery")) return .recovery;
     if (std.mem.eql(u8, arg, "--live-user")) return .user;
     if (std.mem.eql(u8, arg, "--live-login")) return .login;
+    if (std.mem.eql(u8, arg, "--live-enroll")) return .enroll;
+    if (std.mem.eql(u8, arg, "--live-resume")) return .resume_profile;
+    if (std.mem.eql(u8, arg, "--live-pair")) return .pair;
+    if (std.mem.eql(u8, arg, "--live-logout")) return .logout;
     return error.InvalidArgument;
 }
 
@@ -63,6 +74,17 @@ fn execute(init: std.process.Init) !void {
     };
 
     try probe(init.io, init.environ_map, mode);
+    const status: ?[]const u8 = switch (mode) {
+        .enroll => "Local profile saved and checked. This login stays active.",
+        .resume_profile => "Profile restored: identity and update state verified.",
+        .logout => "Profile logout confirmed; local authorization removed.",
+        .pair => "Paired check succeeded: user message and Bot reply received.",
+        else => null,
+    };
+    if (status) |message| {
+        std.debug.print("{s}\n", .{message});
+        return;
+    }
     if (mode == .login) {
         std.debug.print("Login probe succeeded: authorization restored, identity, state, dialogs and Saved Messages checked; logged out.\n", .{});
         return;
@@ -136,18 +158,16 @@ fn verify(io: std.Io, env: *const Environment, mode: Mode, session: *Session) !v
     }
     const parent = switch (mode) {
         .album, .media, .recovery => try openMediaParent(io, env),
+        .enroll, .resume_profile, .logout, .pair => return profileCheck(io, env, mode, session),
         .user, .login, .bot => null,
     };
     defer if (parent) |dir| dir.close(io);
     const until = session.now() +| 30 * std.time.ns_per_s;
     switch (mode) {
+        .enroll, .resume_profile, .logout, .pair => unreachable,
         .login => return @import("user_login.zig").run(session, io, env),
         .bot, .media, .album, .recovery => {
-            const bot = try Bot.load(env);
-            try session.connectBot(bot.dc, bot.credentials, until);
-            const account = session.identity() orelse return error.UnexpectedAccountIdentity;
-            if (account != .bot or account.bot != bot.expected_id)
-                return error.UnexpectedAccountIdentity;
+            try connectBot(session, try Bot.load(env), until);
         },
         .user => {
             var saved = try loadUser(io, env);
@@ -186,46 +206,124 @@ test {
     _ = @import("user_login.zig");
     _ = @import("console_input.zig");
     _ = @import("recovery_probe.zig");
+    _ = @import("user_profile.zig");
+    _ = @import("profile_key.zig");
+    _ = @import("paired_check.zig");
 }
 
-fn probe(io: std.Io, env: *const Environment, mode: Mode) !void {
-    var loop: mox.DefaultLoop = undefined;
-    try loop.init(mox.mem.PageAllocator.allocator(), .{
-        .operations = 64,
-        .resources = 8,
-        .events = 64,
-        .inbox = 0,
-        .file_threads = 0,
-    });
-    defer {
-        loop.shutdown() catch |err| fatal(err);
-        loop.deinit() catch |err| fatal(err);
-    }
+fn connectBot(session: *Session, bot: Bot, until: u64) !void {
+    try session.connectBot(bot.dc, bot.credentials, until);
+    const account = session.identity() orelse return error.UnexpectedAccountIdentity;
+    if (account != .bot or account.bot != bot.expected_id) return error.UnexpectedAccountIdentity;
+}
 
-    const session = try std.heap.page_allocator.create(Session);
-    defer std.heap.page_allocator.destroy(session);
-    defer if (mode == .login) std.crypto.secureZero(u8, std.mem.asBytes(session));
-    try session.init(io, &loop, null, .{});
-    const result = verify(io, env, mode, session);
-    // Copy only validated numeric hints before close clears the diagnostics.
+fn profileCheck(io: std.Io, env: *const Environment, mode: Mode, session: *Session) !void {
+    const profile = try @import("user_profile.zig").Profile.open(io, env, mode == .enroll);
+    defer profile.close(io);
+    if (mode == .enroll) return profile.enroll(io, env, session);
+    if (mode == .pair) {
+        const bot = try Bot.load(env);
+        const handle = env.get("ZMTPROTO_BOT_USERNAME") orelse return error.MissingBotUsername;
+        const name = (try @import("zmtproto_mox").peers.usernameRequest(handle)).username;
+        var console = try @import("console_input.zig").Console.init();
+        var prompt: [240]u8 = undefined;
+        const question = "Send one random test message from the saved account to @{s} and one reply from that Bot? " ++
+            "Both messages will remain in this private chat.";
+        try console.confirm(try std.fmt.bufPrint(&prompt, question, .{name}));
+        _ = try profile.restore(io, session, bot.credentials.api_id);
+        var second: Runtime = undefined;
+        try second.init(io);
+        defer second.deinit();
+        const until = second.session.now() +| 30 * std.time.ns_per_s;
+        connectBot(second.session, bot, until) catch |err| {
+            diagnostics(second.session, true);
+            return err;
+        };
+        try @import("paired_check.zig").run(session, second.session, io, name);
+        return second.close();
+    }
+    if (mode == .logout) {
+        var console = try @import("console_input.zig").Console.init();
+        try console.confirm("Log out the saved zmtproto local profile and remove its local authorization? Other Telegram sessions are not affected.");
+    }
+    const id = try profile.restore(io, session, null);
+    if (mode == .logout) return profile.logout(io, session, id);
+    var output: [64 * 1024]u8 = undefined;
+    defer std.crypto.secureZero(u8, &output);
+    const until = session.now() +| 30 * std.time.ns_per_s;
+    _ = try session.getMe(&output, until);
+    _ = try session.startUpdates(until);
+}
+
+fn diagnostics(session: *Session, bot: bool) void {
     if (session.client.retry_after_seconds) |seconds| {
         std.debug.print("Telegram requested a wait of {d} seconds.\n", .{seconds});
-    } else if (mode != .user and mode != .login) {
+    } else if (bot) {
         if (session.client.migration_dc) |dc| {
             if (dc >= 1 and dc <= 5)
                 std.debug.print("Bot authorization requires ZMTPROTO_DC={d}.\n", .{dc});
         }
     }
-    session.close() catch |err| {
-        // Pending I/O may still borrow session storage. Do not unwind past it.
-        session.client.handshake.clear();
-        if (session.client.key) |*key| key.clear();
-        fatal(err);
-    };
+}
+
+// A live session borrows its loop. Never move a runtime after initialization.
+const Runtime = struct {
+    loop: mox.DefaultLoop,
+    session: *Session,
+    closed: bool,
+
+    fn init(self: *Runtime, io: std.Io) !void {
+        try self.loop.init(mox.mem.PageAllocator.allocator(), .{
+            .operations = 64,
+            .resources = 8,
+            .events = 64,
+            .inbox = 0,
+            .file_threads = 0,
+        });
+        errdefer self.shutdown();
+        self.session = try std.heap.page_allocator.create(Session);
+        errdefer std.heap.page_allocator.destroy(self.session);
+        try self.session.init(io, &self.loop, null, .{});
+        self.closed = false;
+    }
+
+    fn shutdown(self: *Runtime) void {
+        self.loop.shutdown() catch |err| fatal(err);
+        self.loop.deinit() catch |err| fatal(err);
+    }
+
+    fn close(self: *Runtime) !void {
+        self.session.close() catch |err| {
+            // Pending I/O may still borrow session storage. Do not unwind past it.
+            self.session.client.handshake.clear();
+            if (self.session.client.key) |*key| key.clear();
+            fatal(err);
+        };
+        self.closed = true;
+        const stats = self.loop.stats();
+        if (stats.active_operations != 0 or stats.active_resources != 0 or
+            stats.completions_queued != 0) return error.CleanupIncomplete;
+    }
+
+    fn deinit(self: *Runtime) void {
+        if (!self.closed) self.close() catch |err| fatal(err);
+        self.shutdown();
+        std.crypto.secureZero(u8, std.mem.asBytes(self.session));
+        std.heap.page_allocator.destroy(self.session);
+    }
+};
+
+fn probe(io: std.Io, env: *const Environment, mode: Mode) !void {
+    var runtime: Runtime = undefined;
+    try runtime.init(io);
+    defer runtime.deinit();
+    const result = verify(io, env, mode, runtime.session);
+    diagnostics(runtime.session, switch (mode) {
+        .bot, .media, .album, .recovery => true,
+        else => false,
+    });
+    try runtime.close();
     try result;
-    const stats = loop.stats();
-    if (stats.active_operations != 0 or stats.active_resources != 0 or
-        stats.completions_queued != 0) return error.CleanupIncomplete;
 }
 
 fn fatal(err: anyerror) noreturn {
@@ -234,6 +332,11 @@ fn fatal(err: anyerror) noreturn {
 }
 
 test "only one explicit live mode enables a session probe" {
+    try std.testing.expectEqual(Mode.enroll, (try parse("--live-enroll", null)).?);
+    try std.testing.expectEqual(Mode.resume_profile, (try parse("--live-resume", null)).?);
+    try std.testing.expectEqual(Mode.pair, (try parse("--live-pair", null)).?);
+    try std.testing.expectEqual(Mode.logout, (try parse("--live-logout", null)).?);
+    try std.testing.expectError(error.ExpectedOneMode, parse("--live-enroll", "--live-pair"));
     try std.testing.expectEqual(Mode.login, (try parse("--live-login", null)).?);
     try std.testing.expectError(error.ExpectedOneMode, parse("--live-login", "--live-user"));
     try std.testing.expectEqual(Mode.bot, (try parse("--live-bot", null)).?);

@@ -16,6 +16,18 @@ pub const Console = struct {
         return .{};
     }
 
+    /// A separate opt-in for actions that outlive the disposable login probe.
+    pub fn confirm(_: *Console, prompt: []const u8) !void {
+        if (builtin.os.tag != .windows) return error.UnsupportedConsole;
+        var label: [384]u16 = undefined;
+        const size = try std.unicode.utf8ToUtf16Le(label[0 .. label.len - 1], prompt);
+        label[size] = 0;
+        // MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2: Enter defaults to No.
+        const result = MessageBoxW(null, label[0..size :0].ptr, wide("zmtproto - Telegram"), 0x124);
+        if (result == 0) return error.LoginDialogFailed;
+        if (result != 6) return error.LoginCanceled;
+    }
+
     /// Returns UTF-8 in output, preserving spaces. The caller must wipe output after use.
     pub fn read(_: *Console, prompt: []const u8, output: []u8) ![]const u8 {
         if (builtin.os.tag != .windows) return error.UnsupportedConsole;
@@ -95,6 +107,7 @@ fn closeDialog(hwnd: Handle, result: isize) isize {
     return 1;
 }
 
+extern "user32" fn MessageBoxW(owner: ?Handle, text: [*:0]const u16, title: [*:0]const u16, style: u32) callconv(.winapi) i32;
 extern "kernel32" fn GetStdHandle(id: u32) callconv(.winapi) ?Handle;
 extern "kernel32" fn GetConsoleMode(handle: Handle, mode: *u32) callconv(.winapi) i32;
 extern "user32" fn DialogBoxParamW(

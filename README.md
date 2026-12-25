@@ -532,6 +532,17 @@ Type or paste one value at a time into the Windows dialog, **not the terminal** 
 
 The probe tests a fresh authorization, an encrypted save/load in a unique directory under `%LOCALAPPDATA%` with a memory-only key, reconnection, identity, update state, one non-pinned dialog and one Saved Messages history entry. It does not print account data, mark messages read or send messages. It removes the temporary checkpoint and attempts to log out only this new authorization. If interrupted, or if logout is not confirmed, check **Settings > Devices** in Telegram for `zmtproto login probe` and end that session there. This mode does not retain a reusable login for `--live-user`.
 
+### Persistent test profile and paired exchange (Windows, opt-in)
+
+Use a private Windows account and a dedicated Telegram test account. Each command runs separately. Unlike the disposable login check, the saved profile remains active between runs.
+
+- `--live-enroll`: confirm persistence, then use the same masked login dialogs. The tool checks the encrypted authorization by reading it back before closing. It refuses an existing or incomplete profile.
+- `--live-resume`: restore the saved session and check the account and update state without a code or Bot settings.
+- `--live-pair`: provide the Bot settings above using the same API ID and set `ZMTPROTO_BOT_USERNAME` to the test Bot handle. Stop competing Bot listeners first. Confirm the destination in the dialog. The tool checks that the handle resolves to the authenticated Bot, sends one random challenge from the saved account and verifies the Bot's private reply to that message. Both messages remain. Ambiguous sends are not retried.
+- `--live-logout`: confirm revocation of this profile. Only after the server confirms logout does the tool remove the saved authorization and key.
+
+The exclusive profile directory is `%LOCALAPPDATA%\zmtproto-user-profile`. Windows DPAPI protects the random store key for the current Windows user, not against other programs running as that user. Never share or commit the directory. If enrollment is interrupted, the profile is inaccessible or logout fails, check **Settings > Devices** in Telegram for `zmtproto local profile`. Removing files alone does not revoke a login.
+
 ### One-shot media round trip (opt-in)
 
 Use the same Bot settings, set `ZMTPROTO_STATE_DIR` to an existing private absolute directory and run `session-probe --live-media`. After identity verification it prints a fresh challenge. Send that exact text in a private chat with the test Bot within ten minutes. Only the first matching sender receives a synthetic document and photo. The probe downloads the confirmed document, verifies its SHA-256 and removes its per-run files. Never include the challenge in a group. Neither send is retried on an ambiguous result.

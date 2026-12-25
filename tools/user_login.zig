@@ -10,10 +10,21 @@ const user = zmt.auth.user;
 const store = zmt.auth.user_store;
 const timeout = 30 * std.time.ns_per_s;
 
+pub const profile_device = "zmtproto local profile";
+
+/// Only for an explicitly requested, persistent login. The caller owns rollback.
+pub fn enroll(session: *Session, env: *const Environment, console: *Console) !i64 {
+    var app = try App.load(env, console);
+    defer std.crypto.secureZero(u8, &app.hash);
+    app.persistent = true;
+    return finish(session, console, try begin(session, console, &app));
+}
+
 const App = struct {
     api_id: i32,
     hash: [32]u8,
     dc: i32,
+    persistent: bool = false,
 
     fn load(env: *const Environment, console: anytype) !App {
         const dc = env.get("ZMTPROTO_DC") orelse "2";
@@ -32,7 +43,7 @@ const App = struct {
     fn metadata(self: *const App) zmt.api.connection.Init {
         return .{
             .api_id = self.api_id,
-            .device_model = "zmtproto login probe",
+            .device_model = if (self.persistent) profile_device else "zmtproto login probe",
             .system_version = @tagName(@import("builtin").os.tag),
             .app_version = "0.0.0",
         };
