@@ -41,7 +41,7 @@ const frame = try zmtproto.transport.intermediate.encodeFrame(
 
 See [API](#api) for codecs, supported updates, session handling, buffer lifetimes and transport integration.
 
-The persistent private-text Bot example is covered in [Bot example](#bot-example), including credentials, build and run commands, bounded runs, shutdown and delivery limits. `--echo` replies only to the single user named by `ZMTPROTO_ALLOWED_USER_ID`.
+The persistent private-text Bot example is covered in [Bot example](#bot-example), including credentials, build and run commands, bounded runs, shutdown and delivery limits. `--echo` replies only to the single user named by `ZMTPROTO_ALLOWED_USER_ID`; `--echo-first` is a bounded one-shot mode that learns one private sender in memory and does not persist that user ID.
 
 Load the local ignored `out/bot-test.env` in your own shell and pass `--state-dir` explicitly; no launcher script is shipped. The example restores authorization, reconnects, and fills supported private-text update gaps; unknown send outcomes are retained without automatic resubmission.
 
@@ -51,7 +51,7 @@ Use Zig 0.17.1. Runtime codecs use caller-provided storage; the socket backend i
 
 ### API codecs
 
-`schema/api.tl` and `schema/pfs.tl` generate the layer-234 type and method catalog in `api.full`, with constructor IDs in `api.constructor_ids`. Method types expose their response type as `Result`. The bounded message, synchronization, file-transfer and DC helpers use these codecs while retaining their application-specific validation. Regeneration and its checks run offline:
+`schema/api.tl` and `schema/pfs.tl` generate the layer-238 type and method catalog in `api.full`, with constructor IDs in `api.constructor_ids`. Method types expose their response type as `Result`. The bounded message, synchronization, file-transfer and DC helpers use these codecs while retaining their application-specific validation. Regeneration and its checks run offline:
 
 ```sh
 zig build generate-api
@@ -78,11 +78,11 @@ Generated `encode` uses a depth budget of 64. Use `encodeWithLimits(writer, limi
 
 `api.messages.SendMessage` encodes a text-only `messages.sendMessage` request with a selected user, chat, channel, or self peer. Set a nonzero `random_id` once per logical message and retain it if deliberately retrying. The local byte bound is 16384; Telegram also applies its own text and permission limits. Optional `silent` and `no_webpage` flags are supported. No automatic retry or recipient lookup is performed.
 
-`api.updates.Updates.decode` supports all seven Updates envelopes and validates every nested update, user and chat before returning borrowed views. Common updates retain their existing named variants; all other known layer-234 updates are available as validated `Update.other` views. `try update.cursor()` separates global pts, independent qts and per-channel pts. Unknown constructors and flags still fail atomically.
+`api.updates.Updates.decode` supports all seven Updates envelopes and validates every nested update, user and chat before returning borrowed views. Common updates retain their existing named variants; all other known layer-238 updates are available as validated `Update.other` views. `try update.cursor()` separates global pts, independent qts and per-channel pts. Unknown constructors and flags still fail atomically.
 
 `Message.media` accepts every pinned `MessageMedia` constructor, including photo, document, webpage, location, contact, poll, dice, game, invoice and story payloads. Absent media and `messageMediaEmpty` remain `.text`. Captions, rich reply/quote data, attached markup/reactions and the remaining pinned message metadata are validated borrowed values subject to configured limits. Call `.value()` before reusing the receive buffer.
 
-Selected standalone updates include `message_poll`, `message_poll_vote`, `message_reactions`, `bot_message_reaction` and `bot_message_reactions`. Their payloads retain the pinned layer-234 fields and borrowed nested views. The Bot ignores their business effects; vote and bot-reaction events still advance the independent `qts` sequence, with duplicate and gap checks.
+Selected standalone updates include `message_poll`, `message_poll_vote`, `message_reactions`, `bot_message_reaction` and `bot_message_reactions`. Their payloads retain the pinned layer-238 fields and borrowed nested views. The Bot ignores their business effects; vote and bot-reaction events still advance the independent `qts` sequence, with duplicate and gap checks.
 
 `Message.service` accepts all pinned service actions and reactions. Existing TTL/channel-create variants remain available; other actions retain generated typed views. The echo application creates no replies for service or media messages, while their update cursors still participate in recovery.
 
@@ -114,6 +114,43 @@ Use `receiveAuthenticatedWithStorage(view, local_now, monotonic_now, expansion, 
 
 API notifications appear as `event.message.message.updates` on the RPC session (or `event.message.updates` on the client session) with `response=null`. Their message-ID parity, content sequence, replay and ACK rules are checked alongside service messages and RPC results, including mixed containers. A malformed member or insufficient capacity rejects the entire packet without committing either session or RPC state. The caller must ignore output arrays on error. A connection intended for notifications must subscribe through normal API requests; the identity-only probe deliberately uses `invokeWithoutUpdates`.
 
+### Existing user accounts
+
+`auth.user.Login` runs on a serialized `zmtproto_mox.Client` with a permanent main-DC key. Use a new login per connection, an exclusive scratch buffer (for example 32 KiB), and absolute deadlines from the client clock. Scratch must not overlap the input or client buffers. The following steps assume an initialized client and caller-supplied UI functions that return mutable, caller-owned input buffers:
+
+```zig
+var login: zmtproto.auth.user.Login = .{};
+defer login.clear();
+var scratch: [32 * 1024]u8 = undefined;
+defer client.close() catch @panic("client cleanup failed");
+try client.open(dc);
+try login.sendCode(client, .{
+    .init = metadata,
+    .api_hash = api_hash,
+    .phone = international_number,
+}, &scratch, deadlineFromNow(client));
+if (login.state == .code) {
+    const code = try readCode(login.state.code);
+    defer std.crypto.secureZero(u8, code);
+    try login.signIn(client, code, &scratch, deadlineFromNow(client));
+}
+if (login.state == .password) {
+    const password = try readPassword();
+    defer std.crypto.secureZero(u8, password);
+    try login.checkPassword(client, password, &scratch, deadlineFromNow(client));
+}
+if (login.state != .authorized) return error.LoginIncomplete;
+var saved = try login.snapshot(client);
+defer saved.clear();
+try zmtproto.auth.user_store.save(io, private_dir, &storage_key, &saved);
+```
+
+The owner must close the client on every exit, including failed opens, before freeing it or shutting down its loop. Do not log login inputs or pass them on the command line. `metadata` is `api.connection.Init`; the phone number uses `+` and international digits. App, SMS, voice, SMS word and SMS phrase codes are supported. Email setup, payment, signup and other delivery methods stop explicitly. A password prompt uses a fresh Telegram SRP challenge; it never sends the password. SRP derivation is synchronous and its CPU work is not interruptible.
+
+Only retry manually while the corresponding `.code` or `.password` state remains active. Three server rejections close that step. Respect `client.retry_after_seconds`; only a `.login` redirect in `client.migration` warrants restarting on the indicated DC. Never automatically replay an uncertain request.
+
+Keep a dedicated random 32-byte `storage_key` outside the private, single-writer directory. The encrypted `user-authorization.bin` contains the application and user IDs and permanent authorization, not the phone, code, password or live session. Authentication cannot detect rollback. On a new initialized **unopened** client, call `auth.user_store.load(io, private_dir, &storage_key, metadata.api_id, expected_user_id)`, then `login.restore(client, metadata, &saved, &scratch, until)`. This opens a fresh session and verifies the expected non-Bot self user before publishing the account. Clear each snapshot after use. After a confirmed `login.logOut(client, &scratch, until)`, call `auth.user_store.remove(io, private_dir)` and close the client. Deleting the file alone does not revoke authorization.
+
 ### Authentication and encryption
 
 `auth.tl.encode` and `auth.tl.decode` handle the auth-key exchange objects, including `req_pq_multi`, `resPQ`, the RSA/DH requests and inner data, and the three DH results. Integer fields use TL little-endian order; `pq`, `p`, `q`, DH public values, and primes are unsigned big-endian byte strings. Decoded byte strings borrow the input; `resPQ` fingerprints use a caller-supplied `[]u64`. Parsing supports explicit byte and vector limits. Use `decodePrefix` only when parsing inner data followed by separately checked random padding.
@@ -127,6 +164,173 @@ Use `auth.handshake.Handshake.start(io, dc)` to create the first TL request. Pas
 `crypto.rsa.encryptAttempt` performs one RSA_PAD attempt with caller-supplied randomness. Supply fresh CSPRNG padding and a fresh 32-byte temporary key; retry `RetryWithNewKey` with another key. A `PublicKey` value does not establish trust: obtain public keys from an authenticated source before matching server fingerprints. `crypto.dh.Parameters` accepts only Telegram's published safe prime, checks the generator and strict public-value range, and rejects unknown primes. DH exponents must be fresh CSPRNG-generated 256-byte values and erased by the caller after use. Cryptographic arithmetic uses Zig's `std.crypto.ff`; the library makes no end-to-end side-channel guarantee. See the official [auth-key protocol](https://core.telegram.org/mtproto/auth_key), [MTProto 2.0 description](https://core.telegram.org/mtproto/description), and [security guidelines](https://core.telegram.org/mtproto/security_guidelines).
 
 ### Transports
+
+#### Account session and text events
+
+Use `zmtproto_mox.Session` for a serialized Bot or existing-user connection. It owns a `Client` and its login state, not the dedicated Mox loop or business cursors. Allocate the session in final storage; do not copy it or issue raw operations on its driver. For smaller frame limits use `SessionWithClient(ClientWithLimits(Loop, frame_bytes, expansion_bytes))`.
+
+This example assumes an initialized loop, a caller-owned stop flag, Bot credentials, a destination `api.messages.InputPeer` and application callbacks. All deadlines are absolute monotonic nanoseconds.
+
+```zig
+const session = try allocator.create(zmtproto_mox.Session);
+defer allocator.destroy(session);
+try session.init(io, loop, &stop, .{
+    .context = context,
+    .on_updates = onUpdates,
+    .on_text = onText,
+});
+defer session.close() catch @panic("session cleanup failed");
+try session.connectBot(dc, credentials, session.now() + 30 * std.time.ns_per_s);
+const account = session.identity().?;
+const baseline = try session.startUpdates(session.now() + 15 * std.time.ns_per_s);
+try reconcile(account, baseline);
+const random_id = try zmtproto_mox.newRandomId(io);
+const message_id = try session.sendText(.{
+    .peer = destination,
+    .message = text,
+    .random_id = random_id,
+}, session.now() + 15 * std.time.ns_per_s);
+try recordConfirmation(random_id, message_id);
+_ = try session.poll(session.now() + std.time.ns_per_s);
+```
+
+For an existing user, replace `connectBot` with `connectUser(dc, start, until)` and pass the returned `.code` or `.password` challenge to the UI. Submit input through `signIn(code, until)` or `checkPassword(password, until)` until `.authorized`. A failed attempt is retryable only while `session.login.state` still holds that challenge. `identity()` reports a verified `.bot` or `.user`. Clear copies from `botSnapshot()` or `userSnapshot()` after protected storage. `restoreBot` and `restoreUser` verify the expected account on a fresh connection. `close()` disconnects without logging out; a successful close permits reuse. `logOutUser` revokes user authorization; remove the stored snapshot only on confirmed success, then close even on failure.
+
+`startUpdates` obtains a baseline; it does not recover missing updates. `poll` processes one frame and returns the number of update envelopes, zero for a service frame, or null on idle timeout. Drive polling and `heartbeat()` from the owner. An RPC can also deliver events. For each envelope, `on_updates` runs before `on_text` for new and edited plain text in wire order. Inspect `outgoing` before responding. Captions and sent receipts are not text events. Copy borrowed data before returning; queue follow-up work instead of calling back into the session. A callback failure stops the batch before ACK and requires closing the connection. The application owns deduplication, cursor persistence and gap recovery, including notifications received before identity verification.
+
+`sendText` requires one nonzero random ID per logical send. Persist the intent before sending if restart recovery matters. An uncorrelated result, timeout or callback failure can leave delivery uncertain; the session never retries a send. Use `session.client.retry_after_seconds` and `session.client.migration` for server-directed waits and redirects.
+
+#### Following global and channel updates across disconnects
+
+After verifying the account, use `session.follow` instead of driving `startUpdates`, `poll` and heartbeats yourself. It blocks on the owning thread. A finite frame budget is useful for returning to queued application work. For users, pass the same non-secret connection metadata used for login; omit `user_init` for Bots.
+
+```zig
+const current = try session.follow(.{
+    .dir = private_cursor_dir,
+    .user_init = metadata,
+    .max_frames = 100,
+    .retry = .{ .max_attempts = 4 },
+}, session.now() + 60 * std.time.ns_per_s);
+try recordProgress(current);
+```
+
+- Use one private, single-writer directory per account. With no saved cursor, the first successful `updates.getState` establishes a baseline, **not** a history import. Later calls recover from the last saved global pts/qts/date/seq. A different API ID, account or account kind must not reuse that directory. This is not an authorization file or a defense against malicious edits or rollback.
+- The loop reconnects only on transient transport failures. It drains the old connection, restores the in-memory authorization on a new session, verifies the same identity and requests differences. The first attempt is immediate; later attempts use capped exponential backoff and jitter. The budget covers the entire call. Cancellation, flood waits, migration, failed callbacks and storage errors stop the loop. No business RPC is replayed. After a stream error, close the session; retain storage until cleanup succeeds.
+- `on_updates` sees original live envelopes. `on_difference` sees each borrowed global recovery page before its text callbacks. The global cursor suppresses stale ordered texts; a mixed raw envelope can still contain duplicates. Effects must be idempotent: callbacks run before cursor replacement and a crash between them can redeliver work. Business RPCs outside `follow` are not covered by its cursor.
+- An incomplete, regressing, stalled or oversized difference stops recovery rather than resetting to a fresh baseline. The default page budget is 64 per catch-up. Completed pages stay committed. Reconcile `DifferenceTooLong` explicitly; never delete the cursor as an automatic retry.
+
+To follow up to 32 known channels or supergroups, add `.channels = &.{.{ .peer = channel_peer, .initial_pts = dialog_pts }}` to the options above. Each channel requires its own valid access hash and a trusted positive initial pts, not the account pts. The first call pins that baseline in `channel-{id}-cursor.bin`. Later calls always resume from disk. Access hashes are supplied each time, never stored in these files. Keep the watch list unchanged for the call.
+
+On startup, reconnect, global recovery or a newer channel hint, `follow` queries `updates.getChannelDifference`. This trades extra read RPCs for one authoritative text source per watched channel. Live and global raw callbacks can still see hints; watched texts come only from channel pages. `on_channel_difference(context, channel_id, page)` receives each borrowed non-empty-form page before `on_text`. Its checkpoint advances after both callbacks succeed, before acknowledging the page. Each channel has its own page budget. Reconcile `ChannelDifferenceTooLong` explicitly. Unwatched channels retain live delivery without automatic recovery.
+
+#### Replies, edits, forwarding and deletion
+
+These methods issue one RPC per call. They do not automatically resend after an error. Keep input slices unchanged until the call returns, including during event callbacks. A timeout, callback rejection or missing confirmation can leave the server-side outcome unknown. Reconcile before attempting another write.
+
+```zig
+const reply_id = try session.replyText(original_id, .{
+    .peer = destination,
+    .message = text,
+    .random_id = try zmtproto_mox.newRandomId(io),
+}, session.now() + timeout_ns);
+const edited_id = try session.editMessage(.{
+    .peer = destination,
+    .id = reply_id,
+    .message = replacement,
+}, session.now() + timeout_ns);
+try recordEdit(edited_id);
+```
+
+- `replyText` replies within the destination dialog. `editMessage` replaces nonempty text or a media caption and requires a unique edit update matching the dialog and message ID. Neither method schedules messages or edits inline results.
+- `forwardMessages(.{ .from_peer = source, .to_peer = destination, .ids = ids, .random_ids = random_ids }, until)` accepts 1–100 distinct positive message IDs, each paired with a distinct nonzero random ID. `receipt.ids()` borrows the receipt, not the network buffer, and follows input order. Missing or conflicting mappings never return partial success; Telegram may still have forwarded some messages.
+- `deleteMessages` requires 1–100 distinct positive IDs and an explicit `.scope`. **Account deletion has no peer filter**: `.{ .account = .{} }` uses account-wide non-channel IDs. It leaves `revoke` off unless explicitly requested. For a channel or supergroup use `.{ .channel = .{ .id = channel_id, .access_hash = hash } }`; this is not a local-only deletion and never falls back to account scope. The result's `pts` and `pts_count` describe the corresponding update stream, not how many messages were deleted. No cursor is committed automatically.
+
+#### Profile, username and conversation reads
+
+`session.getMe(output, until)` reads the verified account's profile, including optional names and username. `session.resolveUsername(name, output, until)` accepts a bare username or `@handle` and returns an account-local `api.messages.InputPeer` for `sendText` or history. Both work without `startUpdates`. Only user accounts can call `getDialogs` and `getHistory`; Bot calls fail locally with `UserAccountRequired`.
+
+Each call uses one caller-owned response buffer and an absolute deadline. Profile fields and page vectors borrow the buffer; consume or copy them before overwriting it. The resolved peer and pagination parameters are values. Use a separate buffer if two pages must coexist. An undersized buffer returns `NoSpace` without a retry.
+
+```zig
+const peer = try session.resolveUsername(handle, output, session.now() + timeout_ns);
+const page = try session.getHistory(
+    .{ .peer = peer, .limit = 25 },
+    output,
+    session.now() + timeout_ns,
+);
+var messages = page.messages.iterator();
+while (try messages.next()) |item| {
+    if (item == .message) try consume(item.message.id, item.message.message);
+}
+if (page.next) |older| {
+    const previous = try session.getHistory(older, output, session.now() + timeout_ns);
+    try consumePage(previous);
+}
+```
+
+`getDialogs(.{ .limit = 25 }, output, until)` returns dialogs, top messages and peer tables. For another page, set `options.offset` to the non-null result of `try page.nextOffset()` and keep the folder selection unchanged. Both list methods accept limits from 1 to 100 and never commit update cursors. History continuation moves toward older messages using an exclusive message ID; it does not reconstruct deleted content.
+
+#### Contacts, membership and permissions
+
+Use account-local peers from `resolveUsername` or the side tables returned by a read. As with history, consume or copy all borrowed results before reusing `output`.
+
+- **User accounts only:** `getContacts`, `searchContacts`, `addContact`, `deleteContacts`, `checkInvite`, `joinChannel` and `joinInvite`. Bot sessions reject these locally with `UserAccountRequired`. Search queries Telegram's directory; it is not a filter on the saved address book.
+- **Both account types, subject to server permissions:** `getChatInfo`, `getMembers`, `getMember`, `exportInvite`, `leaveChat`, `editAdmin` and `restrictMember`. For a basic group use `getChatInfo` for visible participants. Member pages and permission changes target channels and supergroups.
+
+For channels and supergroups, pass an explicit user or `.self` to `getMember`. `getMembers` accepts a limit of 1–200 and a `.recent`, `.admins`, `.bots` or `.search` filter. Set `.query` only for `.search` and keep the same filter across pages. For `exportInvite` choose either approval (`.request_needed`) or an optional usage limit (1–99,999), not both.
+
+```zig
+const page = try session.getMembers(.{
+    .channel = channel,
+    .limit = 50,
+    .offset = offset,
+}, output, deadline);
+var members = page.participants.iterator();
+while (try members.next()) |entry| try consumeMember(entry);
+if (page.next_offset) |next| try saveOffset(next);
+```
+
+`checkInvite` inspects a private invite without joining. `joinInvite` accepts a raw hash or an HTTPS `t.me/+…` or `t.me/joinchat/…` link. Only `.joined` confirms membership. `.requested` means approval is pending; `.web_view` returns identifiers but does not launch a web flow. Treat invite links and contact data as private. `exportInvite` creates a new link; do not automatically retry it or other mutations after an ambiguous failure.
+
+Administrative writes replace rights rather than merging them. Inspect current rights before granting or removing them. For restrictions, choose `.clear`, `.mute` or `.ban` explicitly. A temporary `.until` is an absolute Unix timestamp in seconds, not the monotonic nanosecond RPC deadline. Permanent restrictions require `.forever`. `leaveChat` removes only the current account; it does not revoke basic-group history.
+
+#### Session media transfers
+
+On an authorized Bot or user session, use one private, readable state directory per **logical** send or download. The caller opens each source with a shared lock, keeps it unchanged through the call, and closes the file and directories. Open directories with `.iterate = true`. The session pools auxiliary DC connections on demand and closes them before releasing its main connection. The session stop flag and the absolute deadline apply across the transfer.
+
+```zig
+const photo = try zmtproto_mox.files.openSource(io, source_dir, "picture.jpg");
+defer photo.close(io);
+const sent_id = try session.sendPhoto(.{
+    .peer = destination,
+    .state_dir = photo_state,
+}, .{
+    .file = photo,
+    .name = "picture.jpg",
+    .caption = "Field notes",
+    .kind = .{ .photo = .{} },
+}, session.now() + timeout_ns);
+try recordMessage(sent_id);
+```
+
+Use `sendDocument` with `.kind = .{ .document = .{ .mime_type = "application/pdf" } }`. For an album, pass 2–10 `zmtproto_mox.media.Item` values to `session.sendAlbum(options, items, until)`. Each item uses a separate upload checkpoint. The returned receipt owns the confirmed message IDs in input order. Telegram still enforces file formats, grouping rules and account permissions.
+
+Resume with the original directory, sources, captions and destination. Completed journal entries return their saved result without sending or dispatching events again. A missing confirmation does not mean rejection: reconcile uncertain sends externally instead of starting a new operation. Transfer state can include private message data and is not an encrypted login store.
+
+For an ordinary downloadable history message, keep the history buffer intact and choose your own local basename. Use a separate destination directory; never derive a path from untrusted metadata.
+
+```zig
+const source = try zmtproto_mox.download.Source.fromMessage(item);
+const completed = try session.downloadMedia(.{
+    .source = source,
+    .state_dir = download_state,
+    .dir = destination_dir,
+    .name = "attachment.bin",
+}, session.now() + timeout_ns);
+try recordDigest(completed.digest);
+```
+
+Supply `.expected_sha256` when an independent digest is known. Retain partial files and checkpoints together for verified resume. Existing unrelated targets are never overwritten. Respect chat restrictions; `fromMessage` checks message-level protection and expiration flags, not permissions on the enclosing chat.
 
 #### Live mox client
 
@@ -164,7 +368,7 @@ Configure credentials in the process environment:
 | `ZMTPROTO_API_HASH` | Application hash |
 | `ZMTPROTO_BOT_TOKEN` | Test Bot token |
 | `ZMTPROTO_DC` | Production main DC from 1 through 5; defaults to 2 |
-| `ZMTPROTO_ALLOWED_USER_ID` | Positive numeric user ID allowed to receive echoes; required by `--echo` |
+| `ZMTPROTO_ALLOWED_USER_ID` | Positive numeric user ID allowed to receive echoes; required by `--echo`, not read for `--echo-first` |
 | `ZMTPROTO_STATE_DIR` | Explicit directory for the encrypted authorization, cursor and reply checkpoint; may also be passed with `--state-dir` |
 
 Keep credentials out of source files and arguments. The example reads only process environment variables and does not load an env file automatically. A local env file can be kept under the ignored `out/` directory and loaded by your shell. Logs contain connection state, numeric error codes, and confirmation IDs; message text, reply bodies and credentials are omitted.
@@ -188,6 +392,12 @@ Listen without sending replies:
 zig build run-bot-echo -Dwith-mox=true -Doptimize=safe -- --listen
 ```
 
+For a temporary test Bot, use `--echo-first` without an allowed user ID. It reuses a listener's saved authorization if present, starts at the current update state and leaves the existing checkpoint unchanged. After `Bot ready`, send a new private text. Only the first non-empty incoming private text gets a reply, even if several arrive together. The process exits on confirmation or timeout (120 seconds by default, including when duration is zero). Group and channel messages are ignored.
+
+```sh
+zig build run-bot-echo -Dwith-mox=true -Doptimize=safe -- --echo-first --state-dir /path/to/state
+```
+
 After setting the allowed user ID, echo that user's incoming private text:
 
 ```sh
@@ -206,8 +416,9 @@ zig build run-bot-echo -Dwith-mox=true -Doptimize=safe -- --echo --max-replies 1
 | --- | --- |
 | `--listen` | Receive-only mode; also the default |
 | `--echo` | Enable replies to the configured allowed user |
+| `--echo-first` | One-shot reply to the first new non-empty private text; no allowed-user setting or actor ID persistence |
 | `--duration N` | Limit the run including reconnection/backoff; 0 means no time limit, maximum 86400. An active bounded connect/RPC operation can finish after this limit. |
-| `--max-replies N` | Stop after N additional confirmed replies in this invocation; only valid in echo mode, 0 means no limit |
+| `--max-replies N` | Stop after N additional confirmed replies in this invocation; valid in echo modes, 0 means no limit (`--echo-first` always uses 1) |
 | `--stop-file PATH` | Stop when this file exists; checked between short polls |
 | `--state-dir PATH` | Explicit checkpoint directory; overrides `ZMTPROTO_STATE_DIR` |
 | `--reconnect-after N` | Once per run, deliberately disconnect after N connected seconds to check recovery; 0 disables it |
@@ -247,7 +458,7 @@ Each logical reply receives one nonzero random ID. The queue retains it through 
 
 An unresolved saved reply pauses automatic sending while update recovery continues. After checking the conversation, use `--discard-unknown` to remove that reply explicitly and resume the remaining queue. Its source message stays in the deduplication window. This operation does not count as a delivery confirmation. A rejected reply stops future runs using that checkpoint; retain it for diagnosis instead of bypassing it automatically.
 
-The default application remains an allowed-private-text echo. Explicit `--group`/`--channel` options add peer whitelists; removing a peer with queued sends is rejected. `--interactive` enables allowed-user callback acknowledgments and private inline echo answers, with copied durable queues and at most three conservative attempts. Media captions, service messages, poll notifications and reactions do not become text replies. `zmt.interactions` separately exposes executable poll creation/voting/closing/results, reaction add/remove and callback/inline-answer APIs. Protocol coverage is pinned to layer 234; limits remain explicit and no malformed or unknown TL object is silently skipped.
+The default application remains an allowed-private-text echo. Explicit `--group`/`--channel` options add peer whitelists; removing a peer with queued sends is rejected. `--interactive` enables allowed-user callback acknowledgments and private inline echo answers, with copied durable queues and at most three conservative attempts. Media captions, service messages, poll notifications and reactions do not become text replies. `zmt.interactions` separately exposes executable poll creation/voting/closing/results, reaction add/remove and callback/inline-answer APIs. Protocol coverage is pinned to layer 238; limits remain explicit and no malformed or unknown TL object is silently skipped.
 
 If authentication works but no updates arrive, check the selected DC and that the sender has started the Bot. Avoid running several subscribed sessions for the same test Bot during a one-message check: updates can be distributed across active sessions. The identity probe uses `invokeWithoutUpdates` and does not subscribe.
 
@@ -298,6 +509,28 @@ zig build run-encrypted-ping-probe -Dwith-mox=true -Dwith-auth-probe=true -- --d
 The ping probe uses a fresh random session, checks the authenticated reply and both pong correlation IDs, and sends any required service acknowledgments. It does not authenticate an account or call an API method.
 
 Both run steps make a live connection to Telegram production and always execute rather than reusing a cached network result. A shared network deadline defaults to 30 seconds; `--duration N` accepts 1 through 120 seconds. Cleanup has a separate SDK limit of 15 seconds. The ping probe retries only a correlated salt rejection and stops on a message-time rejection or a failed send. Trust is limited to the pinned official main-DC RSA key. Success is reported only after the key is cleared and all loop operations, resources and queued completions have drained.
+
+### Session account check (opt-in)
+
+Build the probe without credentials. Run the installed binary with exactly one live mode only after configuring the environment in a private local shell. Never put credentials in command arguments, logs or the repository. Use a dedicated test account and close or clear the shell afterward.
+
+```sh
+zig build build-session-probe -Dwith-mox=true -Dwith-auth-probe=true -Doptimize=safe
+./zig-out/bin/session-probe --help
+```
+
+- `--live-bot` requires `ZMTPROTO_API_ID`, `ZMTPROTO_API_HASH` and `ZMTPROTO_BOT_TOKEN`. It creates a fresh Bot authorization on `ZMTPROTO_DC` (1–5, default 2). Respect server migration and wait hints; the probe does not retry.
+- `--live-user` requires `ZMTPROTO_API_ID`, `ZMTPROTO_USER_ID`, an absolute private `ZMTPROTO_USER_STORE_DIR` containing an existing SDK user authorization and its separate `ZMTPROTO_USER_STORE_KEY` (64 hexadecimal digits). Stop other clients using that authorization first. This mode does not request a login code.
+
+Both modes verify the expected identity through `Session.getMe` and read `updates.getState` under a shared 30-second deadline. Neither sends messages, persists local state nor calls logout. On Windows use `.\zig-out\bin\session-probe.exe`.
+
+### One-shot media round trip (opt-in)
+
+Use the same Bot settings, set `ZMTPROTO_STATE_DIR` to an existing private absolute directory and run `session-probe --live-media`. After identity verification it prints a fresh challenge. Send that exact text in a private chat with the test Bot within ten minutes. Only the first matching sender receives a synthetic document and photo. The probe downloads the confirmed document, verifies its SHA-256 and removes its per-run files. Never include the challenge in a group. Neither send is retried on an ambiguous result.
+
+For a separate check, run `session-probe --live-album` with the same settings. Send its fresh challenge privately within 30 minutes. The Bot sends a two-photo album, then replies to the challenge, edits its reply and revokes only that reply. The album and your command remain. An interrupted run may leave the temporary reply in the chat; the probe does not retry or delete previous messages.
+
+For an offline gap on a real Bot, run `session-probe --live-recovery` with the same settings. The probe saves an isolated cursor and shuts down its TCP socket **before** printing the challenge. Send that challenge privately, then create the indicated empty resume file in `ZMTPROTO_STATE_DIR` within 30 minutes. Only a new session with the same Bot, a matching difference page and an advanced checkpoint can trigger a send. The Bot sends fixed test text and forwards only that text once in the same chat. Both messages remain.
 
 ### Bot authorization and self-query probe (opt-in)
 
@@ -351,6 +584,17 @@ Targeted runtime and CLI checks are also available:
 zig build test-runtime test-bot-runtime test-bot-options test-file-transfer -Dwith-mox=true -Doptimize=safe -j1
 ```
 
+Run the fixed-work offline benchmark with `zig build bench-runtime -Dwith-mox=true -Doptimize=safe`. It times decoded update dispatch and request encoding after warm-up. Reported type sizes are static storage sizes, not peak RSS or a leak check; compare timings on the same machine with the same optimization mode.
+
+For a longer offline soak, run the loopback test directly so a cached test result cannot mask a change in `ZMTPROTO_SOAK_ROUNDS` (1–100). Each round runs 256 acknowledged RPCs, two account reconnects and one channel recovery. In Bash on Windows:
+
+```sh
+ZMTPROTO_SOAK_ROUNDS=100 zig test --test-filter 'opt-in loopback soak' \
+  --dep zmtproto --dep zmtproto_mox --dep mox_io -Mroot=src/client/call_test.zig \
+  -Mzmtproto=src/root.zig --dep zmtproto --dep mox_io -Mzmtproto_mox=src/mox.zig \
+  -Mmox_io=vendor/mox/src/mox_io.zig
+```
+
 Check deterministic API generation with:
 
 ```sh
@@ -369,7 +613,7 @@ The comparison fails only when every candidate agrees that a pinned declaration 
 Compilation and offline tests use no credentials and make no production connection:
 
 ```sh
-zig build build-auth-key-probe build-media-probe build-channel-probe test-auth-probe-offline -Dwith-mox=true -Dwith-auth-probe=true
+zig build build-session-probe build-auth-key-probe build-media-probe build-channel-probe test-auth-probe-offline -Dwith-mox=true -Dwith-auth-probe=true
 ```
 
 Use `-Doptimize=safe` to run these checks with safety-checked optimization. Production probes are opt-in and are not run by the test steps.

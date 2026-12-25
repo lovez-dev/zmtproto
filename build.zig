@@ -131,6 +131,9 @@ pub fn build(b: *std.Build) void {
         .{ .name = "mox_io", .module = mox_io },
     };
 
+    const bench = ctx.addExe("bench-runtime", "tools/bench_runtime.zig", mox_imports);
+    const bench_step = b.step("bench-runtime", "Measure offline update dispatch and text encoding");
+    bench_step.dependOn(&b.addRunArtifact(bench).step);
     const checkpoint_module = ctx.module("examples/bot_echo/store.zig", &.{
         .{ .name = "zmtproto", .module = module },
     });
@@ -182,7 +185,7 @@ pub fn build(b: *std.Build) void {
     {
         const artifact = b.addTest(.{
             .root_module = ctx.module("examples/bot_echo/runtime.zig", mox_imports),
-            .filters = &.{ "commit stops on OS replacement failure", "runtime baseline" },
+            .filters = &.{ "commit stops on OS replacement failure", "runtime baseline", "echo-first" },
         });
         bot_runtime_tests.dependOn(&b.addRunArtifact(artifact).step);
         test_step.dependOn(bot_runtime_tests);
@@ -213,6 +216,15 @@ pub fn build(b: *std.Build) void {
     offline_probe.dependOn(&run_driver_tests.step);
     offline_probe.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ctx.module("tools/probe_bot_test.zig", core) })).step);
     ctx.addTest(offline_probe, "tools/auth_key_probe.zig", mox_imports);
+    const session_probe = ctx.addExe("session-probe", "tools/session_probe.zig", mox_imports);
+    ctx.addTest(offline_probe, "tools/session_probe.zig", mox_imports);
+    b.step("build-session-probe", "Compile the account and opt-in media probe")
+        .dependOn(&b.addInstallArtifact(session_probe, .{}).step);
+    const run_session = b.addRunArtifact(session_probe);
+    run_session.has_side_effects = true;
+    run_session.addPassthruArgs();
+    b.step("run-session-probe", "Run an explicit account or media check on Telegram")
+        .dependOn(&run_session.step);
     test_step.dependOn(offline_probe);
     b.step("build-auth-key-probe", "Compile the opt-in anonymous production auth-key probe").dependOn(&b.addInstallArtifact(probe, .{}).step);
     const run_auth_probe = b.addRunArtifact(probe);
