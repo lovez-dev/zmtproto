@@ -45,7 +45,7 @@ test "bot initialization, authorization and self query cross encrypted RPC bound
         try std.testing.expectEqual(@as(u32, 0xbf9459b7), try reader.readInt(u32));
         if (index == 0) {
             try std.testing.expectEqual(@as(u32, 0xda9b0d0d), try reader.readInt(u32));
-            try std.testing.expectEqual(@as(i32, 234), try reader.readInt(i32));
+            try std.testing.expectEqual(@as(i32, 238), try reader.readInt(i32));
             try std.testing.expectEqual(@as(u32, 0xc1cd5ea9), try reader.readInt(u32));
             try std.testing.expectEqual(@as(u32, 0), try reader.readInt(u32));
             try std.testing.expectEqual(@as(i32, 42), try reader.readInt(i32));

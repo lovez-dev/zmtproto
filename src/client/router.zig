@@ -20,6 +20,9 @@ pub const Options = struct {
     stop: ?*const std.atomic.Value(bool) = null,
     control_initialized: bool = true,
     account_id: ?i64 = null,
+    /// A Session owns the control connection. File redirects can use pooled
+    /// connections, but user migration must never switch just the media path.
+    session_bound: bool = false,
 };
 
 pub const Endpoint = struct {
@@ -212,10 +215,18 @@ pub fn RouterWithBackend(comptime Backend: type, comptime capacity: usize) type 
                 initialized.* = true;
                 return result;
             }
+            if (@TypeOf(query) == PreparedQuery and @hasDecl(Client, "callUpdateBody")) {
+                const media_send = query.id == full.MessagesSendMedia.constructor_id or
+                    query.id == full.MessagesSendMultiMedia.constructor_id;
+                if (self.options.session_bound and media_send) {
+                    if (client != self.borrowed_control) return error.MigrationNotPermitted;
+                    return client.callUpdateBody(query, output, deadline);
+                }
+            }
             return client.call(query, output, deadline);
         }
 
-        /// Refresh exact layer-234 Config and CDN key objects atomically. Endpoint
+        /// Refresh exact layer-238 Config and CDN key objects atomically. Endpoint
         /// values and RSA keys are copied before the next control receive.
         pub fn refresh(self: *Self, deadline: u64) !void {
             var storage: [64 * 1024]u8 = undefined;
@@ -414,6 +425,7 @@ pub fn RouterWithBackend(comptime Backend: type, comptime capacity: usize) type 
                             role = if (id == full.UploadGetFile.constructor_id) .media else .control;
                         },
                         .user => {
+                            if (self.options.session_bound) return error.DcMigration;
                             const target = try self.acquire(redirect.dc, .control, deadline);
                             self.control = &target.owned.client;
                             self.control_initialized = target.initialized;
@@ -448,42 +460,58 @@ pub fn RouterWithBackend(comptime Backend: type, comptime capacity: usize) type 
     };
 }
 
-pub const MoxBackend = struct {
-    pub const Driver = driver.Client;
-    pub const Owned = struct { loop: mox.DefaultLoop, client: Driver };
+pub const MoxBackend = MoxBackendFor(driver.Client);
 
-    pub fn create(allocator: std.mem.Allocator, source: *Driver, stop: ?*const std.atomic.Value(bool)) !*Owned {
-        const owned = try allocator.create(Owned);
-        errdefer allocator.destroy(owned);
-        try owned.loop.init(mox.mem.PageAllocator.allocator(), .{
-            .operations = 16,
-            .resources = 2,
-            .events = 16,
-            .inbox = 16,
-            .file_threads = 0,
-        });
-        errdefer owned.loop.deinit() catch {};
-        try owned.client.init(source.io, &owned.loop, stop);
-        return owned;
-    }
+/// Use the control client's frame and expansion limits on pooled connections too.
+pub fn MoxBackendFor(comptime Client: type) type {
+    return struct {
+        pub const Driver = Client;
+        pub const Owned = struct { loop: mox.DefaultLoop, client: Driver };
 
-    pub fn open(owned: *Owned, endpoint: Endpoint, role: Role, keys: ?[]const zmt.crypto.rsa.PublicKey, deadline: u64) !void {
-        owned.client.endpoint = endpoint.address;
-        owned.client.role = role;
-        if ((role == .cdn) != endpoint.cdn or (role == .control and endpoint.media_only)) return error.InvalidEndpointRole;
-        owned.client.media_only = endpoint.media_only;
-        owned.client.trusted_keys = keys;
-        defer owned.client.trusted_keys = null;
-        owned.client.open_deadline = deadline;
-        defer owned.client.open_deadline = null;
-        try owned.client.open(endpoint.dc);
-    }
+        pub fn create(
+            allocator: std.mem.Allocator,
+            source: *Driver,
+            stop: ?*const std.atomic.Value(bool),
+        ) !*Owned {
+            const owned = try allocator.create(Owned);
+            errdefer allocator.destroy(owned);
+            try owned.loop.init(mox.mem.PageAllocator.allocator(), .{
+                .operations = 16,
+                .resources = 2,
+                .events = 16,
+                .inbox = 16,
+                .file_threads = 0,
+            });
+            errdefer owned.loop.deinit() catch {};
+            try owned.client.init(source.io, &owned.loop, stop);
+            return owned;
+        }
 
-    pub fn destroy(allocator: std.mem.Allocator, owned: *Owned) !void {
-        try owned.client.close();
-        try owned.loop.shutdown();
-        // The client has already consumed all operation and close completions.
-        try owned.loop.deinit();
-        allocator.destroy(owned);
-    }
-};
+        pub fn open(
+            owned: *Owned,
+            endpoint: Endpoint,
+            role: Role,
+            keys: ?[]const zmt.crypto.rsa.PublicKey,
+            deadline: u64,
+        ) !void {
+            owned.client.endpoint = endpoint.address;
+            owned.client.role = role;
+            if ((role == .cdn) != endpoint.cdn or (role == .control and endpoint.media_only))
+                return error.InvalidEndpointRole;
+            owned.client.media_only = endpoint.media_only;
+            owned.client.trusted_keys = keys;
+            defer owned.client.trusted_keys = null;
+            owned.client.open_deadline = deadline;
+            defer owned.client.open_deadline = null;
+            try owned.client.open(endpoint.dc);
+        }
+
+        pub fn destroy(allocator: std.mem.Allocator, owned: *Owned) !void {
+            try owned.client.close();
+            try owned.loop.shutdown();
+            // The client has already consumed all operation and close completions.
+            try owned.loop.deinit();
+            allocator.destroy(owned);
+        }
+    };
+}

@@ -1,4 +1,4 @@
-// Exact declarations from TDLib commit d18edaa2992e9caf2968d44b5fb8bec52ebd1e66, layer 234.
+// Exact declarations from TDLib commit 48b4c4b1aaa24244f6a1795a39c9d33c2e73b06b, layer 238.
 // File upload/download subset: part uploads, media upload and sendMedia.
 
 inputFile#f52ff27f id:long parts:int name:string md5_checksum:string = InputFile;

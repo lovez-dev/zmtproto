@@ -3,6 +3,9 @@ const std = @import("std");
 const mox = @import("mox_io");
 const zmt = @import("zmtproto");
 const integration = @import("zmtproto_mox");
+const writes = @import("message_fixture.zig");
+const transfers = @import("media_fixture.zig");
+const social = @import("social_fixture.zig");
 const Loop = mox.DefaultLoop;
 const Client = integration.ClientWithLimits(Loop, 4096, 8192);
 const auth_key: [256]u8 = @splat(0x5a);
@@ -128,6 +131,8 @@ const Reply = struct {
     rpc_error: ?struct { code: i32, message: []const u8 } = null,
     updates: bool = false,
     silent: bool = false,
+    result_tag: u32 = 0x997275b5,
+    wrapped_join: bool = false,
 
     // This is the same specialized encoder contract used by PFS BindingQuery.
     pub fn encodeForMessage(self: @This(), writer: *zmt.tl.Writer, request_id: u64) !void {
@@ -142,7 +147,12 @@ const Reply = struct {
             try result_writer.writeInt(i32, failure.code);
             try result_writer.writeString(failure.message);
         } else {
-            try result_writer.writeInt(u32, 0x997275b5);
+            if (self.wrapped_join)
+                try result_writer.writeInt(
+                    u32,
+                    zmt.api.constructor_ids.@"messages.chatInviteJoinResultOk",
+                );
+            try result_writer.writeInt(u32, self.result_tag);
         }
         var rpc_storage: [1024]u8 = undefined;
         const rpc_body = try zmt.mtproto.service.encode(.{ .rpc_result = .{
@@ -349,6 +359,54 @@ test "production client guards every encrypted send after temporary expiry and c
     try std.testing.expect(!client.is_temporary and client.temporary_deadline == null);
     try std.testing.expect(!client.media_only);
     try std.testing.expectEqual(integration.Client.Role.control, client.role);
+}
+
+test "user login cancellation leaves a real control client without a pending RPC" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.close() catch @panic("loopback cleanup failed");
+    const client = &fixture.client;
+    fixture.stop.store(true, .release);
+    const deadline = client.now() + std.time.ns_per_s;
+    var scratch: [1024]u8 = @splat(0xaa);
+    var login: zmt.auth.user.Login = .{};
+    defer login.clear();
+    const start: zmt.auth.user.Start = .{
+        .init = .{
+            .api_id = 42,
+            .device_model = "test",
+            .system_version = "test",
+            .app_version = "test",
+        },
+        .api_hash = &@as([32]u8, @splat('0')),
+        .phone = "+12025550123",
+    };
+    try std.testing.expectError(error.Canceled, login.sendCode(client, start, &scratch, deadline));
+    try std.testing.expect(login.state == .closed and client.account_id == null);
+    try std.testing.expect(std.mem.allEqual(u8, &scratch, 0));
+    try std.testing.expectEqual(@as(usize, 0), client.rpc.?.pendingCount());
+    try std.testing.expectError(
+        error.InvalidLoginState,
+        login.signIn(client, "00000", &scratch, deadline),
+    );
+    try std.testing.expectError(
+        error.InvalidLoginState,
+        login.checkPassword(client, "test-only", &scratch, deadline),
+    );
+    try std.testing.expectError(error.InvalidLoginState, login.snapshot(client));
+    try std.testing.expectError(error.InvalidLoginState, login.logOut(client, &scratch, deadline));
+    var saved: zmt.auth.user_store.Snapshot = .{
+        .api_id = start.init.api_id,
+        .user_id = 7,
+        .authorization = client.savedAuthorization().?,
+    };
+    defer saved.clear();
+    var restore: zmt.auth.user.Login = .{};
+    try std.testing.expectError(
+        error.InvalidLoginState,
+        restore.restore(client, start.init, &saved, &scratch, deadline),
+    );
+    try expectNoClientBytes(&fixture);
 }
 
 test "concrete MoxBackend router calls and migration compile and cancel before network submission" {
@@ -782,6 +840,110 @@ test "loopback notification failure propagates without ACK and retires synchrono
     try expectNoClientBytes(&fixture);
 }
 
+test "failed update callbacks leave both RPC result and push frames unacknowledged" {
+    const Reject = struct {
+        fn handle(_: ?*anyopaque, value: zmt.api.updates.Updates) !void {
+            try std.testing.expect(value == .too_long);
+            return error.CheckpointFailed;
+        }
+    };
+    const Method = enum { typed, journaled, join, push };
+    for ([_]Method{ .typed, .journaled, .join, .push }) |method| {
+        var fixture: Fixture = undefined;
+        try fixture.init();
+        defer fixture.close() catch @panic("loopback cleanup failed");
+        const client = &fixture.client;
+        client.on_notification = Reject.handle;
+        const deadline = client.now() + 5 * std.time.ns_per_s;
+        const tag = zmt.api.constructor_ids.updatesTooLong;
+        if (method != .push) {
+            var observed: u64 = 0;
+            const query: Reply = .{
+                .fixture = &fixture,
+                .observed = &observed,
+                .result_tag = tag,
+                .wrapped_join = method == .join,
+            };
+            if (method == .typed) {
+                try std.testing.expectError(error.CheckpointFailed, client.callUpdates(query, deadline));
+            } else if (method == .join) {
+                try std.testing.expectError(
+                    error.CheckpointFailed,
+                    client.callJoin(query, deadline),
+                );
+            } else {
+                var output: [128]u8 = undefined;
+                try std.testing.expectError(
+                    error.CheckpointFailed,
+                    client.callUpdateBody(query, &output, deadline),
+                );
+            }
+            try fixture.readRequest(observed, null);
+        } else {
+            var body: [4]u8 = undefined;
+            std.mem.writeInt(u32, &body, tag, .little);
+            const seconds = (try integration.wallTime(std.testing.io)).unix_seconds;
+            try sendNotificationPacket(&fixture, &body, (@as(u64, seconds) << 32) | 1, 1);
+            try std.testing.expectError(error.CheckpointFailed, client.pollUpdates(deadline));
+        }
+        try std.testing.expect(client.broken and client.notifications_pending);
+        try std.testing.expectEqual(@as(usize, 0), client.rpc.?.pendingCount());
+        try std.testing.expectError(error.ConnectionNotReady, client.acknowledge());
+        try expectNoClientBytes(&fixture);
+    }
+}
+
+test "a malformed nested join response breaks the connection without acknowledging it" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.close() catch @panic("loopback cleanup failed");
+    var observed: u64 = 0;
+    const deadline = fixture.client.now() + 5 * std.time.ns_per_s;
+    try std.testing.expectError(error.UnexpectedConstructor, fixture.client.callJoin(Reply{
+        .fixture = &fixture,
+        .observed = &observed,
+        .wrapped_join = true,
+    }, deadline));
+    try fixture.readRequest(observed, null);
+    try std.testing.expect(fixture.client.broken and !fixture.client.notifications_pending);
+    try expectNoClientBytes(&fixture);
+}
+
+test "unrelated invitation failures are not pending or successful joins" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.close() catch @panic("loopback cleanup failed");
+    var observed: u64 = 0;
+    const deadline = fixture.client.now() + 5 * std.time.ns_per_s;
+    try std.testing.expectError(error.RpcError, fixture.client.callJoin(Reply{
+        .fixture = &fixture,
+        .observed = &observed,
+        .rpc_error = .{ .code = 400, .message = "INVITE_HASH_EXPIRED" },
+    }, deadline));
+    try fixture.readRequest(observed, null);
+    try std.testing.expect(!fixture.client.notifications_pending);
+    try std.testing.expectEqual(@as(?i32, 400), fixture.client.last_rpc_error);
+}
+
+test "join and updates RPC timeouts retire a single request without a resend" {
+    inline for (.{ Client.callJoin, Client.callUpdates }) |call| {
+        var fixture: Fixture = undefined;
+        try fixture.init();
+        defer fixture.close() catch @panic("loopback cleanup failed");
+        var observed: u64 = 0;
+        const deadline = fixture.client.now() + 100 * std.time.ns_per_ms;
+        try std.testing.expectError(error.RpcTimeout, call(&fixture.client, Reply{
+            .fixture = &fixture,
+            .observed = &observed,
+            .silent = true,
+        }, deadline));
+        try fixture.readRequest(observed, null);
+        try std.testing.expect(!fixture.client.notifications_pending);
+        try std.testing.expectEqual(@as(usize, 0), fixture.client.rpc.?.pendingCount());
+        try expectNoClientBytes(&fixture);
+    }
+}
+
 test "closed client reinitialize retains notification handler context and async next stays owner driven" {
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -837,7 +999,21 @@ test "production key rotation compiles the notification preserving reinitialize 
     std.mem.doNotOptimizeAway(&ConcreteRotation.rotate);
 }
 
-const RestoredMigrationServer = struct {
+const RunMode = enum {
+    business,
+    recovery,
+    channel,
+    reject_channel,
+    stress,
+    cancel,
+    eof,
+    reject_page,
+};
+const stress_count = 256;
+const RestoredServer = struct {
+    scenario: enum { migration, user, bot } = .migration,
+    mode: RunMode = .business,
+    stop: std.atomic.Value(bool) = .init(false),
     port: std.atomic.Value(u16) = .init(0),
     failure: ?anyerror = null,
 
@@ -856,18 +1032,33 @@ const RestoredMigrationServer = struct {
             .inbox = 16,
             .file_threads = 0,
         });
-        defer finish(&loop) catch @panic("migration server cleanup failed");
+        defer finish(&loop) catch @panic("restored server cleanup failed");
         const listener = try loop.listen(mox.types.Address.loopback(0), 1);
         self.port.store((try loop.localAddress(listener)).port, .release);
-        const deadline = loop.now() + 10 * std.time.ns_per_s;
-        _ = try loop.accept(listener, .{ .deadline = deadline });
-        const peer = (try completion(&loop, deadline)).accepted orelse return error.AcceptMissing;
-        var marker: [1]u8 = undefined;
-        _ = try loop.recvExact(peer, &marker, .{ .deadline = deadline });
-        _ = try completion(&loop, deadline);
-        try std.testing.expectEqual(@as(u8, 0xef), marker[0]);
+        const deadline = loop.now() + 30 * std.time.ns_per_s;
+        var peer = try acceptClient(&loop, listener, deadline);
+        var first_session: ?u64 = null;
+        var reply_index: usize = 0;
         var restored_session: ?u64 = null;
-        for (0..2) |index| {
+        const state_index: usize = if (self.scenario == .bot) 4 else 6;
+        const media_index = state_index + 2 + writes.count;
+        const download_index = media_index + transfers.count;
+        const social_index = download_index + 1;
+        // Recovery: verify, lose a difference request, re-verify, then return
+        // sliced history, a gap, authoritative catch-up and a final live frame.
+        const steps = if (self.scenario == .migration)
+            2
+        else switch (self.mode) {
+            .business => social_index + social.count(self.scenario == .bot),
+            .recovery => 6,
+            .channel => 5,
+            .reject_channel => 3,
+            .stress => stress_count + 1,
+            .cancel, .eof, .reject_page => 2,
+        };
+        var expected_ack: ?u64 = null;
+        var index: usize = 0;
+        while (index < steps or expected_ack != null) {
             var prefix: [1]u8 = undefined;
             _ = try loop.recvExact(peer, &prefix, .{ .deadline = deadline });
             _ = try completion(&loop, deadline);
@@ -885,13 +1076,25 @@ const RestoredMigrationServer = struct {
                 .server_time = now.unix_seconds,
             });
             restored_session = request.header.session_id;
-            var result: [128]u8 = undefined;
+            if (expected_ack) |message_id| {
+                const ack = try zmt.mtproto.service.decode(request.body, .{});
+                try std.testing.expect(ack == .msgs_ack and ack.msgs_ack.count() == 1);
+                try std.testing.expectEqual(message_id, ack.msgs_ack.at(0));
+                expected_ack = null;
+                continue;
+            }
+            // Content-related replies can produce a standalone transport ACK.
+            if (self.scenario != .migration and request.body.len >= 4 and
+                std.mem.readInt(u32, request.body[0..4], .little) == 0x62d6b459) continue;
+            var result: [1024]u8 = undefined;
             var writer: zmt.tl.Writer = .{ .output = &result };
-            if (index == 0) {
+            if (index == 0 or (self.mode == .recovery and index == 2)) {
+                if (first_session) |old| try std.testing.expect(old != restored_session.?);
                 var reader: zmt.tl.Reader = .{ .input = request.body };
-                try std.testing.expectEqual(@as(u32, 0xbf9459b7), try reader.readInt(u32));
+                if (self.scenario != .user)
+                    try std.testing.expectEqual(@as(u32, 0xbf9459b7), try reader.readInt(u32));
                 try std.testing.expectEqual(@as(u32, 0xda9b0d0d), try reader.readInt(u32));
-                try std.testing.expectEqual(@as(i32, 234), try reader.readInt(i32));
+                try std.testing.expectEqual(@as(i32, 238), try reader.readInt(i32));
                 try std.testing.expectEqual(@as(u32, 0xc1cd5ea9), try reader.readInt(u32));
                 try std.testing.expectEqual(@as(u32, 0), try reader.readInt(u32));
                 try std.testing.expectEqual(@as(i32, 123), try reader.readInt(i32));
@@ -901,9 +1104,79 @@ const RestoredMigrationServer = struct {
                 try std.testing.expectEqual(@as(u32, 1), users.id.count);
                 var iterator = users.id.iterator();
                 try std.testing.expect((try iterator.next()).? == .inputUserSelf);
-                try writer.writeInt(u32, 0x2144ca19);
-                try writer.writeInt(i32, 303);
-                try writer.writeString("USER_MIGRATE_3");
+                if (self.scenario != .migration) {
+                    try self.writeSelf(&writer);
+                } else {
+                    try writer.writeInt(u32, 0x2144ca19);
+                    try writer.writeInt(i32, 303);
+                    try writer.writeString("USER_MIGRATE_3");
+                }
+            } else if (self.mode == .channel or self.mode == .reject_channel) {
+                try channelAnswer(index, request.body, &writer);
+            } else if (self.mode == .reject_page) {
+                const query = try zmt.api.full.UpdatesGetDifference.decode(request.body, .{});
+                try std.testing.expectEqual(10, query.pts);
+                try recoveryPage(&writer, 3);
+            } else if (self.mode == .stress or self.mode == .cancel or self.mode == .eof) {
+                _ = try zmt.api.messages.GetState.decode(request.body, .{});
+                if (self.mode == .cancel) {
+                    self.stop.store(true, .release);
+                    break;
+                }
+                if (self.mode == .eof) {
+                    try loop.close(peer, .cancel, 0);
+                    _ = try completion(&loop, deadline);
+                    return;
+                }
+                try writer.writeInt(u32, 0xa56c2a3e);
+                for ([_]i32{ @intCast(index), 0, 1000, 2, 0 }) |v| try writer.writeInt(i32, v);
+            } else if (self.mode == .recovery) {
+                const query = try zmt.api.full.UpdatesGetDifference.decode(request.body, .{});
+                try std.testing.expectEqual(if (index < 4) @as(i32, 10) else 11, query.pts);
+                if (index == 1) {
+                    // No RPC response or cursor advance. Only the safe read may repeat.
+                    try loop.close(peer, .cancel, 0);
+                    _ = try completion(&loop, deadline);
+                    peer = try acceptClient(&loop, listener, deadline);
+                    first_session = restored_session;
+                    restored_session = null;
+                    reply_index = 0;
+                    index += 1;
+                    continue;
+                }
+                try recoveryPage(&writer, index);
+            } else if (self.scenario != .migration) {
+                if (index < state_index) {
+                    try self.answerRead(index, request.body, &writer);
+                } else if (index == state_index) {
+                    _ = try zmt.api.messages.GetState.decode(request.body, .{});
+                    try writer.writeInt(u32, 0xa56c2a3e);
+                    for ([_]i32{ 10, 0, 1000, 2, 0 }) |v| try writer.writeInt(i32, v);
+                } else if (index == state_index + 1) {
+                    const query = try zmt.api.full.MessagesSendMessage.decode(request.body, .{});
+                    try std.testing.expectEqualStrings("hello", query.message);
+                    try std.testing.expectEqual(@as(i64, 701), query.random_id);
+                    try std.testing.expect(query.silent and query.peer == .inputPeerSelf);
+                    try writer.writeInt(u32, 0x9015e101); // updateShortSentMessage
+                    for ([_]i32{ 2, 51, 11, 1, 1001 }) |v| try writer.writeInt(i32, v);
+                } else if (index < media_index) {
+                    try writes.answer(index - state_index - 2, request.body, &writer);
+                } else if (index < download_index) {
+                    try transfers.answer(index - media_index, request.body, &writer);
+                } else if (index == download_index) {
+                    const query = try zmt.api.full.UploadGetFile.decode(request.body, .{});
+                    try std.testing.expect(query.offset == 0 and query.cdn_supported);
+                    const doc = query.location.inputDocumentFileLocation;
+                    try std.testing.expect(doc.id == 71 and doc.access_hash == -2);
+                    try std.testing.expectEqualStrings("ref", doc.file_reference);
+                    try (zmt.api.full.UploadFile{ .file = .{
+                        .type = .{ .fileUnknown = .{} },
+                        .mtime = 0,
+                        .bytes = "loopback document",
+                    } }).encode(&writer);
+                } else {
+                    try social.answer(index - social_index, request.body, &writer);
+                }
             } else {
                 const query = try zmt.api.full.AuthExportAuthorization.decode(request.body, .{});
                 try std.testing.expectEqual(@as(i32, 3), query.dc_id);
@@ -911,36 +1184,749 @@ const RestoredMigrationServer = struct {
                 try writer.writeInt(i64, 200);
                 try writer.writeBytes("synthetic authorization");
             }
-            var body: [256]u8 = undefined;
+            var body: [1056]u8 = undefined;
             const rpc = try zmt.mtproto.service.encode(.{ .rpc_result = .{
                 .request_message_id = request.header.message_id.value,
                 .result = try writer.written(),
             } }, &body, .{});
-            var ciphertext: [512]u8 = undefined;
-            const encrypted = try zmt.mtproto.encrypted.encode(.{
-                .auth_key_id = zmt.crypto.kdf.authKeyId(&auth_key),
-                .header = .{
-                    .server_salt = salt,
-                    .session_id = restored_session.?,
-                    .message_id = .{ .value = (@as(u64, now.unix_seconds) << 32) | (1 + 4 * index) },
-                    .sequence_no = @intCast(1 + 2 * index),
-                },
-                .body = rpc,
-            }, &auth_key, .server_to_client, &@as([32]u8, @splat(0x88)), &ciphertext);
-            var frame: [516]u8 = undefined;
-            const bytes = try zmt.transport.abridged.encodeFrame(encrypted, &frame, 4096);
-            _ = try loop.sendAll(peer, bytes, .{ .deadline = deadline });
-            _ = try completion(&loop, deadline);
+            const id = restored_session.?;
+            try sendReply(&loop, peer, deadline, id, now.unix_seconds, reply_index, rpc);
+            if (self.mode == .stress or (self.mode != .business and self.mode != .recovery and index == 0))
+                expected_ack = (@as(u64, now.unix_seconds) << 32) | (1 + 4 * reply_index);
+            reply_index += 1;
+            if (self.mode == .channel and index == 3) {
+                // A replay and then a gap: neither text may be emitted from the hint.
+                for ([_]i32{ 22, 24 }) |pts| {
+                    writer.position = 0;
+                    try writer.writeInt(u32, zmt.api.constructor_ids.updateShort);
+                    try writer.writeInt(u32, zmt.api.constructor_ids.updateNewChannelMessage);
+                    try channelMessage(&writer, pts, "hint");
+                    for ([_]i32{ pts, 1, 1002 }) |v| try writer.writeInt(i32, v);
+                    const frame = try writer.written();
+                    try sendReply(&loop, peer, deadline, id, now.unix_seconds, reply_index, frame);
+                    reply_index += 1;
+                }
+            }
+            if (self.mode == .recovery and index >= 4) {
+                const pushes: []const i32 = if (index == 4) &.{ 11, 13 } else &.{14};
+                for (pushes) |pts| {
+                    writer.position = 0;
+                    try writer.writeInt(u32, 0x313bc7f8);
+                    try writer.writeInt(u32, 0);
+                    try writer.writeInt(i32, pts);
+                    try writer.writeInt(i64, 201);
+                    try writer.writeString("live");
+                    for ([_]i32{ pts, 1, 1005 }) |v| try writer.writeInt(i32, v);
+                    const frame = try writer.written();
+                    try sendReply(&loop, peer, deadline, id, now.unix_seconds, reply_index, frame);
+                    reply_index += 1;
+                }
+            }
+            index += 1;
+            if (index == steps and self.scenario != .migration and self.mode == .business) {
+                writer.position = 0;
+                try writer.writeInt(u32, 0x313bc7f8); // updateShortMessage
+                try writer.writeInt(u32, 0);
+                try writer.writeInt(i32, 52);
+                try writer.writeInt(i64, 201);
+                try writer.writeString("received");
+                for ([_]i32{ 19, 1, 1006 }) |v| try writer.writeInt(i32, v);
+                try sendReply(&loop, peer, deadline, restored_session.?, now.unix_seconds, index, try writer.written());
+            }
         }
-        // Wait for the client to consume its export result and close the session.
-        _ = try loop.recv(peer, &marker, .{ .deadline = deadline });
-        _ = try completion(&loop, deadline);
+        // Drain any final ACKs until the client closes the connection.
+        var drain: [512]u8 = undefined;
+        while (true) {
+            _ = try loop.recv(peer, &drain, .{ .deadline = deadline });
+            var done: [1]mox.types.Completion = undefined;
+            if (try loop.poll(&done, .{ .until = deadline }) == 0) return error.IoTimeout;
+            if (done[0].status == .eof) break;
+            if (done[0].status != .ok) return error.UnexpectedIoFailure;
+            if (done[0].bytes == 0) break;
+            if (self.mode != .business and self.mode != .recovery and self.mode != .channel)
+                return error.UnexpectedClientBytes;
+        }
+    }
+
+    fn acceptClient(loop: *Loop, listener: mox.types.Handle, deadline: u64) !mox.types.Handle {
+        _ = try loop.accept(listener, .{ .deadline = deadline });
+        const peer = (try completion(loop, deadline)).accepted orelse return error.AcceptMissing;
+        var marker: [1]u8 = undefined;
+        _ = try loop.recvExact(peer, &marker, .{ .deadline = deadline });
+        _ = try completion(loop, deadline);
+        try std.testing.expectEqual(@as(u8, 0xef), marker[0]);
+        return peer;
+    }
+
+    fn channelMessage(w: *zmt.tl.Writer, id: i32, body: []const u8) !void {
+        const tags = zmt.api.constructor_ids;
+        try w.writeInt(u32, tags.message);
+        try w.writeInt(u32, 0);
+        try w.writeInt(u32, 0);
+        try w.writeInt(i32, id);
+        try w.writeInt(u32, tags.peerChannel);
+        try w.writeInt(i64, 77);
+        try w.writeInt(i32, 1002);
+        try w.writeString(body);
+    }
+
+    fn channelAnswer(index: usize, body: []const u8, w: *zmt.tl.Writer) !void {
+        if (index == 1) {
+            const query = try zmt.api.full.UpdatesGetDifference.decode(body, .{});
+            try std.testing.expectEqual(10, query.pts);
+            return recoveryPage(w, 4);
+        }
+        const query = try zmt.api.full.UpdatesGetChannelDifference.decode(body, .{});
+        const peer = query.channel.inputChannel;
+        try std.testing.expect(peer.channel_id == 77 and peer.access_hash == -71);
+        const start: i32 = @intCast(18 + index);
+        try std.testing.expectEqual(start, query.pts);
+        const end = if (index == 4) @as(i32, 24) else start + 1;
+        try w.writeInt(u32, zmt.api.constructor_ids.@"updates.channelDifference");
+        try w.writeInt(u32, @intFromBool(index != 2));
+        try w.writeInt(i32, end);
+        try w.writeVectorHeader(@intCast(end - start));
+        var id = start;
+        while (id < end) {
+            id += 1;
+            try channelMessage(w, id, "authoritative");
+        }
+        for (0..3) |_| try w.writeVectorHeader(0);
+    }
+    fn recoveryPage(w: *zmt.tl.Writer, index: usize) !void {
+        const tags = zmt.api.constructor_ids;
+        if (index == 4) {
+            try w.writeInt(u32, tags.@"updates.differenceEmpty");
+            try w.writeInt(i32, 1002);
+            return w.writeInt(i32, 3);
+        }
+        const slice = index == 3;
+        const tag = if (slice) tags.@"updates.differenceSlice" else tags.@"updates.difference";
+        try w.writeInt(u32, tag);
+        try w.writeInt(u32, 0);
+        const ids: []const i32 = if (slice) &.{11} else &.{ 12, 13 };
+        try w.writeVectorHeader(@intCast(ids.len));
+        for (ids) |message_id| {
+            try w.writeInt(u32, tags.message);
+            try w.writeInt(u32, 0);
+            try w.writeInt(u32, 0);
+            try w.writeInt(i32, message_id);
+            try w.writeInt(u32, tags.peerUser);
+            try w.writeInt(i64, 201);
+            try w.writeInt(i32, 1001);
+            try w.writeString("recovered");
+        }
+        for (0..4) |_| try w.writeVectorHeader(0);
+        try w.writeInt(u32, tags.@"updates.state");
+        const state: [5]i32 = if (slice) .{ 11, 0, 1001, 0, 0 } else .{ 13, 0, 1004, 4, 0 };
+        for (state) |v| try w.writeInt(i32, v);
+    }
+    fn writeSelf(self: *const RestoredServer, writer: *zmt.tl.Writer) !void {
+        try writer.writeVectorHeader(1);
+        try writer.writeInt(u32, 0xb1b8cc83); // user
+        const bot_flag: u32 = if (self.scenario == .bot) 1 << 14 else 0;
+        try writer.writeInt(u32, (1 << 10) | (1 << 1) | bot_flag);
+        try writer.writeInt(u32, 0);
+        try writer.writeInt(i64, 200);
+        try writer.writeString("Fixture");
+        if (self.scenario == .bot) try writer.writeInt(i32, 1); // bot_info_version
+    }
+
+    fn answerRead(
+        self: *const RestoredServer,
+        index: usize,
+        body: []const u8,
+        w: *zmt.tl.Writer,
+    ) !void {
+        const full = zmt.api.full;
+        switch (index) {
+            1 => {
+                const query = try full.UsersGetUsers.decode(body, .{});
+                try std.testing.expectEqual(@as(u32, 1), query.id.count);
+                var it = query.id.iterator();
+                try std.testing.expect((try it.next()).? == .inputUserSelf);
+                try self.writeSelf(w);
+            },
+            2 => {
+                const query = try full.ContactsResolveUsername.decode(body, .{});
+                try std.testing.expectEqualStrings("other_user", query.username);
+                try std.testing.expect(query.referer == null);
+                try w.writeInt(u32, 0x7f077ad9); // contacts.resolvedPeer
+                try w.writeInt(u32, 0x59511722); // peerUser
+                try w.writeInt(i64, 201);
+                try w.writeVectorHeader(0);
+                try w.writeVectorHeader(1);
+                try w.writeInt(u32, 0xb1b8cc83); // user with access_hash
+                try w.writeInt(u32, 1);
+                try w.writeInt(u32, 0);
+                try w.writeInt(i64, 201);
+                try w.writeInt(i64, -78);
+            },
+            3 => if (self.scenario == .bot) {
+                const query = try full.UsersGetUsers.decode(body, .{});
+                try std.testing.expectEqual(@as(u32, 1), query.id.count);
+                var it = query.id.iterator();
+                const target = (try it.next()).?.inputUser;
+                try std.testing.expect(target.user_id == 201 and target.access_hash == 0);
+                try w.writeVectorHeader(1);
+                try w.writeInt(u32, zmt.api.constructor_ids.user);
+                try w.writeInt(u32, 1);
+                try w.writeInt(u32, 0);
+                try w.writeInt(i64, 201);
+                try w.writeInt(i64, -78);
+            } else {
+                const query = try full.MessagesGetDialogs.decode(body, .{});
+                try std.testing.expect(query.limit == 5 and query.folder_id == 1);
+                try std.testing.expect(query.offset_peer == .inputPeerEmpty and query.hash == 0);
+                try w.writeInt(u32, 0x2dfdd993); // messages.dialogs
+                try w.writeInt(u32, 0);
+                for (0..4) |_| try w.writeVectorHeader(0);
+            },
+            4, 5 => {
+                const query = try full.MessagesGetHistory.decode(body, .{});
+                try std.testing.expect(query.peer == .inputPeerUser);
+                try std.testing.expectEqual(@as(i64, 201), query.peer.inputPeerUser.user_id);
+                try std.testing.expectEqual(@as(i64, -78), query.peer.inputPeerUser.access_hash);
+                try std.testing.expect(query.limit == 5 and query.hash == 0);
+                try std.testing.expect(query.offset_id == @as(i32, if (index == 4) 0 else 19));
+                if (index == 4) {
+                    try w.writeInt(u32, 0x5f206716); // messages.messagesSlice
+                    try w.writeInt(u32, 0);
+                    try w.writeInt(i32, 2);
+                    try w.writeVectorHeader(1);
+                    try w.writeInt(u32, 0x7600b9d3); // message
+                    try w.writeInt(u32, 0);
+                    try w.writeInt(u32, 0);
+                    try w.writeInt(i32, 19);
+                    try w.writeInt(u32, 0x59511722);
+                    try w.writeInt(i64, 201);
+                    try w.writeInt(i32, 1000);
+                    try w.writeString("older");
+                } else {
+                    try w.writeInt(u32, 0x1d73e7ea); // messages.messages
+                    try w.writeVectorHeader(0);
+                }
+                for (0..3) |_| try w.writeVectorHeader(0);
+            },
+            else => return error.UnexpectedReadRequest,
+        }
+    }
+
+    fn sendReply(
+        loop: *Loop,
+        peer: mox.types.Handle,
+        deadline: u64,
+        session: u64,
+        seconds: u32,
+        index: usize,
+        body: []const u8,
+    ) !void {
+        var ciphertext: [1280]u8 = undefined;
+        const encrypted = try zmt.mtproto.encrypted.encode(.{
+            .auth_key_id = zmt.crypto.kdf.authKeyId(&auth_key),
+            .header = .{
+                .server_salt = salt,
+                .session_id = session,
+                .message_id = .{ .value = (@as(u64, seconds) << 32) | (1 + 4 * index) },
+                .sequence_no = @intCast(1 + 2 * index),
+            },
+            .body = body,
+        }, &auth_key, .server_to_client, &@as([32]u8, @splat(0x88)), &ciphertext);
+        var frame: [1284]u8 = undefined;
+        const bytes = try zmt.transport.abridged.encodeFrame(encrypted, &frame, 4096);
+        _ = try loop.sendAll(peer, bytes, .{ .deadline = deadline });
+        _ = try completion(loop, deadline);
     }
 };
 
+const TestSession = integration.SessionWithClient(Client);
+
+const LiveCapture = struct {
+    session: *TestSession,
+    envelopes: usize = 0,
+    texts: usize = 0,
+    social_updates: ?usize = null,
+
+    fn update(raw: ?*anyopaque, value: zmt.api.updates.Updates) !void {
+        const self: *LiveCapture = @ptrCast(@alignCast(raw.?));
+        try std.testing.expectEqual(@as(i64, 200), self.session.identity().?.id());
+        try std.testing.expectError(error.NotificationReentry, self.session.close());
+        try std.testing.expectError(error.NotificationReentry, self.session.poll(0));
+        try std.testing.expectError(error.NotificationReentry, self.session.deleteMessages(.{
+            .scope = .{ .account = .{} },
+            .ids = &.{53},
+        }, 0));
+        if (self.social_updates) |*count| {
+            try std.testing.expect(value == .updates);
+            try std.testing.expectError(
+                error.NotificationReentry,
+                self.session.leaveChat(.self, 0),
+            );
+            count.* += 1;
+            return;
+        }
+        switch (self.envelopes) {
+            0, 1, 4, 5 => try std.testing.expect(value == .short_sent_message),
+            2 => try std.testing.expect(value == .short and value.short.update == .edit_message),
+            3, 6 => try std.testing.expect(value == .updates),
+            7 => try std.testing.expect(value == .short_message),
+            else => return error.UnexpectedNotification,
+        }
+        self.envelopes += 1;
+    }
+
+    fn text(raw: ?*anyopaque, value: integration.events.Text) !void {
+        const self: *LiveCapture = @ptrCast(@alignCast(raw.?));
+        try std.testing.expectEqual(@as(i64, 201), value.peer.user);
+        if (self.texts == 0) {
+            try std.testing.expectEqual(@as(usize, 3), self.envelopes);
+            try std.testing.expect(value.edited and value.outgoing and value.id == 53);
+            try std.testing.expectEqualStrings("edited", value.text);
+        } else {
+            try std.testing.expectEqual(@as(usize, 8), self.envelopes);
+            try std.testing.expect(!value.edited and !value.outgoing);
+            try std.testing.expectEqualStrings("received", value.text);
+        }
+        self.texts += 1;
+    }
+};
+
+test "session blocks account operations before login and supports reuse after canceled open" {
+    var loop: Loop = undefined;
+    try loop.init(mox.mem.PageAllocator.allocator(), .{
+        .operations = 16,
+        .resources = 4,
+        .events = 16,
+        .inbox = 16,
+        .file_threads = 0,
+    });
+    defer finish(&loop) catch @panic("session loop cleanup failed");
+    var stop = std.atomic.Value(bool).init(true);
+    const session = try std.testing.allocator.create(integration.Session);
+    defer std.testing.allocator.destroy(session);
+    try session.init(std.testing.io, &loop, &stop, .{});
+    defer session.close() catch @panic("session cleanup failed");
+    const deadline = session.now() + 10 * std.time.ns_per_s;
+    try std.testing.expectError(error.ConnectionNotReady, session.heartbeat());
+    try std.testing.expectError(error.ConnectionNotReady, session.getContacts(&.{}, deadline));
+    try std.testing.expectError(error.ConnectionNotReady, session.joinInvite("", deadline));
+    try std.testing.expectError(error.ConnectionNotReady, session.editAdmin(.{
+        .channel = .self,
+        .user = .self,
+        .rights = .remove,
+    }, deadline));
+    const media_options: integration.media.Options = .{ .peer = .self, .state_dir = .cwd() };
+    try std.testing.expectError(
+        error.ConnectionNotReady,
+        session.sendAlbum(media_options, &.{}, deadline),
+    );
+    try std.testing.expect(session.media_router == null);
+    try std.testing.expectError(error.ConnectionNotReady, session.logOutUser(deadline));
+    try std.testing.expectError(error.InvalidLoginState, session.signIn("", deadline));
+    try std.testing.expectError(error.InvalidLoginState, session.checkPassword("", deadline));
+    try std.testing.expectError(error.Canceled, session.connectBot(2, .{
+        .api_id = 123,
+        .api_hash = "test",
+        .bot_token = "test",
+    }, deadline));
+    try std.testing.expect(session.identity() == null);
+    try session.close();
+    try std.testing.expectError(error.Canceled, session.connectUser(2, .{
+        .init = .{
+            .api_id = 123,
+            .device_model = "loopback",
+            .app_version = "test",
+            .system_version = "test",
+        },
+        .api_hash = "test",
+        .phone = "+12025550123",
+    }, deadline));
+    try session.close();
+    var invalid: zmt.auth.saved.Authorization = std.mem.zeroes(zmt.auth.saved.Authorization);
+    defer invalid.clear();
+    try std.testing.expectError(
+        error.InvalidSavedAuthorization,
+        session.restoreBot(&invalid, 123, 200, deadline),
+    );
+    try std.testing.expect(session.client.handle == null and session.identity() == null);
+}
+
+test "restored user exchanges text, media, contacts and membership RPCs on one connection" {
+    try runSession(false, .business);
+}
+
+test "restored Bot shares group operations but blocks user-only RPCs before transmission" {
+    try runSession(true, .business);
+}
+
+test "follow restores account identity and repairs gaps without duplicate global texts" {
+    try runSession(false, .recovery);
+    try runSession(true, .recovery);
+}
+
+test "follow recovers a channel gap from saved pts without duplicate texts or global pts changes" {
+    try runSession(false, .channel);
+    try runSession(true, .channel);
+}
+
+test "channel callback failure leaves the previous cursor and sends no page ACK" {
+    try runSession(true, .reject_channel);
+}
+
+fn exerciseChannels(
+    session: *TestSession,
+    metadata: zmt.api.connection.Init,
+    reject: bool,
+    deadline: u64,
+) !void {
+    const Capture = struct {
+        session: *TestSession,
+        reject: bool,
+        next: i32 = 21,
+        pages: u32 = 0,
+
+        fn page(raw: ?*anyopaque, id: i64, value: zmt.api.channel_sync.Difference.Page) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try std.testing.expectEqual(77, id);
+            try std.testing.expectError(error.NotificationReentry, self.session.close());
+            try std.testing.expectEqual(self.pages != 0, value.final);
+            self.pages += 1;
+            if (self.reject) return error.ConnectionClosed;
+        }
+
+        fn text(raw: ?*anyopaque, value: integration.events.Text) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try std.testing.expectEqual(self.next, value.id);
+            try std.testing.expectEqual(77, value.peer.channel);
+            try std.testing.expectEqualStrings("authoritative", value.text);
+            self.next += 1;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const account: integration.cursor_store.Binding = .{
+        .api_id = 123,
+        .account_id = 200,
+        .bot = session.identity().? == .bot,
+    };
+    const binding: integration.channel_store.Binding = .{ .account = account, .channel_id = 77 };
+    const global: integration.cursor_store.Store = .{ .io = std.testing.io, .dir = tmp.dir };
+    const store: integration.channel_store.Store = .{ .io = std.testing.io, .dir = tmp.dir };
+    try global.save(account, .{ .pts = 10, .qts = 0, .date = 1000, .seq = 2, .unread_count = 0 });
+    if (!reject) try store.save(binding, 20);
+    var capture: Capture = .{ .session = session, .reject = reject };
+    const previous = session.handlers;
+    defer session.handlers = previous;
+    session.handlers = .{
+        .context = &capture,
+        .on_channel_difference = Capture.page,
+        .on_text = Capture.text,
+    };
+    try std.testing.expectError(error.InvalidChannel, session.follow(.{
+        .dir = tmp.dir,
+        .user_init = metadata,
+        .channels = &.{.{ .peer = .self, .initial_pts = 20 }},
+    }, deadline));
+    const result = session.follow(.{
+        .dir = tmp.dir,
+        .user_init = metadata,
+        .channels = &.{.{
+            .peer = .{ .channel = .{ .id = 77, .access_hash = -71 } },
+            .initial_pts = if (reject) 20 else 19,
+        }},
+        .max_frames = 2,
+    }, deadline);
+    if (reject) {
+        try std.testing.expectError(error.ConnectionClosed, result);
+        try std.testing.expect(session.client.broken);
+        try std.testing.expect(capture.pages == 1 and capture.next == 21);
+        try std.testing.expectEqual(20, (try store.load(binding)).?);
+    } else {
+        const current = try result;
+        try std.testing.expect(current.pts == 10 and current.seq == 3);
+        try std.testing.expectEqualDeep(current, (try global.load(account)).?);
+        try std.testing.expect(capture.pages == 3 and capture.next == 25);
+        try std.testing.expectEqual(24, (try store.load(binding)).?);
+    }
+}
+fn exerciseFollow(
+    session: *TestSession,
+    bot: bool,
+    metadata: zmt.api.connection.Init,
+    deadline: u64,
+) !void {
+    const Capture = struct {
+        session: *TestSession,
+        next_id: i32 = 11,
+        pages: usize = 0,
+
+        fn page(raw: ?*anyopaque, value: zmt.api.update_sync.Difference.Page) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try std.testing.expectError(error.NotificationReentry, self.session.close());
+            try std.testing.expectEqual(self.pages + 1, value.new_messages.count);
+            self.pages += 1;
+        }
+
+        fn text(raw: ?*anyopaque, value: integration.events.Text) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try std.testing.expectEqual(self.next_id, value.id);
+            const expected = if (value.id == 14) "live" else "recovered";
+            try std.testing.expectEqualStrings(expected, value.text);
+            try std.testing.expectEqual(@as(i64, 201), value.sender.?.user);
+            self.next_id += 1;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store: integration.cursor_store.Store = .{ .io = std.testing.io, .dir = tmp.dir };
+    const binding: integration.cursor_store.Binding = .{
+        .api_id = 123,
+        .account_id = 200,
+        .bot = bot,
+    };
+    try store.save(binding, .{ .pts = 10, .qts = 0, .date = 1000, .seq = 2, .unread_count = 0 });
+    var capture: Capture = .{ .session = session };
+    const previous = session.handlers;
+    defer session.handlers = previous;
+    session.handlers = .{
+        .context = &capture,
+        .on_difference = Capture.page,
+        .on_text = Capture.text,
+    };
+    if (!bot) {
+        try std.testing.expectError(error.MissingUserInit, session.follow(.{
+            .dir = tmp.dir,
+        }, deadline));
+    }
+    const current = try session.follow(.{
+        .dir = tmp.dir,
+        .user_init = if (bot) null else metadata,
+        .max_frames = 3,
+        .retry = .{ .max_attempts = 1 },
+    }, deadline);
+    try std.testing.expect(current.pts == 14 and current.seq == 4 and current.date == 1005);
+    try std.testing.expectEqualDeep(current, (try store.load(binding)).?);
+    try std.testing.expect(capture.pages == 2 and capture.next_id == 15);
+    try std.testing.expectEqual(@as(i64, 200), session.identity().?.id());
+    const context: *anyopaque = @ptrCast(session);
+    try std.testing.expect(session.client.notification_context == context);
+}
+
+fn checkSessionReads(session: *TestSession, bot: bool, deadline: u64) !void {
+    var profile_buffer: [256]u8 = undefined;
+    var output: [256]u8 = undefined;
+    const me = try session.getMe(&profile_buffer, deadline);
+    try std.testing.expect(me.id == 200 and me.bot == bot);
+    try std.testing.expectError(
+        error.InvalidUsername,
+        session.resolveUsername("@@bad", &output, deadline),
+    );
+    const peer = try session.resolveUsername("@other_user", &output, deadline);
+    try std.testing.expect(peer.user.id == 201 and peer.user.access_hash == -78);
+    const options: integration.history.Options = .{ .peer = peer, .limit = 5 };
+    if (bot) {
+        try std.testing.expectError(error.InvalidUser, session.resolveBotSender(200, deadline));
+        try std.testing.expectEqualDeep(peer, try session.resolveBotSender(201, deadline));
+        try std.testing.expectError(
+            error.UserAccountRequired,
+            session.getDialogs(.{}, &output, deadline),
+        );
+        try std.testing.expectError(
+            error.UserAccountRequired,
+            session.getHistory(options, &output, deadline),
+        );
+    } else {
+        try std.testing.expectError(error.BotAccountRequired, session.resolveBotSender(201, deadline));
+        try std.testing.expectError(
+            error.InvalidHistoryBounds,
+            session.getHistory(.{ .peer = peer, .limit = 101 }, &output, deadline),
+        );
+        const dialogs = try session.getDialogs(.{ .limit = 5, .folder_id = 1 }, &output, deadline);
+        try std.testing.expect(dialogs.dialogs.count == 0 and try dialogs.nextOffset() == null);
+        const page = try session.getHistory(options, &output, deadline);
+        var it = page.messages.iterator();
+        const first = (try it.next()).?;
+        try std.testing.expectEqualStrings("older", first.message.message);
+        const last = try session.getHistory(page.next.?, &output, deadline);
+        try std.testing.expect(last.messages.count == 0 and last.next == null);
+    }
+    // A subsequent receive must not invalidate the caller's separate profile data.
+    try std.testing.expectEqualStrings("Fixture", me.first_name.?);
+    try std.testing.expectError(error.UpdatesNotStarted, session.poll(deadline));
+}
+
+fn checkSessionDownload(
+    session: *TestSession,
+    stop: *std.atomic.Value(bool),
+    deadline: u64,
+) !void {
+    var state = std.testing.tmpDir(.{ .iterate = true });
+    defer state.cleanup();
+    var target = std.testing.tmpDir(.{ .iterate = true });
+    defer target.cleanup();
+    const expected = "loopback document";
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(expected, &digest, .{});
+    const options: integration.download.Options = .{
+        .source = .{
+            .dc = 2,
+            .size = expected.len,
+            .location = .{ .inputDocumentFileLocation = .{
+                .id = 71,
+                .access_hash = -2,
+                .file_reference = "ref",
+                .thumb_size = "",
+            } },
+        },
+        .state_dir = state.dir,
+        .dir = target.dir,
+        .name = "saved.bin",
+        .expected_sha256 = digest,
+    };
+    try std.testing.expectError(
+        error.DeadlineExceeded,
+        session.downloadMedia(options, session.now()),
+    );
+    stop.store(true, .release);
+    try std.testing.expectError(error.Canceled, session.downloadMedia(options, deadline));
+    stop.store(false, .release);
+    const result = try session.downloadMedia(options, deadline);
+    try std.testing.expectEqual(expected.len, result.done);
+    try std.testing.expectEqualSlices(u8, &digest, &result.digest);
+    const file = try target.dir.openFile(std.testing.io, options.name, .{});
+    defer file.close(std.testing.io);
+    var bytes: [32]u8 = undefined;
+    const length = try file.readPositionalAll(std.testing.io, &bytes, 0);
+    try std.testing.expectEqualStrings(expected, bytes[0..length]);
+}
+
+fn runSession(bot: bool, mode: RunMode) !void {
+    var server: RestoredServer = .{
+        .scenario = if (bot) .bot else .user,
+        .mode = mode,
+    };
+    const thread = try std.Thread.spawn(.{}, RestoredServer.entry, .{&server});
+    var joined = false;
+    defer if (!joined) thread.join();
+    var loop: Loop = undefined;
+    try loop.init(mox.mem.PageAllocator.allocator(), .{
+        .operations = 16,
+        .resources = 4,
+        .events = 16,
+        .inbox = 16,
+        .file_threads = 0,
+    });
+    defer finish(&loop) catch @panic("session loop cleanup failed");
+    const deadline = loop.now() + 30 * std.time.ns_per_s;
+    while (server.port.load(.acquire) == 0) {
+        if (loop.now() >= deadline) return error.ServerStartupTimeout;
+        try std.Thread.yield();
+    }
+    var session: TestSession = undefined;
+    var capture: LiveCapture = .{ .session = &session };
+    const stop = &server.stop;
+    try session.init(std.testing.io, &loop, stop, .{
+        .context = &capture,
+        .on_updates = LiveCapture.update,
+        .on_text = LiveCapture.text,
+    });
+    defer session.close() catch @panic("session cleanup failed");
+    session.client.endpoint = mox.types.Address.loopback(server.port.load(.acquire));
+    const time = try integration.wallTime(std.testing.io);
+    var saved: zmt.auth.user_store.Snapshot = .{
+        .api_id = 123,
+        .user_id = 200,
+        .authorization = .{ .key = .{
+            .bytes = auth_key,
+            .id = zmt.crypto.kdf.authKeyId(&auth_key),
+            .dc = 2,
+            .server_salt = salt,
+            .server_time = @intCast(time.unix_seconds),
+        }, .clock_offset_ns = 0 },
+    };
+    defer saved.clear();
+    const metadata: zmt.api.connection.Init = .{
+        .api_id = 123,
+        .device_model = "loopback",
+        .app_version = "test",
+        .system_version = "test",
+    };
+    try std.testing.expect(session.identity() == null);
+    if (bot) {
+        try session.restoreBot(&saved.authorization, 123, 200, deadline);
+        try std.testing.expectEqual(@as(i64, 200), session.identity().?.bot);
+        var copy = try session.botSnapshot();
+        defer copy.clear();
+        try std.testing.expectEqual(saved.authorization.key.id, copy.key.id);
+        try std.testing.expectError(error.UnexpectedAccountIdentity, session.userSnapshot());
+        try std.testing.expectError(error.UnexpectedAccountIdentity, session.logOutUser(deadline));
+    } else {
+        try session.restoreUser(metadata, &saved, deadline);
+        var copy = try session.userSnapshot();
+        defer copy.clear();
+        try std.testing.expectEqual(saved.user_id, copy.user_id);
+        try std.testing.expectError(error.UnexpectedAccountIdentity, session.botSnapshot());
+    }
+    if (mode != .business) {
+        if (mode == .recovery) {
+            try exerciseFollow(&session, bot, metadata, deadline);
+        } else if (mode == .channel or mode == .reject_channel) {
+            try exerciseChannels(&session, metadata, mode == .reject_channel, deadline);
+        } else {
+            try exerciseFault(&session, mode, deadline);
+        }
+        try session.close();
+        thread.join();
+        joined = true;
+        if (server.failure) |failure| return failure;
+        return;
+    }
+    try checkSessionReads(&session, bot, deadline);
+    try std.testing.expectEqual(@as(i32, 10), (try session.startUpdates(deadline)).pts);
+    try std.testing.expectError(error.InvalidPeer, session.sendText(.{
+        .peer = .{ .chat = -1 },
+        .message = "invalid",
+        .random_id = 701,
+    }, deadline));
+    const sent = try session.sendText(.{
+        .peer = .self,
+        .message = "hello",
+        .random_id = 701,
+        .silent = true,
+    }, deadline);
+    try std.testing.expectEqual(@as(i32, 51), sent);
+    try writes.exercise(&session, deadline);
+    try std.testing.expectEqual(@as(usize, 4), capture.envelopes);
+    try std.testing.expect(session.media_router == null);
+    try std.testing.expectError(error.InvalidAlbumSize, session.sendAlbum(.{
+        .peer = .self,
+        .state_dir = .cwd(),
+    }, &.{}, deadline));
+    try std.testing.expect(session.media_router == null);
+    try std.testing.expectEqual(@as(i32, 123), session.api_id);
+    try transfers.exercise(&session, deadline);
+    try checkSessionDownload(&session, stop, deadline);
+    try std.testing.expectEqual(@as(usize, 7), capture.envelopes);
+    capture.social_updates = 0;
+    try social.exercise(&session, bot, deadline);
+    try std.testing.expectEqual(@as(usize, if (bot) 4 else 7), capture.social_updates.?);
+    capture.social_updates = null;
+    try std.testing.expectEqual(@as(?usize, 1), try session.poll(deadline));
+    try std.testing.expectEqual(@as(usize, 2), capture.texts);
+    try std.testing.expectEqual(@as(usize, 8), capture.envelopes);
+    try std.testing.expect(try session.poll(session.now() + 5 * std.time.ns_per_ms) == null);
+    try session.close();
+    try std.testing.expect(session.media_router == null);
+    try std.testing.expect(session.identity() == null);
+    try std.testing.expectError(error.ConnectionNotReady, session.poll(deadline));
+    thread.join();
+    joined = true;
+    if (server.failure) |failure| return failure;
+}
+
 test "restored verifyBot classifies USER_MIGRATE retains diagnostics and permits source export" {
-    var server: RestoredMigrationServer = .{};
-    const thread = try std.Thread.spawn(.{}, RestoredMigrationServer.entry, .{&server});
+    var server: RestoredServer = .{};
+    const thread = try std.Thread.spawn(.{}, RestoredServer.entry, .{&server});
     var joined = false;
     defer if (!joined) thread.join();
     var loop: Loop = undefined;
@@ -999,4 +1985,88 @@ test "restored verifyBot classifies USER_MIGRATE retains diagnostics and permits
     thread.join();
     joined = true;
     if (server.failure) |failure| return failure;
+}
+
+test "loopback sustains 256 sequential RPCs with one ACK each and no pending leaks" {
+    try runSession(true, .stress);
+}
+
+test "loopback cancellation and EOF after request arrival retire the pending RPC" {
+    try runSession(true, .cancel);
+    try runSession(true, .eof);
+}
+
+test "rejected difference page breaks the connection before ACK or automatic reconnect" {
+    try runSession(true, .reject_page);
+}
+
+fn exerciseFault(session: *TestSession, mode: RunMode, deadline: u64) !void {
+    const client = &session.client;
+    switch (mode) {
+        .stress => {
+            for (1..stress_count + 1) |i| {
+                const state = try session.startUpdates(deadline);
+                try std.testing.expectEqual(@as(i32, @intCast(i)), state.pts);
+                try std.testing.expectEqual(0, client.rpc.?.pendingCount());
+                try std.testing.expectEqual(0, client.loop.stats().active_operations);
+            }
+        },
+        .cancel => try std.testing.expectError(error.Canceled, session.startUpdates(deadline)),
+        .eof => {
+            if (session.startUpdates(deadline)) |_| return error.UnexpectedSuccess else |err| {
+                if (err != error.ConnectionClosed and err != error.ReceiveFailed) return err;
+            }
+        },
+        .reject_page => {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const store: integration.cursor_store.Store = .{ .io = std.testing.io, .dir = tmp.dir };
+            const binding: integration.cursor_store.Binding = .{
+                .api_id = 123,
+                .account_id = 200,
+                .bot = true,
+            };
+            try store.save(binding, .{ .pts = 10, .qts = 0, .date = 1000, .seq = 2, .unread_count = 0 });
+            session.handlers.on_difference = struct {
+                fn reject(_: ?*anyopaque, _: zmt.api.update_sync.Difference.Page) !void {
+                    return error.ConnectionClosed;
+                }
+            }.reject;
+            try std.testing.expectError(error.ConnectionClosed, session.follow(.{ .dir = tmp.dir }, deadline));
+            try std.testing.expect(client.broken and !client.notification_active);
+            try std.testing.expectEqual(10, (try store.load(binding)).?.pts);
+        },
+        else => unreachable,
+    }
+    try std.testing.expectEqual(0, client.rpc.?.pendingCount());
+}
+
+test "opt-in loopback soak repeats RPC stress and both account recoveries" {
+    const key = "ZMTPROTO_SOAK_ROUNDS";
+    const value = if (@import("builtin").os.tag == .windows)
+        std.testing.environ.getWindows(std.unicode.wtf8ToWtf16LeStringLiteral(key)) orelse return
+    else
+        std.testing.environ.getPosix(key) orelse return;
+
+    // Parse ASCII digits directly from either native environment encoding.
+    var rounds: usize = 0;
+    for (value) |digit| {
+        if (digit < '0' or digit > '9') return error.InvalidSoakRounds;
+        rounds = rounds * 10 + (digit - '0');
+        if (rounds > 100) return error.InvalidSoakRounds;
+    }
+    if (rounds == 0) return error.InvalidSoakRounds;
+
+    for (0..rounds) |index| {
+        errdefer std.testing.failPrint("Soak failed at round {d}/{d}\n", .{ index + 1, rounds });
+        try runSession(true, .stress);
+        try runSession(true, .recovery);
+        try runSession(false, .recovery);
+        try runSession(true, .channel);
+    }
+    std.debug.print("Loopback soak completed: {d} rounds, {d} stress RPCs, {d} recoveries\n", .{
+        rounds,
+        rounds * stress_count,
+        rounds * 2,
+    });
 }

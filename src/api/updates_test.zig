@@ -190,7 +190,7 @@ const combined = [_]u8{
     0x07, 0x00, 0x00, 0x00,
 };
 
-// Independent layer-234 words: messageService with messageActionSetMessagesTTL.
+// Independent layer-238 words: messageService with messageActionSetMessagesTTL.
 test "TTL service message decodes without requiring text or allocating" {
     var storage: [64]u8 = undefined;
     var writer: tl.Writer = .{ .output = &storage };
@@ -272,7 +272,7 @@ const short_chat = [_]u8{
     0x0a, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xe8, 0x03, 0x00, 0x00,
 };
 
-// Independent layer-234 fixtures use primitive TL writes, never generated encoders.
+// Independent layer-238 fixtures use primitive TL writes, never generated encoders.
 const MediaKind = enum {
     absent,
     empty,

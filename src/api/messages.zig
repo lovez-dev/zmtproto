@@ -33,18 +33,34 @@ pub const SendMessage = struct {
     no_webpage: bool = false,
     silent: bool = false,
 
-    /// Input slices must stay valid during encoding. Errors leave the writer position unchanged.
-    pub fn encode(self: SendMessage, writer: *tl.Writer) response.Error!void {
+    /// The generated request borrows message text. A reply always targets the same dialog.
+    pub fn query(self: SendMessage, reply_to_id: ?i32) response.Error!api.full.MessagesSendMessage {
         if (self.random_id == 0 or self.message.len == 0) return error.InvalidLength;
         if (self.message.len > 16384) return error.LengthLimit;
-        try (api.full.MessagesSendMessage{
-            .flags = (if (self.no_webpage) @as(u32, 2) else 0) | (if (self.silent) @as(u32, 32) else 0),
+        var flags: u32 = 0;
+        if (self.no_webpage) flags |= 1 << 1;
+        if (self.silent) flags |= 1 << 5;
+        if (reply_to_id) |id| {
+            if (id <= 0) return error.InvalidLength;
+            flags |= 1;
+        }
+        return .{
+            .flags = flags,
             .no_webpage = self.no_webpage,
             .silent = self.silent,
             .peer = self.peer.toTl(),
+            .reply_to = if (reply_to_id) |id| .{ .inputReplyToMessage = .{
+                .flags = 0,
+                .reply_to_msg_id = id,
+            } } else null,
             .message = self.message,
             .random_id = self.random_id,
-        }).encode(writer);
+        };
+    }
+
+    /// Input slices must stay valid during encoding. Errors leave the writer position unchanged.
+    pub fn encode(self: SendMessage, writer: *tl.Writer) response.Error!void {
+        try (try self.query(null)).encode(writer);
     }
 };
 

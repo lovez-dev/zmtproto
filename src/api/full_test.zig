@@ -211,3 +211,48 @@ test "layer 234 resale filters retain gift paging fields and transactional encod
     );
     try std.testing.expectEqual(@as(usize, 0), reader.position);
 }
+
+test "layer 238 joinChannel encodes the news flag before the boxed channel" {
+    const expected = [_]u8{
+        0x0c, 0xb5, 0x6c, 0x41, // channels.joinChannel
+        0x01, 0x00, 0x00, 0x00, // for_news
+        0x86, 0x1e, 0x8c, 0xee, // inputChannelEmpty
+    };
+    var request: api.full.ChannelsJoinChannel = .{
+        .flags = 1,
+        .for_news = true,
+        .channel = .{ .inputChannelEmpty = .{} },
+    };
+    var output: [expected.len]u8 = undefined;
+    var writer: tl.Writer = .{ .output = &output };
+    try request.encode(&writer);
+    try std.testing.expectEqualSlices(u8, &expected, try writer.written());
+
+    request.for_news = false;
+    writer.position = 0;
+    try std.testing.expectError(error.InvalidFlags, request.encode(&writer));
+    try std.testing.expectEqual(@as(usize, 0), writer.position);
+}
+
+test "layer 238 feed settings are required even for a not-modified result" {
+    const body = [_]u8{
+        0xe2, 0x96, 0xa1, 0xc7, // feed.feedMessagesNotModified
+        0xfe, 0x51, 0x12, 0x72, // feedSettings
+        0x10, 0x00, 0x00, 0x00, // expanded_view
+        0x15, 0xc4, 0xb5, 0x1c, // filter_ids
+        0x01, 0x00, 0x00, 0x00,
+        0x07, 0x00, 0x00, 0x00,
+    };
+    const Result = api.full.FeedGetFeed.Result;
+    const result = try Result.decode(&body, .{});
+    const settings = result.feedMessagesNotModified.settings;
+    try std.testing.expect(settings.expanded_view);
+    var ids = settings.filter_ids.iterator();
+    try std.testing.expectEqual(@as(?i32, 7), try ids.next());
+    try std.testing.expect(try ids.next() == null);
+
+    var reader: tl.Reader = .{ .input = body[0..4] };
+    try std.testing.expectError(error.EndOfInput, Result.decodePrefix(&reader, .{}));
+    try std.testing.expectEqual(@as(usize, 0), reader.position);
+    try std.testing.expectError(error.LengthLimit, Result.decode(&body, .{ .max_vector_items = 0 }));
+}

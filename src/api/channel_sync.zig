@@ -1,4 +1,4 @@
-//! Bounded layer-234 channel difference requests and responses. Channel
+//! Bounded layer-238 channel difference requests and responses. Channel
 //! cursors advance per channel; the global pts/seq state is untouched.
 
 const std = @import("std");

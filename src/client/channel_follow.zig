@@ -1,0 +1,301 @@
+//! Explicit channel subscriptions for follow(). Pushes are hints: only an
+//! authoritative per-channel difference can publish a watched text and commit pts.
+const std = @import("std");
+const api = @import("zmtproto").api;
+const sync = api.channel_sync;
+const disk = @import("channel_store.zig");
+const Handlers = @import("events.zig").Handlers;
+const Account = @import("cursor_store.zig").Binding;
+const peers = @import("peers.zig");
+
+pub const Watch = struct {
+    peer: api.messages.InputPeer,
+    /// A trusted dialog/channel pts, used only when no checkpoint exists.
+    initial_pts: i32,
+};
+
+const capacity = 32;
+
+pub fn validate(watches: []const Watch) !void {
+    if (watches.len > capacity) return error.TooManyChannels;
+    for (watches, 0..) |watch, i| {
+        _ = try peers.inputChannel(watch.peer);
+        if (watch.initial_pts <= 0) return error.InvalidChannelPts;
+        for (watches[0..i]) |prior| {
+            if (prior.peer.channel.id == watch.peer.channel.id) return error.DuplicateChannel;
+        }
+    }
+}
+
+const Entry = struct {
+    pts: i32,
+    target: i32 = 0,
+    pending: bool = true,
+    pages: u16 = 0,
+};
+
+pub const Channels = struct {
+    watches: []const Watch = &.{},
+    ids: [capacity]i64 = undefined,
+    entries: [capacity]Entry = undefined,
+
+    /// Watches have passed Options.validate before the session starts following.
+    pub fn load(self: *Channels, watches: []const Watch, store: disk.Store, account: Account) !void {
+        self.watches = watches;
+        for (watches, 0..) |watch, i| {
+            const id = watch.peer.channel.id;
+            self.ids[i] = id;
+            const binding: disk.Binding = .{ .account = account, .channel_id = id };
+            const saved = try store.load(binding);
+            // Pin the first trusted baseline before any RPC. A failed first
+            // page must not let a later dialog snapshot silently skip the gap.
+            if (saved == null) try store.save(binding, watch.initial_pts);
+            self.entries[i] = .{ .pts = saved orelse watch.initial_pts };
+        }
+    }
+
+    pub fn watched(self: *const Channels) []const i64 {
+        return self.ids[0..self.watches.len];
+    }
+
+    pub fn refresh(self: *Channels) void {
+        for (self.entries[0..self.watches.len]) |*entry| entry.pending = true;
+    }
+
+    pub fn resetBudget(self: *Channels) void {
+        for (self.entries[0..self.watches.len]) |*entry| entry.pages = 0;
+    }
+
+    fn observe(self: *Channels, item: api.updates.Update) !void {
+        if (item == .channel_too_long) {
+            const hint = item.channel_too_long;
+            const i = std.mem.indexOfScalar(i64, self.watched(), hint.channel_id) orelse return;
+            const entry = &self.entries[i];
+            if (hint.pts) |pts| {
+                if (pts < 0) return error.InvalidChannelPts;
+                if (pts <= entry.pts) return;
+                entry.target = @max(entry.target, pts);
+            }
+            entry.pending = true;
+            return;
+        }
+        const cursor = try item.cursor();
+        if (cursor != .channel) return;
+        const hint = cursor.channel;
+        const i = std.mem.indexOfScalar(i64, self.watched(), hint.id) orelse return;
+        const entry = &self.entries[i];
+        if (hint.pts < 0 or hint.count < 0) return error.InvalidChannelPts;
+        entry.target = @max(entry.target, hint.pts);
+    }
+
+    pub fn observeEnvelope(self: *Channels, envelope: api.updates.Updates) !void {
+        if (self.watches.len == 0) return;
+        switch (envelope) {
+            .too_long => self.refresh(),
+            .short => |short| try self.observe(short.update),
+            .updates, .combined => |batch| {
+                var it = batch.updates.iterator();
+                while (try it.next()) |item| try self.observe(item);
+            },
+            else => {},
+        }
+    }
+
+    /// Global pages can contain channel hints even if there was no live push.
+    pub fn observePage(self: *Channels, page: api.update_sync.Difference.Page) !void {
+        if (self.watches.len == 0) return;
+        var it = page.other_updates.iterator();
+        while (try it.next()) |item| try self.observe(item);
+    }
+
+    pub fn next(self: *Channels, limit: u16) !?usize {
+        for (self.entries[0..self.watches.len], 0..) |*entry, i| {
+            if (!entry.pending and entry.target <= entry.pts) continue;
+            if (entry.pages >= limit) return error.ChannelDifferencePageLimit;
+            entry.pages += 1;
+            return i;
+        }
+        return null;
+    }
+
+    pub fn request(self: *Channels, i: usize) sync.GetChannelDifference {
+        const peer = self.watches[i].peer.channel;
+        self.entries[i].pending = false;
+        return .{
+            .channel = .{ .channel = .{ .channel_id = peer.id, .access_hash = peer.access_hash } },
+            .pts = self.entries[i].pts,
+        };
+    }
+};
+
+/// The target is captured at request time. Pushes received during this RPC
+/// can require a follow-up page even when this response has the final flag.
+pub const Receiver = struct {
+    entry: *Entry,
+    target: i32,
+    binding: disk.Binding,
+    store: disk.Store,
+    handlers: Handlers,
+    failed: *bool,
+
+    pub fn difference(self: Receiver, bytes: []const u8) !bool {
+        errdefer self.failed.* = true;
+        const result = try sync.Difference.decode(bytes, .{});
+        const pts, const final = switch (result) {
+            .too_long => return error.ChannelDifferenceTooLong,
+            inline else => |v| .{ v.pts, v.final },
+        };
+        if (pts < self.entry.pts) return error.RegressingChannelPts;
+        if (final and pts < self.target) return error.IncompleteChannelDifference;
+        if (!final and pts == self.entry.pts) return error.StalledChannelDifference;
+        switch (result) {
+            .complete, .slice => |page| {
+                if (pts == self.entry.pts and
+                    (page.new_messages.count != 0 or page.other_updates.count != 0))
+                    return error.StalledChannelDifference;
+                try checkPage(page, self.binding.channel_id);
+                try self.handlers.dispatchChannel(self.binding.channel_id, page);
+            },
+            else => {},
+        }
+        try self.store.save(self.binding, pts);
+        self.entry.pts = pts;
+        if (!final) self.entry.pending = true;
+        return final;
+    }
+};
+
+fn checkPage(page: sync.Difference.Page, id: i64) !void {
+    var messages = page.new_messages.iterator();
+    while (try messages.next()) |message| {
+        const peer = switch (message) {
+            .empty => |v| v.peer orelse return error.UnexpectedChannel,
+            inline else => |v| v.peer_id,
+        };
+        if (peer != .channel or peer.channel != id) return error.UnexpectedChannel;
+    }
+    var updates = page.other_updates.iterator();
+    while (try updates.next()) |item| {
+        switch (item) {
+            .channel_too_long => return error.ChannelDifferenceTooLong,
+            .new_message, .edit_message => return error.UnexpectedChannel,
+            .channel => |v| if (v.channel_id != id) return error.UnexpectedChannel,
+            else => {},
+        }
+        const cursor = try item.cursor();
+        if (cursor == .channel) {
+            const v = cursor.channel;
+            if (v.id != id or v.pts > page.pts or v.pts < 0 or v.count < 0)
+                return error.InvalidChannelPts;
+        }
+    }
+}
+
+const test_watch: Watch = .{
+    .peer = .{ .channel = .{ .id = 77, .access_hash = -71 } },
+    .initial_pts = 20,
+};
+const test_account: Account = .{ .account_id = 200, .api_id = 123, .bot = true };
+
+test "watch validation rejects duplicates, bad peers, missing pts and excess channels" {
+    var invalid = test_watch;
+    invalid.peer = .{ .chat = 77 };
+    try std.testing.expectError(error.InvalidChannel, validate(&.{invalid}));
+    invalid = test_watch;
+    invalid.initial_pts = 0;
+    try std.testing.expectError(error.InvalidChannelPts, validate(&.{invalid}));
+    try std.testing.expectError(error.DuplicateChannel, validate(&.{ test_watch, test_watch }));
+    const excess: [capacity + 1]Watch = @splat(test_watch);
+    try std.testing.expectError(error.TooManyChannels, validate(&excess));
+}
+
+fn empty(bytes: []u8, pts: i32, final: bool) ![]const u8 {
+    var w: @import("zmtproto").tl.Writer = .{ .output = bytes };
+    try w.writeInt(u32, api.constructor_ids.@"updates.channelDifferenceEmpty");
+    try w.writeInt(u32, @intFromBool(final));
+    try w.writeInt(i32, pts);
+    return w.written();
+}
+
+test "late channel hints survive final replies and are bounded independently" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store: disk.Store = .{ .io = std.testing.io, .dir = tmp.dir };
+    var second = test_watch;
+    second.peer.channel.id += 1;
+    const watches = [_]Watch{ test_watch, second };
+    var channels: Channels = .{};
+    try channels.load(&watches, store, test_account);
+    var reopened: Channels = .{};
+    var newer = test_watch;
+    newer.initial_pts = 30;
+    try reopened.load(&.{newer}, store, test_account);
+    try std.testing.expectEqual(20, reopened.request(0).pts);
+    var failed = false;
+    const receiver: Receiver = .{
+        .entry = &channels.entries[0],
+        .target = 0,
+        .binding = .{ .account = test_account, .channel_id = 77 },
+        .store = store,
+        .handlers = .{},
+        .failed = &failed,
+    };
+    var bytes: [32]u8 = undefined;
+    try std.testing.expectEqual(0, (try channels.next(2)).?);
+    try std.testing.expectEqual(20, channels.request(0).pts);
+    try channels.observe(.{ .channel_too_long = .{ .channel_id = 77, .pts = 23 } });
+    try std.testing.expect(try receiver.difference(try empty(&bytes, 21, true)));
+    try std.testing.expectEqual(0, (try channels.next(2)).?);
+    try std.testing.expectEqual(21, channels.request(0).pts);
+    try std.testing.expect(try receiver.difference(try empty(&bytes, 23, true)));
+    try std.testing.expectEqual(1, (try channels.next(2)).?);
+    try std.testing.expectEqual(20, channels.request(1).pts);
+    try std.testing.expect(try channels.next(2) == null);
+    try channels.observe(.{ .channel_too_long = .{ .channel_id = 77, .pts = null } });
+    try std.testing.expectError(error.ChannelDifferencePageLimit, channels.next(2));
+    try std.testing.expect(!failed);
+}
+
+test "unmet targets, stalled pages, foreign messages and regression preserve channel pts" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var entry: Entry = .{ .pts = 20 };
+    var failed = false;
+    const receiver: Receiver = .{
+        .entry = &entry,
+        .target = 23,
+        .binding = .{ .account = test_account, .channel_id = 77 },
+        .store = .{ .io = std.testing.io, .dir = tmp.dir },
+        .handlers = .{},
+        .failed = &failed,
+    };
+    try receiver.store.save(receiver.binding, entry.pts);
+    var bytes: [128]u8 = undefined;
+    try std.testing.expectError(
+        error.RegressingChannelPts,
+        receiver.difference(try empty(&bytes, 19, true)),
+    );
+    try std.testing.expectError(
+        error.StalledChannelDifference,
+        receiver.difference(try empty(&bytes, 20, false)),
+    );
+    try std.testing.expectError(
+        error.IncompleteChannelDifference,
+        receiver.difference(try empty(&bytes, 21, true)),
+    );
+    var w: @import("zmtproto").tl.Writer = .{ .output = &bytes };
+    const tags = api.constructor_ids;
+    try w.writeInt(u32, tags.@"updates.channelDifference");
+    try w.writeInt(u32, 1);
+    try w.writeInt(i32, 23);
+    try w.writeVectorHeader(1);
+    try w.writeInt(u32, tags.messageEmpty);
+    try w.writeInt(u32, 1);
+    try w.writeInt(i32, 42);
+    try w.writeInt(u32, tags.peerChannel);
+    try w.writeInt(i64, 78);
+    for (0..3) |_| try w.writeVectorHeader(0);
+    try std.testing.expectError(error.UnexpectedChannel, receiver.difference(try w.written()));
+    try std.testing.expect(failed and entry.pts == 20);
+    try std.testing.expectEqual(20, (try receiver.store.load(receiver.binding)).?);
+}

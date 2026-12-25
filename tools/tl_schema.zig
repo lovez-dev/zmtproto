@@ -89,7 +89,7 @@ test "parse pinned API with separate flag groups" {
         .limited(1024 * 1024),
     );
     const declarations = try parse(allocator, source);
-    try std.testing.expectEqual(@as(usize, 2630), declarations.len);
+    try std.testing.expectEqual(@as(usize, 2693), declarations.len);
     var found = false;
     for (declarations) |decl| {
         if (!std.mem.eql(u8, decl.name, "message")) continue;

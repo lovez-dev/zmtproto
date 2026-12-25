@@ -36,6 +36,31 @@ test "text send request matches independent wire bytes including stable random I
     }
 }
 
+test "reply query adds only the same-dialog target and preserves send options" {
+    const text: messages.SendMessage = .{
+        .peer = .{ .chat = 12 },
+        .message = "reply",
+        .random_id = -91,
+        .silent = true,
+        .no_webpage = true,
+    };
+    var storage: [128]u8 = undefined;
+    var writer: tl.Writer = .{ .output = &storage };
+    try (try text.query(45)).encode(&writer);
+    const decoded = try api.full.MessagesSendMessage.decode(try writer.written(), .{});
+    try std.testing.expectEqual(@as(u32, 35), decoded.flags);
+    try std.testing.expect(decoded.silent and decoded.no_webpage);
+    try std.testing.expectEqual(@as(i64, 12), decoded.peer.inputPeerChat.chat_id);
+    try std.testing.expectEqual(text.random_id, decoded.random_id);
+    try std.testing.expectEqualStrings(text.message, decoded.message);
+    const target = decoded.reply_to.?.inputReplyToMessage;
+    try std.testing.expectEqual(@as(u32, 0), target.flags);
+    try std.testing.expectEqual(@as(i32, 45), target.reply_to_msg_id);
+    try std.testing.expect((try text.query(null)).reply_to == null);
+    try std.testing.expectError(error.InvalidLength, text.query(0));
+    try std.testing.expectError(error.InvalidLength, text.query(-1));
+}
+
 test "selected sent and incoming short updates validate fields and optional entities" {
     var storage: [128]u8 = undefined;
     var w: tl.Writer = .{ .output = &storage };

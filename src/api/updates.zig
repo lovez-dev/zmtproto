@@ -1,4 +1,4 @@
-//! Bounded layer-234 updates and messages. All views borrow caller-owned input.
+//! Bounded layer-238 updates and messages. All views borrow caller-owned input.
 
 const tl = @import("../tl/root.zig");
 const api = @import("generated.zig");
@@ -186,7 +186,7 @@ pub const TextMessage = struct {
     fn decode(r: *tl.Reader, limits: Limits) Error!TextMessage {
         const flags = try r.readInt(u32);
         const flags2 = try r.readInt(u32);
-        // The exact layer-234 Message flag masks.
+        // The exact layer-238 Message flag masks.
         const allowed: u32 = 0x7fffeffe;
         const allowed2: u32 = 0x83fff;
         if (flags & ~allowed != 0 or flags2 & ~allowed2 != 0) return error.UnknownFlags;
@@ -507,6 +507,8 @@ pub const Update = union(enum) {
         pts: ?i32,
         last_msg_id: ?i32 = null,
         last_msg_date: ?i32 = null,
+        /// A snapshot for display, not a new message or proof of recovery.
+        last_message: ?Message = null,
     },
     channel: struct { channel_id: i64 },
     /// A known generated Update, fully validated before publication.
@@ -696,13 +698,14 @@ pub const Update = union(enum) {
             api.constructor_ids.updateDeleteChannelMessages => .{ .delete_channel_messages = .{ .channel_id = try r.readInt(i64), .messages = try Vector(i32).decodePrefix(&r, limits), .pts = try r.readInt(i32), .pts_count = try r.readInt(i32) } },
             api.constructor_ids.updateChannelTooLong => blk: {
                 const flags = try r.readInt(u32);
-                if (flags & ~@as(u32, 3) != 0) return error.UnknownFlags;
+                if (flags & ~@as(u32, 7) != 0) return error.UnknownFlags;
                 const channel_id = try r.readInt(i64);
                 break :blk .{ .channel_too_long = .{
                     .channel_id = channel_id,
                     .pts = if (has(flags, 0)) try r.readInt(i32) else null,
                     .last_msg_id = if (has(flags, 1)) try r.readInt(i32) else null,
                     .last_msg_date = if (has(flags, 1)) try r.readInt(i32) else null,
+                    .last_message = if (has(flags, 2)) try Message.decodePrefix(&r, limits) else null,
                 } };
             },
             api.constructor_ids.updateChannel => .{ .channel = .{ .channel_id = try r.readInt(i64) } },

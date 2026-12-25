@@ -5,6 +5,16 @@ const std = @import("std");
 const mox = @import("mox_io");
 const zmt = @import("zmtproto");
 const tcp = @import("../transport/mox_tcp.zig");
+const invites = @import("invites.zig");
+
+/// A join can require approval or a separate web flow. The SDK never opens a
+/// WebView. Only a confirmed join delivers nested updates to the application.
+pub const JoinOutcome = union(enum) {
+    joined,
+    requested,
+    web_view: struct { bot_id: i64, query_id: i64 },
+};
+
 pub const Connection = tcp.Connection;
 pub const Kind = tcp.Kind;
 pub const Error = tcp.Error;
@@ -13,6 +23,7 @@ pub const Error = tcp.Error;
 /// explicit. The slack covers TL, MTProto, padding and transport envelopes.
 pub const file_frame_bytes = 1024 * 1024 + 16 * 1024;
 pub const Client = ClientWithLimits(mox.DefaultLoop, file_frame_bytes, file_frame_bytes);
+const ConnectionRole = enum { control, media, cdn };
 const operation_timeout = 15 * std.time.ns_per_s;
 const poll_interval = 100 * std.time.ns_per_ms;
 
@@ -36,7 +47,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
     return struct {
         const Self = @This();
         pub const Rpc = zmt.mtproto.rpc_session.State(256, 64, 128, 16);
-        pub const Role = enum { control, media, cdn };
+        pub const Role = ConnectionRole;
         io: std.Io,
         loop: *Loop,
         stop: ?*const std.atomic.Value(bool),
@@ -128,6 +139,76 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         /// must resynchronize before clearing that flag. This never advances an
         /// application update cursor. Error details remain valid until next call.
         pub fn call(self: *Self, query: anytype, output: []u8, until: u64) ![]const u8 {
+            return self.callImpl(query, output, until, .bytes);
+        }
+
+        /// For RPCs returning Updates, dispatch the result in wire order alongside
+        /// unsolicited updates, before ACK. The result borrows receive storage.
+        pub fn callUpdates(self: *Self, query: anytype, until: u64) !zmt.api.updates.Updates {
+            return self.callImpl(query, &.{}, until, .updates);
+        }
+
+        /// Journaled sends need both pre-ACK event delivery and the exact RPC
+        /// body. Never redispatch the body when replaying a completed journal.
+        pub fn callUpdateBody(self: *Self, query: anytype, output: []u8, until: u64) ![]const u8 {
+            return self.callImpl(query, output, until, .update_body);
+        }
+
+        /// Decode the layer-238 envelope before acknowledging the RPC. Returning
+        /// only owned identifiers keeps the outcome valid across future receives.
+        pub fn callJoin(self: *Self, query: anytype, until: u64) !JoinOutcome {
+            return self.callImpl(query, &.{}, until, .join);
+        }
+
+        /// Publish a baseline or difference before ACK, in the same order as
+        /// pushes in this batch. The receiver must not retain borrowed bytes.
+        pub fn callSync(
+            self: *Self,
+            query: anytype,
+            receiver: anytype,
+            until: u64,
+        ) !bool {
+            const Query = @TypeOf(query);
+            if (Query != zmt.api.update_sync.GetDifference and
+                Query != zmt.api.channel_sync.GetChannelDifference and
+                Query != zmt.api.messages.GetState)
+                @compileError("Expected an update state or difference query");
+            const request_data = .{ .query = query, .receiver = receiver };
+            return self.callImpl(request_data, &.{}, until, .sync_page);
+        }
+
+        const ResultMode = enum { bytes, updates, update_body, join, sync_page };
+
+        fn Result(comptime mode: ResultMode) type {
+            return switch (mode) {
+                .bytes, .update_body => []const u8,
+                .updates => zmt.api.updates.Updates,
+                .join => JoinOutcome,
+                .sync_page => bool,
+            };
+        }
+
+        fn handleJoin(self: *Self, bytes: []const u8) !JoinOutcome {
+            errdefer self.broken = true;
+            switch (try invites.decodeJoin(bytes)) {
+                .joined => |updates| {
+                    try self.notify(updates);
+                    return .joined;
+                },
+                .web_view => |view| return .{ .web_view = .{
+                    .bot_id = view.bot_id,
+                    .query_id = view.query_id,
+                } },
+            }
+        }
+
+        fn callImpl(
+            self: *Self,
+            query: anytype,
+            output: []u8,
+            until: u64,
+            comptime mode: ResultMode,
+        ) !Result(mode) {
             if (self.notification_active) return error.NotificationReentry;
             self.last_rpc_error = null;
             self.migration_dc = null;
@@ -138,7 +219,8 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             if (self.stopped()) return error.Canceled;
             if (self.now() >= until) return error.RpcTimeout;
             if (self.rpc == null or self.rpc.?.pendingCount() != 0) return error.ConnectionNotReady;
-            const request_id = try self.request(query, until);
+            const wire_query = if (mode == .sync_page) query.query else query;
+            const request_id = try self.request(wire_query, until);
             defer {
                 self.rpc.?.cancel(request_id, self.now()) catch {};
                 var expired: [16]u64 = undefined;
@@ -146,7 +228,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             }
             while (self.now() < until) {
                 const received = (try self.next(until)) orelse return error.RpcTimeout;
-                var result_len: ?usize = null;
+                var result: ?Result(mode) = null;
                 var failure: ?anyerror = null;
                 for (received) |event| {
                     if (event.message.message == .updates) try self.notify(event.message.message.updates);
@@ -163,14 +245,53 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                         }
                         switch (response.completed) {
                             .success => |bytes| {
+                                if (mode == .sync_page) {
+                                    self.notification_active = true;
+                                    defer self.notification_active = false;
+                                    const receiver = query.receiver;
+                                    const page = if (@TypeOf(wire_query) == zmt.api.messages.GetState)
+                                        receiver.baseline(bytes)
+                                    else
+                                        receiver.difference(bytes);
+                                    result = page catch |err| {
+                                        self.broken = true;
+                                        return err;
+                                    };
+                                    continue;
+                                }
+                                if (mode == .join) {
+                                    result = try self.handleJoin(bytes);
+                                    continue;
+                                }
+                                if (mode != .bytes) {
+                                    const limits: zmt.api.ResponseLimits = if (mode == .update_body)
+                                        @import("file_media.zig").limits
+                                    else
+                                        .{};
+                                    const value = zmt.api.updates.Updates.decode(bytes, limits) catch |err| {
+                                        self.broken = true;
+                                        return err;
+                                    };
+                                    try self.notify(value);
+                                    if (mode == .updates) {
+                                        result = value;
+                                        continue;
+                                    }
+                                }
                                 if (bytes.len > output.len) {
                                     failure = error.NoSpace;
                                 } else {
                                     @memcpy(output[0..bytes.len], bytes);
-                                    result_len = bytes.len;
+                                    result = output[0..bytes.len];
                                 }
                             },
                             .rpc_error => |rpc_failure| {
+                                if (mode == .join and rpc_failure.code == 400 and
+                                    std.mem.eql(u8, rpc_failure.message, "INVITE_REQUEST_SENT"))
+                                {
+                                    result = .requested;
+                                    continue;
+                                }
                                 self.last_rpc_error = rpc_failure.code;
                                 self.migration = zmt.api.dc_migration.classify(rpc_failure);
                                 self.migration_dc = if (self.migration) |value| value.dc else null;
@@ -187,9 +308,34 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                 // before any subsequent receive can replace plaintext storage.
                 try self.acknowledgeUntil(until);
                 if (failure) |err| return err;
-                if (result_len) |length| return output[0..length];
+                if (result) |value| return value;
             }
             return error.RpcTimeout;
+        }
+
+        /// Process one unsolicited frame. Null means idle; zero denotes a service
+        /// frame. A handler error invalidates the connection without an ACK.
+        pub fn pollUpdates(self: *Self, until: u64) !?usize {
+            if (self.notification_active) return error.NotificationReentry;
+            if (self.rpc == null or self.rpc.?.pendingCount() != 0) return error.ConnectionNotReady;
+            errdefer self.broken = true;
+            try self.checkDeadlines();
+            const end = if (self.ping) |ping| @min(until, ping.deadline) else until;
+            const batch = (try self.next(end)) orelse {
+                try self.checkDeadlines();
+                return null;
+            };
+            var count: usize = 0;
+            for (batch) |event| switch (event.message.message) {
+                .updates => |value| {
+                    try self.notify(value);
+                    count += 1;
+                },
+                .bad_server_salt, .bad_msg_notification => return error.ServerRejectedRequest,
+                else => {},
+            };
+            try self.acknowledgeUntil(until);
+            return count;
         }
 
         /// Move this account's permanent authorization to another main DC.
@@ -497,6 +643,10 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         /// Initializes a resumed connection's API layer and verifies the Bot
         /// identity without importing authorization again or advancing updates.
         pub fn verifyBot(self: *Self, api_id: i32, expected_bot_id: i64) !void {
+            return self.verifyBotUntil(api_id, expected_bot_id, self.now() +| operation_timeout);
+        }
+
+        pub fn verifyBotUntil(self: *Self, api_id: i32, expected_bot_id: i64, until: u64) !void {
             const Query = struct {
                 api_id: i32,
                 pub fn encode(query: @This(), writer: *zmt.tl.Writer) !void {
@@ -508,7 +658,6 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                     try (zmt.api.connection.Init{ .api_id = query.api_id, .app_version = "0.0.0", .device_model = "zmtproto bot", .system_version = @tagName(@import("builtin").os.tag) }).encode(writer, users_query);
                 }
             };
-            const until = self.loop.now() + operation_timeout;
             // A resumed session can present a server salt the service already
             // rotated. The session applies the replacement carried by the
             // rejection, so resend at most twice before giving up.
@@ -552,7 +701,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                             self.account_id = expected_bot_id;
                         }
                     }
-                    try self.acknowledge();
+                    try self.acknowledgeUntil(until);
                     if (rejected) break;
                     if (verified) return;
                 }
@@ -680,18 +829,26 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         }
 
         pub fn heartbeat(self: *Self) !void {
+            return self.heartbeatUntil(self.now() +| operation_timeout);
+        }
+
+        pub fn heartbeatUntil(self: *Self, deadline_ns: u64) !void {
             try self.requireActiveKey();
             if (self.ping != null) return error.PingAlreadyPending;
             const rpc = if (self.rpc) |*value| value else return error.ConnectionNotReady;
             const ping_id = try randomInt(u64, self.io);
             const body = try zmt.mtproto.service.encode(.{ .ping = ping_id }, &self.body, .{});
             const header = try rpc.session.allocateSend(try wallTime(self.io), false);
-            const until = self.loop.now() + operation_timeout;
+            const until = @min(deadline_ns, self.now() +| operation_timeout);
             self.sendEncrypted(header, body, until) catch |err| {
                 self.broken = true;
                 return err;
             };
-            self.ping = .{ .message_id = header.message_id.value, .ping_id = ping_id, .deadline = until };
+            self.ping = .{
+                .message_id = header.message_id.value,
+                .ping_id = ping_id,
+                .deadline = self.now() +| operation_timeout,
+            };
         }
 
         pub fn checkDeadlines(self: *Self) !void {
@@ -704,14 +861,24 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         /// Never logs credentials or response bodies. A numeric DC migration can
         /// be extracted with migrationTarget; the caller closes before rerunning.
         pub fn authorizeBot(self: *Self, credentials: zmt.auth.bot.Credentials) !i64 {
+            return self.authorizeBotUntil(credentials, std.math.maxInt(u64));
+        }
+
+        pub fn authorizeBotUntil(
+            self: *Self,
+            credentials: zmt.auth.bot.Credentials,
+            deadline_ns: u64,
+        ) !i64 {
             var flow: zmt.auth.bot.Flow = .authorize;
             var bot_id: i64 = 0;
             for (0..2) |_| {
-                const until = self.loop.now() + operation_timeout;
-                var writer: zmt.tl.Writer = .{ .output = &self.body };
-                try flow.encode(credentials, &writer);
-                const request_id = try self.requestBody(try writer.written(), until);
-                std.crypto.secureZero(u8, &self.body);
+                const until = @min(deadline_ns, self.now() +| operation_timeout);
+                const request_id = blk: {
+                    var writer: zmt.tl.Writer = .{ .output = &self.body };
+                    defer std.crypto.secureZero(u8, &self.body);
+                    try flow.encode(credentials, &writer);
+                    break :blk try self.requestBody(try writer.written(), until);
+                };
                 var accepted = false;
                 var packets: usize = 0;
                 while (!accepted) {
@@ -737,7 +904,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                         };
                         if (event.message.message == .updates) try self.notify(event.message.message.updates);
                     }
-                    try self.acknowledge();
+                    try self.acknowledgeUntil(until);
                 }
             }
             if (flow != .done) return error.IncompleteAuthorization;

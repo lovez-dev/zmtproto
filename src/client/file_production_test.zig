@@ -60,6 +60,10 @@ test "production Router file operations instantiate without live transfers" {
         @ptrCast(&resolve),
         @ptrCast(&single),
         @ptrCast(&album),
+        @ptrCast(&integration.Session.sendPhoto),
+        @ptrCast(&integration.Session.sendDocument),
+        @ptrCast(&integration.Session.sendAlbum),
+        @ptrCast(&integration.Session.downloadMedia),
     };
     std.mem.doNotOptimizeAway(&functions);
 }

@@ -1,0 +1,780 @@
+//! One serialized, account-aware control connection. Keep the initialized
+//! session in final storage until close succeeds. The caller owns the Mox loop.
+const std = @import("std");
+const zmt = @import("zmtproto");
+const driver = @import("mox.zig");
+const events = @import("events.zig");
+const peers = @import("peers.zig");
+const dialogs = @import("dialogs.zig");
+const history = @import("history.zig");
+const edit = @import("edit.zig");
+const forward = @import("forward.zig");
+const delete = @import("delete.zig");
+const files = @import("files.zig");
+const routing = @import("router.zig");
+const media = @import("media_send.zig");
+const download = @import("media_download.zig");
+const contacts = @import("contacts.zig");
+const groups = @import("groups.zig");
+const invites = @import("invites.zig");
+const permissions = @import("permissions.zig");
+const follower = @import("follow.zig");
+const InputPeer = zmt.api.messages.InputPeer;
+const full = zmt.api.full;
+const auth = zmt.auth;
+const messages = zmt.api.messages;
+const Updates = zmt.api.updates.Updates;
+
+pub const Identity = union(enum) {
+    bot: i64,
+    user: i64,
+
+    pub fn id(self: Identity) i64 {
+        return switch (self) {
+            .bot, .user => |value| value,
+        };
+    }
+};
+
+/// The ID belongs to one logical send. Persist it before submitting if the
+/// application needs to reconcile ambiguous transport failures after restart.
+pub fn newRandomId(io: std.Io) !i64 {
+    var bytes: [8]u8 = undefined;
+    try io.randomSecure(&bytes);
+    const id = std.mem.readInt(i64, &bytes, .little);
+    if (id == 0) return error.InvalidRandomId;
+    return id;
+}
+
+fn confirmedId(value: Updates, random_id: i64) !i32 {
+    const receipt = try forward.confirm(value, &.{random_id});
+    return receipt.ids()[0];
+}
+
+// Bind retries to the API, verified account and destination, not a replaceable
+// auth key or access hash. Upload parts also have their own DC/key binding.
+fn transferBinding(api_id: i32, account: Identity, peer: ?messages.InputPeer) [32]u8 {
+    var data: [22]u8 = @splat(0);
+    std.mem.writeInt(i32, data[0..4], api_id, .little);
+    data[4] = @intFromBool(account == .bot);
+    std.mem.writeInt(i64, data[5..13], account.id(), .little);
+    if (peer) |destination| {
+        data[13] = switch (destination) {
+            .self => 1,
+            .user => 2,
+            .chat => 3,
+            .channel => 4,
+        };
+        const id = switch (destination) {
+            .self => account.id(),
+            .chat => |id| id,
+            .user, .channel => |entity| entity.id,
+        };
+        std.mem.writeInt(i64, data[14..22], id, .little);
+    }
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update("zmtproto session transfer v1");
+    hash.update(&data);
+    var binding: [32]u8 = undefined;
+    hash.final(&binding);
+    return binding;
+}
+
+pub const Session = SessionWithClient(driver.Client);
+
+/// Accepts ClientWithLimits for smaller control frames. Do not mix raw driver
+/// operations with session operations or retain slices delivered to handlers.
+pub fn SessionWithClient(comptime Client: type) type {
+    return struct {
+        const Self = @This();
+        const Phase = enum { idle, signing_in, ready, closing };
+        const MediaRouter = routing.RouterWithBackend(routing.MoxBackendFor(Client), 8);
+
+        client: Client,
+        handlers: events.Handlers,
+        phase: Phase = .idle,
+        login: auth.user.Login = .{},
+        account: ?Identity = null,
+        subscribed: bool = false,
+        api_id: i32 = 0,
+        media_router: ?*MediaRouter = null,
+        scratch: [32 * 1024]u8 = undefined,
+
+        pub fn init(
+            self: *Self,
+            io: std.Io,
+            loop: anytype,
+            stop: ?*const std.atomic.Value(bool),
+            handlers: events.Handlers,
+        ) !void {
+            self.* = .{ .client = undefined, .handlers = handlers };
+            try self.client.init(io, loop, stop);
+        }
+
+        pub fn now(self: *const Self) u64 {
+            return self.client.now();
+        }
+
+        pub fn identity(self: *const Self) ?Identity {
+            const account = self.account orelse return null;
+            if (self.phase != .ready or self.client.broken or
+                self.client.account_id != account.id()) return null;
+            return account;
+        }
+
+        fn idle(self: *Self, until: u64) !void {
+            if (self.client.notification_active) return error.NotificationReentry;
+            if (self.phase != .idle) return error.InvalidSessionState;
+            if (self.now() >= until) return error.RpcTimeout;
+            self.phase = .signing_in;
+        }
+
+        fn ready(self: *const Self) !Identity {
+            if (self.client.notification_active) return error.NotificationReentry;
+            return self.identity() orelse error.ConnectionNotReady;
+        }
+
+        fn dispatch(raw: ?*anyopaque, value: Updates) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(raw.?));
+            if (self.identity() == null) return error.ConnectionNotReady;
+            try self.handlers.dispatch(value);
+        }
+
+        fn publish(self: *Self, account: Identity) !void {
+            if (account.id() <= 0 or self.client.account_id != account.id() or self.client.broken)
+                return error.UnexpectedAccountIdentity;
+            self.account = account;
+            self.phase = .ready;
+            // Suppress application callbacks until the server confirms identity.
+            self.client.notification_context = self;
+            self.client.on_notification = dispatch;
+        }
+
+        /// Only close is valid after terminal authorization or transport failure.
+        pub fn connectBot(self: *Self, dc: i32, credentials: auth.bot.Credentials, until: u64) !void {
+            try self.idle(until);
+            errdefer self.phase = .closing;
+            self.client.open_deadline = until;
+            defer self.client.open_deadline = null;
+            try self.client.open(dc);
+            const id = try self.client.authorizeBotUntil(credentials, until);
+            self.api_id = credentials.api_id;
+            try self.publish(.{ .bot = id });
+        }
+
+        pub fn restoreBot(
+            self: *Self,
+            saved: *const auth.saved.Authorization,
+            api_id: i32,
+            bot_id: i64,
+            until: u64,
+        ) !void {
+            if (api_id <= 0 or bot_id <= 0) return error.UnexpectedAccountIdentity;
+            try self.idle(until);
+            errdefer self.phase = .closing;
+            self.client.open_deadline = until;
+            defer self.client.open_deadline = null;
+            try self.client.openSaved(saved);
+            try self.client.verifyBotUntil(api_id, bot_id, until);
+            self.api_id = api_id;
+            try self.publish(.{ .bot = bot_id });
+        }
+
+        pub fn botSnapshot(self: *const Self) !auth.saved.Authorization {
+            if (try self.ready() != .bot) return error.UnexpectedAccountIdentity;
+            return self.client.savedAuthorization() orelse error.ConnectionNotReady;
+        }
+
+        fn userStep(self: *Self) !auth.user.State {
+            switch (self.login.state) {
+                .authorized => |id| {
+                    self.api_id = self.login.api_id;
+                    try self.publish(.{ .user = id });
+                },
+                .code, .password => {},
+                else => return error.InvalidLoginState,
+            }
+            return self.login.state;
+        }
+
+        pub fn connectUser(
+            self: *Self,
+            dc: i32,
+            start: auth.user.Start,
+            until: u64,
+        ) !auth.user.State {
+            try self.idle(until);
+            errdefer self.phase = .closing;
+            self.client.open_deadline = until;
+            defer self.client.open_deadline = null;
+            try self.client.open(dc);
+            try self.login.sendCode(&self.client, start, &self.scratch, until);
+            return self.userStep();
+        }
+
+        fn requireChallenge(self: *Self) !void {
+            if (self.client.notification_active) return error.NotificationReentry;
+            if (self.phase != .signing_in or self.client.broken) return error.InvalidLoginState;
+        }
+
+        pub fn signIn(self: *Self, code: []const u8, until: u64) !auth.user.State {
+            try self.requireChallenge();
+            try self.login.signIn(&self.client, code, &self.scratch, until);
+            return self.userStep();
+        }
+
+        pub fn checkPassword(self: *Self, password: []const u8, until: u64) !auth.user.State {
+            try self.requireChallenge();
+            try self.login.checkPassword(&self.client, password, &self.scratch, until);
+            return self.userStep();
+        }
+
+        pub fn restoreUser(
+            self: *Self,
+            metadata: zmt.api.connection.Init,
+            saved: *const auth.user_store.Snapshot,
+            until: u64,
+        ) !void {
+            try self.idle(until);
+            errdefer self.phase = .closing;
+            try self.login.restore(&self.client, metadata, saved, &self.scratch, until);
+            _ = try self.userStep();
+        }
+
+        pub fn userSnapshot(self: *Self) !auth.user_store.Snapshot {
+            if (try self.ready() != .user) return error.UnexpectedAccountIdentity;
+            return self.login.snapshot(&self.client);
+        }
+
+        /// Remove persistent state only after server confirmation. Always close.
+        pub fn logOutUser(self: *Self, until: u64) !void {
+            if (try self.ready() != .user) return error.UnexpectedAccountIdentity;
+            defer self.phase = .closing;
+            try self.login.logOut(&self.client, &self.scratch, until);
+        }
+
+        fn rpcFailed(self: *Self, err: anyerror) anyerror {
+            if (err == error.AuthorizationExpired or self.client.broken) self.phase = .closing;
+            return err;
+        }
+
+        fn updateResult(self: *Self, query: anytype, until: u64) !Updates {
+            return self.client.callUpdates(query, until) catch |err| return self.rpcFailed(err);
+        }
+
+        fn callResult(self: *Self, query: anytype, output: []u8, until: u64) ![]const u8 {
+            return self.client.call(query, output, until) catch |err| return self.rpcFailed(err);
+        }
+
+        /// All profile slices borrow output, not session storage. A mismatched
+        /// self result invalidates the connection rather than switching accounts.
+        pub fn getMe(self: *Self, output: []u8, until: u64) !peers.Profile {
+            const account = try self.ready();
+            const inputs = [_]full.InputUser{.{ .inputUserSelf = .{} }};
+            const query: full.UsersGetUsers = .{
+                .id = try full.Vector(full.InputUser).fromSlice(&inputs, .{}),
+            };
+            const body = try self.callResult(query, output, until);
+            return peers.profile(body, account.id(), account == .bot) catch |err| {
+                if (err == error.UnexpectedAccountIdentity) self.phase = .closing;
+                return err;
+            };
+        }
+
+        /// Resolve the sender ID of a private Bot update, including short updates
+        /// without a users table. Only the lookup uses Telegram's Bot zero hash.
+        pub fn resolveBotSender(self: *Self, id: i64, until: u64) !InputPeer {
+            const account = try self.ready();
+            if (account != .bot) return error.BotAccountRequired;
+            if (id <= 0 or id == account.bot) return error.InvalidUser;
+            const inputs = [_]full.InputUser{.{ .inputUser = .{ .user_id = id, .access_hash = 0 } }};
+            const query: full.UsersGetUsers = .{
+                .id = try full.Vector(full.InputUser).fromSlice(&inputs, .{}),
+            };
+            defer std.crypto.secureZero(u8, &self.scratch);
+            const body = try self.callResult(query, &self.scratch, until);
+            return peers.botSender(body, id);
+        }
+        /// Accepts a bare username or @handle. The returned peer owns its hash;
+        /// reuse output immediately, but never reuse the peer across accounts.
+        pub fn resolveUsername(
+            self: *Self,
+            username: []const u8,
+            output: []u8,
+            until: u64,
+        ) !messages.InputPeer {
+            const account = try self.ready();
+            const query = try peers.usernameRequest(username);
+            const body = try self.callResult(query, output, until);
+            const result = try full.ContactsResolvedPeer.decode(body, .{});
+            const peer = try peers.inputPeer(result.peer, result.users, result.chats);
+            if (result.peer == .peerUser and
+                (result.peer.peerUser.user_id == account.id()) != (peer == .self))
+                return error.UnexpectedAccountIdentity;
+            return peer;
+        }
+
+        fn requireUser(self: *const Self) !i64 {
+            const account = try self.ready();
+            return if (account == .user) account.user else error.UserAccountRequired;
+        }
+
+        /// Uncached address book. Results and their iterators borrow output.
+        pub fn getContacts(self: *Self, output: []u8, until: u64) !contacts.List {
+            _ = try self.requireUser();
+            const query: full.ContactsGetContacts = .{ .hash = 0 };
+            return contacts.decodeList(try self.callResult(query, output, until));
+        }
+
+        /// Telegram's server search is not a local address-book filter.
+        pub fn searchContacts(
+            self: *Self,
+            options: contacts.Search,
+            output: []u8,
+            until: u64,
+        ) !full.ContactsFound {
+            _ = try self.requireUser();
+            const query = try options.request();
+            return contacts.decodeSearch(try self.callResult(query, output, until));
+        }
+
+        pub fn addContact(self: *Self, options: contacts.Add, until: u64) !void {
+            const own_id = try self.requireUser();
+            _ = try self.updateResult(try options.request(own_id), until);
+        }
+
+        /// Removes only the specified contact entries, not their conversations.
+        pub fn deleteContacts(self: *Self, users: []const InputPeer, until: u64) !void {
+            const own_id = try self.requireUser();
+            var storage: [100]full.InputUser = undefined;
+            const query = try contacts.deleteRequest(users, own_id, &storage);
+            _ = try self.updateResult(query, until);
+        }
+
+        /// Basic groups include their participant list here when visible. For
+        /// supergroups and channels use getMembers for separate pages.
+        pub fn getChatInfo(
+            self: *Self,
+            peer: InputPeer,
+            output: []u8,
+            until: u64,
+        ) !full.MessagesChatFull {
+            _ = try self.ready();
+            const body = switch (peer) {
+                .chat => |id| blk: {
+                    try peers.validate(peer);
+                    const query: full.MessagesGetFullChat = .{ .chat_id = id };
+                    break :blk try self.callResult(query, output, until);
+                },
+                .channel => blk: {
+                    const query: full.ChannelsGetFullChannel = .{
+                        .channel = try peers.inputChannel(peer),
+                    };
+                    break :blk try self.callResult(query, output, until);
+                },
+                else => return error.InvalidPeer,
+            };
+            return groups.decodeInfo(body, peer);
+        }
+
+        pub fn getMembers(
+            self: *Self,
+            options: groups.Members,
+            output: []u8,
+            until: u64,
+        ) !groups.Page {
+            _ = try self.ready();
+            const body = try self.callResult(try options.request(), output, until);
+            return groups.Page.decode(body, options);
+        }
+
+        pub fn getMember(
+            self: *Self,
+            channel: InputPeer,
+            participant: InputPeer,
+            output: []u8,
+            until: u64,
+        ) !full.ChannelsChannelParticipant {
+            const account = try self.ready();
+            const query = try groups.memberRequest(channel, participant);
+            const body = try self.callResult(query, output, until);
+            return groups.decodeMember(body, participant, account.id());
+        }
+
+        /// Inspect an invitation without requesting membership. Never fetches URLs.
+        pub fn checkInvite(
+            self: *Self,
+            link: []const u8,
+            output: []u8,
+            until: u64,
+        ) !full.ChatInvite {
+            _ = try self.requireUser();
+            const query: full.MessagesCheckChatInvite = .{ .hash = try invites.hash(link) };
+            return full.ChatInvite.decode(try self.callResult(query, output, until), .{});
+        }
+
+        /// Creates a new private link. Do not log output or retry an ambiguous RPC.
+        pub fn exportInvite(
+            self: *Self,
+            options: invites.Export,
+            output: []u8,
+            until: u64,
+        ) !@FieldType(full.ExportedChatInvite, "chatInviteExported") {
+            _ = try self.ready();
+            const query = try options.request();
+            if (options.expire_date) |expiry| {
+                if (expiry <= try self.serverSeconds()) return error.InvalidExpireDate;
+            }
+            return invites.decodeExport(try self.callResult(query, output, until));
+        }
+
+        pub fn joinChannel(self: *Self, channel: InputPeer, until: u64) !driver.JoinOutcome {
+            _ = try self.requireUser();
+            const query = try invites.joinRequest(channel);
+            return self.client.callJoin(query, until) catch |err| return self.rpcFailed(err);
+        }
+
+        pub fn joinInvite(self: *Self, link: []const u8, until: u64) !driver.JoinOutcome {
+            _ = try self.requireUser();
+            const query: full.MessagesImportChatInvite = .{ .hash = try invites.hash(link) };
+            return self.client.callJoin(query, until) catch |err| return self.rpcFailed(err);
+        }
+
+        /// Leave as the authenticated account, without revoking chat history.
+        pub fn leaveChat(self: *Self, peer: InputPeer, until: u64) !void {
+            _ = try self.ready();
+            switch (peer) {
+                .chat => |id| {
+                    try peers.validate(peer);
+                    _ = try self.updateResult(full.MessagesDeleteChatUser{
+                        .flags = 0,
+                        .chat_id = id,
+                        .user_id = .{ .inputUserSelf = .{} },
+                    }, until);
+                },
+                .channel => {
+                    const channel = try peers.inputChannel(peer);
+                    const query: full.ChannelsLeaveChannel = .{ .channel = channel };
+                    _ = try self.updateResult(query, until);
+                },
+                else => return error.InvalidPeer,
+            }
+        }
+
+        /// Replace, not patch, a channel or supergroup administrator's rights.
+        pub fn editAdmin(self: *Self, options: permissions.Admin, until: u64) !void {
+            const account = try self.ready();
+            _ = try self.updateResult(try options.request(account.id()), until);
+        }
+
+        fn serverSeconds(self: *Self) !i64 {
+            const rpc = if (self.client.rpc) |*rpc| rpc else return error.ConnectionNotReady;
+            const local = try driver.wallTime(self.client.io);
+            return (try rpc.session.serverNow(local)).unix_seconds;
+        }
+
+        /// Temporary restrictions use Unix seconds, not the monotonic RPC deadline.
+        pub fn restrictMember(self: *Self, options: permissions.Restriction, until: u64) !void {
+            const account = try self.ready();
+            const query = try options.request(account.id(), try self.serverSeconds());
+            _ = try self.updateResult(query, until);
+        }
+
+        /// User-only, one page per call. Keep output unchanged while using its vectors.
+        pub fn getDialogs(
+            self: *Self,
+            options: dialogs.Options,
+            output: []u8,
+            until: u64,
+        ) !dialogs.Page {
+            _ = try self.requireUser();
+            const body = try self.callResult(try options.request(), output, until);
+            return dialogs.Page.decode(body, options);
+        }
+
+        /// Fetch older messages without changing the live update cursor. The
+        /// returned vectors borrow output; page.next is independent of it.
+        pub fn getHistory(
+            self: *Self,
+            options: history.Options,
+            output: []u8,
+            until: u64,
+        ) !history.Page {
+            const user_id = try self.requireUser();
+            const body = try self.callResult(try options.request(), output, until);
+            return history.Page.decode(body, options, user_id);
+        }
+
+        /// Start live delivery on this connection. The baseline is not a cursor
+        /// commit; recovering missed updates is the application's responsibility.
+        pub fn startUpdates(self: *Self, until: u64) !messages.State {
+            _ = try self.ready();
+            defer std.crypto.secureZero(u8, &self.scratch);
+            const result = try self.callResult(messages.GetState{}, &self.scratch, until);
+            const baseline = try messages.State.decode(result, .{});
+            self.subscribed = true;
+            return baseline;
+        }
+
+        /// Drive global and configured channel recovery on the owning thread. No business
+        /// operation is retried. After a stream error, close before reusing the session.
+        pub fn follow(self: *Self, options: follower.Options, until: u64) !messages.State {
+            const account = try self.ready();
+            try options.validate(self.api_id, account == .bot);
+            errdefer self.phase = .closing;
+            return follower.run(self, options, until);
+        }
+
+        /// Consume one frame; null means no frame arrived by the deadline.
+        pub fn poll(self: *Self, until: u64) !?usize {
+            _ = try self.ready();
+            if (!self.subscribed) return error.UpdatesNotStarted;
+            return self.client.pollUpdates(until) catch |err| return self.rpcFailed(err);
+        }
+
+        /// Returns the confirmed Telegram message ID. No automatic retries.
+        /// A transport or callback failure does not prove the send was rejected.
+        pub fn sendText(self: *Self, message: messages.SendMessage, until: u64) !i32 {
+            return self.send(message, null, until);
+        }
+
+        /// Reply to a message in the destination dialog. No quoting or cross-peer fallback.
+        pub fn replyText(
+            self: *Self,
+            reply_to_id: i32,
+            message: messages.SendMessage,
+            until: u64,
+        ) !i32 {
+            return self.send(message, reply_to_id, until);
+        }
+
+        fn send(
+            self: *Self,
+            message: messages.SendMessage,
+            reply_to_id: ?i32,
+            until: u64,
+        ) !i32 {
+            _ = try self.ready();
+            try peers.validate(message.peer);
+            if (reply_to_id) |id| {
+                if (id <= 0) return error.InvalidMessageId;
+            }
+            if (message.random_id == 0) return error.InvalidRandomId;
+            try peers.validateText(message.message);
+            const value = try self.updateResult(try message.query(reply_to_id), until);
+            return confirmedId(value, message.random_id);
+        }
+
+        /// Confirm the edit by dialog and message ID, not just RPC success.
+        pub fn editMessage(self: *Self, request: edit.Request, until: u64) !i32 {
+            const account = try self.ready();
+            const value = try self.updateResult(try request.query(), until);
+            return request.confirm(value, account.id());
+        }
+
+        /// Supply one stable random ID per message. Input slices must remain
+        /// unchanged through callbacks. An ambiguous result is never retried.
+        pub fn forwardMessages(
+            self: *Self,
+            request: forward.Request,
+            until: u64,
+        ) !forward.Receipt {
+            _ = try self.ready();
+            const value = try self.updateResult(try request.query(), until);
+            return forward.confirm(value, request.random_ids);
+        }
+
+        /// Account deletion is not scoped to a chat. Channel and supergroup deletion
+        /// requires a channel reference. The receipt does not commit a cursor.
+        pub fn deleteMessages(
+            self: *Self,
+            request: delete.Request,
+            until: u64,
+        ) !full.MessagesAffectedMessages {
+            _ = try self.ready();
+            var output: [12]u8 = undefined;
+            const body = try self.callResult(request, &output, until);
+            return delete.decode(body);
+        }
+
+        /// Lazily pool auxiliary DC connections until close. The verified main
+        /// connection stays in place for callbacks, snapshots and other RPCs.
+        fn transferRouter(self: *Self, account: Identity, control: files.Control) !*MediaRouter {
+            try control.check(self);
+            if (self.media_router) |router| return router;
+            const allocator = std.heap.page_allocator;
+            const router = try allocator.create(MediaRouter);
+            errdefer allocator.destroy(router);
+            router.* = try MediaRouter.init(allocator, &self.client, .{
+                .api_id = self.api_id,
+                .account_id = account.id(),
+                .session_bound = true,
+                .stop = self.client.stop,
+            });
+            self.media_router = router;
+            return router;
+        }
+
+        fn finishTransfer(self: *Self, router: *MediaRouter) void {
+            if (router.notifications_pending) {
+                self.client.notifications_pending = true;
+                router.notifications_pending = false;
+            }
+            // The durable journal intentionally masks an ambiguous send error.
+            // A terminal control failure must still invalidate this session.
+            if (self.client.broken or self.client.last_rpc_error == 401) self.phase = .closing;
+        }
+
+        fn sendItems(
+            self: *Self,
+            account: Identity,
+            options: media.Options,
+            items: []const media.Item,
+            until: u64,
+        ) !forward.Receipt {
+            const control: files.Control = .{ .deadline = until, .cancel = self.client.stop };
+            const router = try self.transferRouter(account, control);
+            defer self.finishTransfer(router);
+            return media.send(
+                router,
+                self.client.io,
+                router.allocator,
+                self.client.key.?.dc,
+                transferBinding(self.api_id, account, options.peer),
+                options,
+                items,
+                control,
+            );
+        }
+
+        /// Keep the source open and the state directory private. Use a fresh
+        /// directory for each new send; reuse it only to resume the same intent.
+        pub fn sendPhoto(
+            self: *Self,
+            options: media.Options,
+            item: media.Item,
+            until: u64,
+        ) !i32 {
+            const account = try self.ready();
+            if (item.kind != .photo) return error.InvalidMedia;
+            const receipt = try self.sendItems(account, options, &.{item}, until);
+            return receipt.ids()[0];
+        }
+
+        pub fn sendDocument(
+            self: *Self,
+            options: media.Options,
+            item: media.Item,
+            until: u64,
+        ) !i32 {
+            const account = try self.ready();
+            if (item.kind != .document) return error.InvalidMedia;
+            const receipt = try self.sendItems(account, options, &.{item}, until);
+            return receipt.ids()[0];
+        }
+
+        /// All items share one send journal. IDs in the receipt follow input order.
+        pub fn sendAlbum(
+            self: *Self,
+            options: media.Options,
+            items: []const media.Item,
+            until: u64,
+        ) !forward.Receipt {
+            const account = try self.ready();
+            if (items.len < 2 or items.len > 10) return error.InvalidAlbumSize;
+            return self.sendItems(account, options, items, until);
+        }
+
+        /// Borrow the source metadata and directory handles until return.
+        /// Resume interrupted downloads with the same directories and target.
+        pub fn downloadMedia(
+            self: *Self,
+            options: download.Options,
+            until: u64,
+        ) !files.DownloadState {
+            const account = try self.ready();
+            const control: files.Control = .{ .deadline = until, .cancel = self.client.stop };
+            const router = try self.transferRouter(account, control);
+            defer self.finishTransfer(router);
+            return download.download(
+                router,
+                self.client.io,
+                router.allocator,
+                transferBinding(self.api_id, account, null),
+                options,
+                control,
+            );
+        }
+
+        pub fn heartbeat(self: *Self) !void {
+            _ = try self.ready();
+            try self.client.heartbeat();
+        }
+
+        /// Does not log out. On failure retain both loop and session and retry
+        /// close before freeing storage. After success another connect is valid.
+        pub fn close(self: *Self) !void {
+            if (self.client.notification_active) return error.NotificationReentry;
+            self.phase = .closing;
+            if (self.media_router) |router| {
+                try router.close();
+                router.allocator.destroy(router);
+                self.media_router = null;
+            }
+            self.api_id = 0;
+            self.account = null;
+            self.subscribed = false;
+            self.login.clear();
+            std.crypto.secureZero(u8, &self.scratch);
+            self.client.notification_context = null;
+            self.client.on_notification = null;
+            try self.client.close();
+            try self.client.reinitialize();
+            self.login = .{};
+            self.phase = .idle;
+        }
+    };
+}
+
+test "transfer bindings isolate accounts, methods and destinations, not refreshed hashes" {
+    const user: Identity = .{ .user = 9 };
+    var peer: messages.InputPeer = .{ .user = .{ .id = 8, .access_hash = -1 } };
+    const original = transferBinding(123, user, peer);
+    peer.user.access_hash = -2;
+    try std.testing.expectEqualSlices(u8, &original, &transferBinding(123, user, peer));
+    for ([_][32]u8{
+        transferBinding(123, user, null),
+        transferBinding(124, user, peer),
+        transferBinding(123, .{ .bot = 9 }, peer),
+        transferBinding(123, .{ .user = 10 }, peer),
+        transferBinding(123, user, .{ .chat = 8 }),
+        transferBinding(123, user, .{ .channel = .{ .id = 8, .access_hash = -2 } }),
+    }) |other| try std.testing.expect(!std.mem.eql(u8, &original, &other));
+}
+
+test "send confirmation requires a matching consistent message id" {
+    try std.testing.expectError(error.EntropyUnavailable, newRandomId(std.Io.failing));
+    try std.testing.expectError(error.SendOutcomeUnknown, confirmedId(.too_long, 77));
+    const update: Updates = .{ .short = .{
+        .update = .{ .message_id = .{ .id = 12, .random_id = 77 } },
+        .date = 1,
+    } };
+    try std.testing.expectEqual(@as(i32, 12), try confirmedId(update, 77));
+    try std.testing.expectError(error.SendOutcomeUnknown, confirmedId(update, 78));
+    var bytes: [128]u8 = undefined;
+    var w: zmt.tl.Writer = .{ .output = &bytes };
+    try w.writeInt(u32, 0x74ae4240);
+    try w.writeVectorHeader(2);
+    for ([_]i32{ 11, 12 }) |id| {
+        try w.writeInt(u32, 0x4e90bfd6);
+        try w.writeInt(i32, id);
+        try w.writeInt(i64, 77);
+    }
+    try w.writeVectorHeader(0);
+    try w.writeVectorHeader(0);
+    try w.writeInt(i32, 1);
+    try w.writeInt(i32, 1);
+    const batch = try Updates.decode(try w.written(), .{});
+    try std.testing.expectError(error.ConflictingSendResult, confirmedId(batch, 77));
+    try std.testing.expectError(error.SendOutcomeUnknown, confirmedId(batch, 78));
+}

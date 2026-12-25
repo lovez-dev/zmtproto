@@ -199,11 +199,11 @@ test "layer 234 channel difference topics align timeout messages and tail and re
     try std.testing.expectEqual(@as(usize, 0), reader.position);
 }
 
-test "layer 234 channel too-long paired message fields are optional and transactional" {
-    for ([_]u32{ 0, 1, 2, 3 }) |flags| {
+test "layer 238 channel too-long message snapshot and paired fields decode independently" {
+    for ([_]u32{ 0, 1, 2, 3, 4, 5, 6, 7 }) |flags| {
         var storage: [48]u8 = undefined;
         var writer: tl.Writer = .{ .output = &storage };
-        try writer.writeInt(u32, 0x0f4e4e5a);
+        try writer.writeInt(u32, 0x97926e24);
         try writer.writeInt(u32, flags);
         try writer.writeInt(i64, 99);
         if (flags & 1 != 0) {
@@ -212,6 +212,11 @@ test "layer 234 channel too-long paired message fields are optional and transact
         if (flags & 2 != 0) {
             try writer.writeInt(i32, 42);
             try writer.writeInt(i32, 1000);
+        }
+        if (flags & 4 != 0) {
+            try writer.writeInt(u32, 0x90a6ca84); // messageEmpty
+            try writer.writeInt(u32, 0);
+            try writer.writeInt(i32, 42);
         }
         const end = writer.position;
         try writer.writeInt(u32, 0xaabbccdd);
@@ -222,6 +227,11 @@ test "layer 234 channel too-long paired message fields are optional and transact
         try std.testing.expectEqual(@as(?i32, if (flags & 1 != 0) 17 else null), value.pts);
         try std.testing.expectEqual(@as(?i32, if (flags & 2 != 0) 42 else null), value.last_msg_id);
         try std.testing.expectEqual(@as(?i32, if (flags & 2 != 0) 1000 else null), value.last_msg_date);
+        if (flags & 4 != 0) {
+            try std.testing.expectEqual(@as(i32, 42), value.last_message.?.empty.id);
+        } else {
+            try std.testing.expect(value.last_message == null);
+        }
         try std.testing.expect((try decoded.cursor()) == .none);
         try std.testing.expectEqual(end, reader.position);
         try std.testing.expectEqual(@as(u32, 0xaabbccdd), try reader.readInt(u32));
@@ -230,7 +240,7 @@ test "layer 234 channel too-long paired message fields are optional and transact
             try std.testing.expectError(error.EndOfInput, updates.Update.decodePrefix(&reader, .{}));
             try std.testing.expectEqual(@as(usize, 0), reader.position);
         }
-        std.mem.writeInt(u32, storage[4..8], 4, .little);
+        std.mem.writeInt(u32, storage[4..8], 8, .little);
         reader = .{ .input = storage[0..end] };
         try std.testing.expectError(error.UnknownFlags, updates.Update.decodePrefix(&reader, .{}));
         try std.testing.expectEqual(@as(usize, 0), reader.position);

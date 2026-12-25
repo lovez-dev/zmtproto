@@ -1,0 +1,483 @@
+//! Owner-driven account and channel recovery. Only cursors are persisted here;
+//! authorization material never leaves the running session.
+const std = @import("std");
+const zmt = @import("zmtproto");
+const sync = zmt.api.update_sync;
+const Updates = zmt.api.updates.Updates;
+const events = @import("events.zig");
+const cursors = @import("cursor_store.zig");
+const channel = @import("channel_follow.zig");
+const reconnect = @import("reconnect.zig");
+const timeout_ns = 15 * std.time.ns_per_s;
+
+pub const Options = struct {
+    /// One private directory per account, with exactly one writer.
+    dir: std.Io.Dir,
+    /// Optional channel/supergroup subscriptions. Borrowed until follow returns.
+    channels: []const channel.Watch = &.{},
+    /// Required for users. Borrowed for identity verification after reconnect.
+    user_init: ?zmt.api.connection.Init = null,
+    retry: reconnect.Policy = .{},
+    max_pages: u16 = 64,
+    /// Stop after this many live frames, including service frames. Zero runs
+    /// until the deadline. Finish any gap recovery triggered by the last frame.
+    max_frames: u32 = 0,
+
+    pub fn validate(self: Options, api_id: i32, bot: bool) !void {
+        try self.retry.validate();
+        try channel.validate(self.channels);
+        if (self.max_pages == 0) return error.InvalidPageLimit;
+        if (!bot) {
+            const metadata = self.user_init orelse return error.MissingUserInit;
+            if (metadata.api_id != api_id) return error.UnexpectedAccountIdentity;
+        }
+    }
+};
+
+fn advance(next: *sync.State, value: Updates) !sync.Decision {
+    const decision = try sync.beginEnvelope(next.*, value);
+    if (decision != .apply) return decision;
+    return switch (value) {
+        .too_long => .gap,
+        inline .short_message, .short_chat_message, .short_sent_message => |short| blk: {
+            break :blk sync.advancePts(next, short.pts, short.pts_count);
+        },
+        .short => |short| sync.advanceUpdate(next, short.update),
+        .updates, .combined => |batch| blk: {
+            var applied = false;
+            var it = batch.updates.iterator();
+            while (try it.next()) |item| {
+                switch (try sync.advanceUpdate(next, item)) {
+                    .duplicate => {},
+                    .apply => applied = true,
+                    .gap => break :blk .gap,
+                }
+            }
+            break :blk if (applied or batch.updates.count == 0) .apply else .duplicate;
+        },
+    };
+}
+
+// Keep only order metadata across reads. A difference must cover the gap we
+// actually saw; an empty response must not silently skip a known newer pts.
+const Target = struct {
+    pts: i32 = 0,
+    qts: i32 = 0,
+    seq: i32 = 0,
+
+    fn reached(self: Target, state: sync.State) bool {
+        return state.pts >= self.pts and state.qts >= self.qts and state.seq >= self.seq;
+    }
+
+    fn observe(self: *Target, item: zmt.api.updates.Update) !void {
+        switch (try item.cursor()) {
+            .pts => |v| self.pts = @max(self.pts, v.pts),
+            .qts => |v| self.qts = @max(self.qts, v),
+            .channel, .none => {},
+        }
+    }
+
+    fn fromEnvelope(value: Updates) !Target {
+        var target: Target = .{};
+        switch (value) {
+            .too_long => {},
+            inline .short_message, .short_chat_message, .short_sent_message => |short| {
+                target.pts = short.pts;
+            },
+            .short => |short| try target.observe(short.update),
+            .updates, .combined => |batch| {
+                target.seq = batch.seq;
+                var items = batch.updates.iterator();
+                while (try items.next()) |item| try target.observe(item);
+            },
+        }
+        return target;
+    }
+};
+
+const Tracker = struct {
+    binding: cursors.Binding,
+    store: cursors.Store,
+    handlers: events.Handlers,
+    state: ?sync.State,
+    recovering: bool = false,
+    dirty: bool = false,
+    target: Target = .{},
+    channels: channel.Channels = .{},
+    // Handler and storage failures must never enter the transport retry path,
+    // even if the application returns an error named ConnectionClosed.
+    failed: bool = false,
+    frames: u32 = 0,
+
+    fn commit(self: *Tracker, next: sync.State) !void {
+        try sync.validate(next);
+        if (self.state) |old| if (std.meta.eql(old, next)) return;
+        try self.store.save(self.binding, next);
+        self.state = next;
+    }
+
+    fn notification(context: ?*anyopaque, value: Updates) anyerror!void {
+        const self: *Tracker = @ptrCast(@alignCast(context.?));
+        errdefer self.failed = true;
+        try self.channels.observeEnvelope(value);
+        const watched = self.channels.watched();
+        const previous = self.state orelse return self.handlers.dispatchEnvelope(value, null, watched);
+        // Never move past a gap, even when another push arrives in the same
+        // packet. Refetch from the durable cursor instead of retaining wire views.
+        var next = previous;
+        const decision = try advance(&next, value);
+        if (self.recovering or decision == .gap) {
+            const target = try Target.fromEnvelope(value);
+            if (value != .too_long and target.reached(previous)) {
+                // Unsequenced and channel-only pushes are not recovered by
+                // the global cursor. Forward them without moving its date.
+                if (decision == .apply) try self.handlers.dispatchEnvelope(value, previous, watched);
+                return;
+            }
+            self.target.pts = @max(self.target.pts, target.pts);
+            self.target.qts = @max(self.target.qts, target.qts);
+            self.target.seq = @max(self.target.seq, target.seq);
+            self.recovering = true;
+            self.dirty = true;
+            return;
+        }
+        switch (decision) {
+            .gap => unreachable,
+            .duplicate => {
+                // A fresh seq can wrap already committed pts updates.
+                if (value != .updates and value != .combined) return;
+                const batch = if (value == .updates) value.updates else value.combined;
+                if (batch.seq <= previous.seq) return;
+            },
+            .apply => try self.handlers.dispatchEnvelope(value, previous, watched),
+        }
+        sync.finishEnvelope(&next, value);
+        try self.commit(next);
+    }
+
+    pub fn baseline(self: *Tracker, bytes: []const u8) !bool {
+        errdefer self.failed = true;
+        if (self.state != null) return error.UnexpectedBaseline;
+        try self.commit(try sync.State.decode(bytes, .{}));
+        return true;
+    }
+
+    /// Called synchronously inside the RPC's pre-ACK scope.
+    pub fn difference(self: *Tracker, bytes: []const u8) !bool {
+        errdefer self.failed = true;
+        const old = self.state.?;
+        const result = try sync.Difference.decode(bytes, .{});
+        var next = old;
+        switch (result) {
+            .too_long => return error.DifferenceTooLong,
+            .empty => |empty| {
+                next.seq = empty.seq;
+                next.date = empty.date;
+            },
+            .slice, .complete => |page| {
+                next = page.state;
+                // Intermediate sequence numbers are not a final boundary.
+                if (result == .slice) next.seq = old.seq;
+            },
+        }
+        if (next.pts < old.pts or next.qts < old.qts or next.date < old.date or
+            next.seq < old.seq) return error.RegressingUpdateState;
+        if (result == .slice and next.pts == old.pts and next.qts == old.qts and
+            next.date == old.date) return error.StalledDifference;
+        if (result != .slice and !self.dirty and !self.target.reached(next))
+            return error.IncompleteDifference;
+        switch (result) {
+            .slice, .complete => |page| {
+                try self.channels.observePage(page);
+                try self.handlers.dispatchGlobal(page, self.channels.watched());
+            },
+            else => {},
+        }
+        try self.commit(next);
+        return result != .slice;
+    }
+
+    fn recover(self: *Tracker, session: anytype, limit: u16, until: u64) !void {
+        self.recovering = true;
+        for (0..limit) |_| {
+            self.dirty = false;
+            const deadline = @min(until, session.now() +| timeout_ns);
+            const request: sync.GetDifference = .{ .state = self.state.? };
+            const final = try session.client.callSync(request, self, deadline);
+            if (final and !self.dirty) {
+                self.recovering = false;
+                self.target = .{};
+                session.subscribed = true;
+                return;
+            }
+        }
+        return error.DifferencePageLimit;
+    }
+
+    // Do not reenter the transport from a callback. Interleaved pushes can
+    // schedule work on another stream while a difference RPC is in flight.
+    fn drain(self: *Tracker, session: anytype, options: Options, until: u64) !void {
+        self.channels.resetBudget();
+        while (true) {
+            if (self.recovering) {
+                self.channels.refresh();
+                try self.recover(session, options.max_pages, until);
+            }
+            const i = try self.channels.next(options.max_pages) orelse return;
+            const entry = &self.channels.entries[i];
+            const receiver: channel.Receiver = .{
+                .entry = entry,
+                .target = entry.target,
+                .binding = .{ .account = self.binding, .channel_id = self.channels.ids[i] },
+                .store = .{ .io = self.store.io, .dir = self.store.dir },
+                .handlers = self.handlers,
+                .failed = &self.failed,
+            };
+            const deadline = @min(until, session.now() +| timeout_ns);
+            _ = try session.client.callSync(self.channels.request(i), receiver, deadline);
+        }
+    }
+
+    fn connected(self: *Tracker, session: anytype, options: Options, until: u64) !sync.State {
+        const client = &session.client;
+        const previous = client.on_notification;
+        const context = client.notification_context;
+        client.on_notification = notification;
+        client.notification_context = self;
+        defer {
+            client.on_notification = previous;
+            client.notification_context = context;
+        }
+        if (self.state == null) {
+            const deadline = @min(until, session.now() +| timeout_ns);
+            _ = try client.callSync(zmt.api.messages.GetState{}, self, deadline);
+            session.subscribed = true;
+        } else {
+            self.recovering = true;
+        }
+        self.channels.refresh();
+        try self.drain(session, options, until);
+        var ping_at = session.now() +| 30 * std.time.ns_per_s;
+        while (session.now() < until) {
+            if (options.max_frames != 0 and self.frames >= options.max_frames) break;
+            if (session.now() >= ping_at) {
+                if (client.ping == null) try client.heartbeatUntil(until);
+                ping_at = session.now() +| 30 * std.time.ns_per_s;
+            }
+            if (try session.poll(@min(until, ping_at))) |_| {
+                self.frames +|= 1;
+                try self.drain(session, options, until);
+            }
+        }
+        return self.state.?;
+    }
+};
+
+fn pause(client: anytype, policy: reconnect.Policy, failures: u8, until: u64) !void {
+    var entropy: u64 = 0;
+    if (failures != 0) try client.io.randomSecure(std.mem.asBytes(&entropy));
+    const resume_at = client.now() +| policy.delay(failures, entropy);
+    while (true) {
+        if (client.stop) |stop| if (stop.load(.acquire)) return error.Canceled;
+        const now = client.now();
+        if (now >= until or resume_at >= until) return error.RpcTimeout;
+        if (now >= resume_at) return;
+        const ns = @min(resume_at - now, 100 * std.time.ns_per_ms);
+        try client.io.sleep(.fromNanoseconds(ns), .awake);
+    }
+}
+
+/// Reconnect only within this call. Preserve the verified identity and use
+/// fresh MTProto sessions; do not retain the login password, token or code.
+pub fn run(session: anytype, options: Options, until: u64) !sync.State {
+    const account = session.identity().?;
+    const binding: cursors.Binding = .{
+        .api_id = session.api_id,
+        .account_id = account.id(),
+        .bot = account == .bot,
+    };
+    const client = &session.client;
+    const endpoint = client.endpoint;
+    const store: cursors.Store = .{ .io = client.io, .dir = options.dir };
+    var tracker: Tracker = .{
+        .binding = binding,
+        .store = store,
+        .handlers = session.handlers,
+        .state = try store.load(binding),
+    };
+    try tracker.channels.load(options.channels, .{ .io = client.io, .dir = options.dir }, binding);
+    var saved = client.savedAuthorization() orelse return error.ConnectionNotReady;
+    defer saved.clear();
+    var attempts: u8 = 0;
+    while (true) {
+        if (attempts != 0) {
+            try session.close();
+            client.endpoint = endpoint;
+            try pause(client, options.retry, attempts - 1, until);
+            const deadline = @min(until, session.now() +| timeout_ns);
+            restore(session, binding, &saved, options, deadline) catch |err| {
+                if (!reconnect.retryable(err) or attempts >= options.retry.max_attempts) return err;
+                attempts += 1;
+                continue;
+            };
+        }
+        return tracker.connected(session, options, until) catch |err| {
+            if (tracker.failed or !reconnect.retryable(err) or
+                attempts >= options.retry.max_attempts) return err;
+            if (client.savedAuthorization()) |current| saved = current;
+            attempts += 1;
+            continue;
+        };
+    }
+}
+
+fn restore(
+    session: anytype,
+    binding: cursors.Binding,
+    saved: *const zmt.auth.saved.Authorization,
+    options: Options,
+    deadline: u64,
+) !void {
+    if (binding.bot) return session.restoreBot(saved, binding.api_id, binding.account_id, deadline);
+    var snapshot: zmt.auth.user_store.Snapshot = .{
+        .api_id = binding.api_id,
+        .user_id = binding.account_id,
+        .authorization = saved.*,
+    };
+    defer snapshot.clear();
+    try session.restoreUser(options.user_init.?, &snapshot, deadline);
+}
+
+const initial_state: sync.State = .{ .pts = 10, .qts = 1, .date = 1000, .seq = 2, .unread_count = 0 };
+
+fn testTracker(dir: std.Io.Dir) Tracker {
+    return .{
+        .store = .{ .io = std.testing.io, .dir = dir },
+        .binding = .{ .api_id = 123, .account_id = 200, .bot = false },
+        .state = initial_state,
+        .handlers = .{},
+    };
+}
+
+fn emptyPage(bytes: []u8, slice: bool, state: sync.State) ![]const u8 {
+    const tags = zmt.api.constructor_ids;
+    var w: zmt.tl.Writer = .{ .output = bytes };
+    const tag = if (slice) tags.@"updates.differenceSlice" else tags.@"updates.difference";
+    try w.writeInt(u32, tag);
+    try w.writeInt(u32, 0);
+    for (0..5) |_| try w.writeVectorHeader(0);
+    try state.encode(&w);
+    return w.written();
+}
+
+test "a failed catch-up callback never commits or retries a transport-named error" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var tracker = testTracker(tmp.dir);
+    try tracker.store.save(tracker.binding, initial_state);
+    tracker.handlers.on_difference = struct {
+        fn reject(_: ?*anyopaque, _: sync.Difference.Page) !void {
+            return error.ConnectionClosed;
+        }
+    }.reject;
+    var next = initial_state;
+    next.pts += 1;
+    var bytes: [128]u8 = undefined;
+    const page = try emptyPage(&bytes, false, next);
+    try std.testing.expectError(error.ConnectionClosed, tracker.difference(page));
+    try std.testing.expect(tracker.failed);
+    try std.testing.expectEqualDeep(initial_state, tracker.state.?);
+    try std.testing.expectEqualDeep(initial_state, (try tracker.store.load(tracker.binding)).?);
+}
+
+test "global recovery refuses regression, stalled slices and an unmet gap target" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var bytes: [128]u8 = undefined;
+    for ([_]anyerror{
+        error.RegressingUpdateState,
+        error.StalledDifference,
+        error.IncompleteDifference,
+        error.DifferenceTooLong,
+    }, 0..) |expected, index| {
+        var tracker = testTracker(tmp.dir);
+        var state = initial_state;
+        if (index == 0) state.qts -= 1;
+        if (index == 1) state.seq += 1;
+        if (index == 2) tracker.target.pts = state.pts + 1;
+        const body = if (index == 3)
+            &[_]u8{ 0x6d, 0x8f, 0xfe, 0x4a, 99, 0, 0, 0 }
+        else
+            try emptyPage(&bytes, index == 1, state);
+        try std.testing.expectError(expected, tracker.difference(body));
+        try std.testing.expectEqualDeep(initial_state, tracker.state.?);
+        try std.testing.expect(try tracker.store.load(tracker.binding) == null);
+    }
+}
+
+test "recovery stops at a page budget even when slices advance" {
+    const Mock = struct {
+        client: Sender = .{},
+        subscribed: bool = false,
+
+        fn now(_: *const @This()) u64 {
+            return 1;
+        }
+
+        const Sender = struct {
+            calls: u16 = 0,
+
+            fn callSync(
+                self: *@This(),
+                query: sync.GetDifference,
+                tracker: *Tracker,
+                deadline: u64,
+            ) !bool {
+                try std.testing.expectEqual(100, deadline);
+                try std.testing.expectEqual(initial_state.pts + self.calls, query.state.pts);
+                var state = query.state;
+                state.pts += 1;
+                state.seq = 0;
+                self.calls += 1;
+                var bytes: [128]u8 = undefined;
+                return tracker.difference(try emptyPage(&bytes, true, state));
+            }
+        };
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var tracker = testTracker(tmp.dir);
+    var mock: Mock = .{};
+    try std.testing.expectError(error.DifferencePageLimit, tracker.recover(&mock, 2, 100));
+    try std.testing.expectEqual(2, mock.client.calls);
+    try std.testing.expect(!mock.subscribed);
+    const saved = (try tracker.store.load(tracker.binding)).?;
+    try std.testing.expect(saved.pts == 12 and saved.seq == initial_state.seq);
+}
+
+test "a new baseline commits before ordered pushes in the same receive batch" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var tracker = testTracker(tmp.dir);
+    tracker.state = null;
+    var bytes: [32]u8 = undefined;
+    var writer: zmt.tl.Writer = .{ .output = &bytes };
+    try initial_state.encode(&writer);
+    try std.testing.expect(try tracker.baseline(try writer.written()));
+    try std.testing.expectEqualDeep(initial_state, (try tracker.store.load(tracker.binding)).?);
+    const update: Updates = .{ .short_sent_message = .{
+        .id = 20,
+        .out = true,
+        .pts = 11,
+        .pts_count = 1,
+        .date = 1001,
+        .entities = null,
+        .ttl_period = null,
+    } };
+    try Tracker.notification(&tracker, update);
+    try Tracker.notification(&tracker, update);
+    const saved = (try tracker.store.load(tracker.binding)).?;
+    try std.testing.expect(saved.pts == 11 and saved.date == 1001);
+    try std.testing.expectError(error.UnexpectedBaseline, tracker.baseline(try writer.written()));
+    try std.testing.expectEqualDeep(saved, tracker.state.?);
+}

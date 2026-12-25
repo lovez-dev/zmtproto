@@ -28,7 +28,7 @@ test "connection initialization has the layer and a directly embedded query" {
     const query = zmt.api.full.UsersGetUsers{ .id = try zmt.api.full.Vector(zmt.api.full.InputUser).fromSlice(&input_users, .{}) };
     try connection.encode(&writer, query);
     const expected = [_]u8{
-        0x0d, 0x0d, 0x9b, 0xda, 234, 0, 0, 0, // invokeWithLayer
+        0x0d, 0x0d, 0x9b, 0xda, 238, 0, 0, 0, // invokeWithLayer
         0xa9, 0x5e, 0xcd, 0xc1, 0, 0,   0, 0, // initConnection, flags=0
         42,   0,    0,    0,    1, 'd', 0, 0,
         1,    's',  0,    0,    1, 'a', 0, 0,
@@ -53,7 +53,7 @@ test "probe authorizes then requests self and validates both decoded identities"
     var reader: zmt.tl.Reader = .{ .input = try writer.written() };
     try std.testing.expectEqual(@as(u32, 0xbf9459b7), try reader.readInt(u32));
     try std.testing.expectEqual(@as(u32, 0xda9b0d0d), try reader.readInt(u32));
-    try std.testing.expectEqual(@as(i32, 234), try reader.readInt(i32));
+    try std.testing.expectEqual(@as(i32, 238), try reader.readInt(i32));
     try std.testing.expectEqual(@as(u32, 0xc1cd5ea9), try reader.readInt(u32));
     try std.testing.expectEqual(@as(u32, 0), try reader.readInt(u32));
     try std.testing.expectEqual(credentials.api_id, try reader.readInt(i32));

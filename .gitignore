@@ -2,3 +2,5 @@
 zig-out/
 zig-pkg/
 /out/
+/.env
+/bottest.txt

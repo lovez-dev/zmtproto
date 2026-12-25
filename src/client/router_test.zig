@@ -52,7 +52,7 @@ const Fake = struct {
             var reader: zmt.tl.Reader = .{ .input = try writer.written() };
             var id = try reader.readInt(u32);
             if (id == 0xda9b0d0d) {
-                try std.testing.expectEqual(@as(i32, 234), try reader.readInt(i32));
+                try std.testing.expectEqual(@as(i32, 238), try reader.readInt(i32));
                 try std.testing.expectEqual(@as(u32, 0xc1cd5ea9), try reader.readInt(u32));
                 _ = try reader.readInt(u32);
                 try std.testing.expectEqual(@as(i32, 123), try reader.readInt(i32));
@@ -222,6 +222,23 @@ test "FILE_MIGRATE opens a media endpoint and imports copied account authorizati
     _ = try pool.call(2, Read{}, &output, 100);
     try std.testing.expectEqual(@as(usize, 1), scenario.imports);
     try std.testing.expectEqual(@as(i32, 1), pool.savedAuthorization().?.key.dc);
+}
+
+test "session-bound routes refuse to migrate the control connection behind the owner" {
+    var scenario: Scenario = .{ .behavior = .user };
+    var source = control(&scenario);
+    var pool = try Pool.init(std.testing.allocator, &source, .{
+        .api_id = 123,
+        .max_connections = 2,
+        .session_bound = true,
+    });
+    defer pool.close() catch @panic("cleanup failed");
+    endpoints(&pool);
+    var output: [64]u8 = undefined;
+    try std.testing.expectError(error.DcMigration, pool.call(1, Read{}, &output, 100));
+    try std.testing.expect(pool.control == &source);
+    try std.testing.expectEqual(@as(usize, 0), scenario.exports);
+    try std.testing.expectEqual(@as(usize, 1), scenario.queries);
 }
 
 test "USER_MIGRATE changes control only after verified authorization import" {

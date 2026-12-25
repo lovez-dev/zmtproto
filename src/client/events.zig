@@ -1,0 +1,349 @@
+//! Synchronous, allocation-free views of decoded Telegram updates.
+
+const std = @import("std");
+const updates = @import("zmtproto").api.updates;
+const sync = @import("zmtproto").api.update_sync;
+const ChannelPage = @import("zmtproto").api.channel_sync.Difference.Page;
+
+/// A new or edited text message. The peer identifies the dialog, not necessarily the author.
+pub const Text = struct {
+    id: i32,
+    peer: updates.Peer,
+    sender: ?updates.Peer,
+    date: i32,
+    text: []const u8,
+    outgoing: bool,
+    edited: bool,
+
+    fn fromUpdate(item: *const updates.Update) ?Text {
+        const message = switch (item.*) {
+            inline .new_message,
+            .edit_message,
+            .new_channel_message,
+            .edit_channel_message,
+            => |*v| &v.message,
+            else => return null,
+        };
+        const edited = item.* == .edit_message or item.* == .edit_channel_message;
+        return fromMessage(message, edited);
+    }
+
+    fn fromMessage(message: *const updates.Message, edited: bool) ?Text {
+        if (message.* != .text) return null;
+        const value = &message.text;
+        // Incoming private messages may omit from_id when the dialog identifies the sender.
+        const incoming_private = !value.out and value.peer_id == .user;
+        return .{
+            .id = value.id,
+            .peer = value.peer_id,
+            .sender = value.from_id orelse if (incoming_private) value.peer_id else null,
+            .date = value.date,
+            .text = value.message,
+            .outgoing = value.out,
+            .edited = edited,
+        };
+    }
+};
+
+pub const Handlers = struct {
+    context: ?*anyopaque = null,
+    on_updates: ?*const fn (?*anyopaque, updates.Updates) anyerror!void = null,
+    /// Authoritative catch-up page, delivered before its text callbacks in follow().
+    on_difference: ?*const fn (?*anyopaque, sync.Difference.Page) anyerror!void = null,
+    /// Watched channel ID and its authoritative borrowed page, before any texts.
+    on_channel_difference: ?*const fn (?*anyopaque, i64, ChannelPage) anyerror!void = null,
+    on_text: ?*const fn (?*anyopaque, Text) anyerror!void = null,
+
+    /// Deliver the original envelope once, then its text messages in wire order. The first
+    /// error stops dispatch. All slices borrow the input; copy them before retaining them.
+    pub fn dispatch(self: Handlers, value: updates.Updates) !void {
+        return self.dispatchLive(value, null);
+    }
+
+    /// A checked container may mix already committed and new updates. Keep the
+    /// raw envelope intact but skip previously applied texts when a cursor is supplied.
+    pub fn dispatchLive(
+        self: Handlers,
+        value: updates.Updates,
+        previous: ?sync.State,
+    ) !void {
+        return self.dispatchEnvelope(value, previous, &.{});
+    }
+
+    pub fn dispatchEnvelope(
+        self: Handlers,
+        value: updates.Updates,
+        previous: ?sync.State,
+        watched: []const i64,
+    ) !void {
+        if (self.on_updates) |callback| try callback(self.context, value);
+        const on_text = self.on_text orelse return;
+        switch (value) {
+            .short_message, .short_chat_message => |short| {
+                // In short chats user_id is from_id, even on outgoing messages. In private
+                // dialogs it is the other party, so it cannot identify an outgoing sender.
+                const user: updates.Peer = .{ .user = short.user_id };
+                const chat = value == .short_chat_message;
+                const peer: updates.Peer = if (chat)
+                    .{ .chat = short.chat_id orelse return error.MissingChatId }
+                else
+                    user;
+                try on_text(self.context, .{
+                    .id = short.id,
+                    .peer = peer,
+                    .sender = if (chat or !short.out) user else null,
+                    .date = short.date,
+                    .text = short.message,
+                    .outgoing = short.out,
+                    .edited = false,
+                });
+            },
+            .short => |*short| {
+                try self.emit(Text.fromUpdate(&short.update), watched);
+            },
+            .updates, .combined => |container| {
+                var items = container.updates.iterator();
+                var cursor = previous;
+                while (try items.next()) |*item| {
+                    if (cursor) |*state| {
+                        if (try sync.advanceUpdate(state, item.*) == .duplicate) continue;
+                    }
+                    try self.emit(Text.fromUpdate(item), watched);
+                }
+            },
+            .too_long, .short_sent_message => {},
+        }
+    }
+
+    pub fn dispatchDifference(self: Handlers, page: sync.Difference.Page) !void {
+        return self.dispatchGlobal(page, &.{});
+    }
+
+    pub fn dispatchGlobal(self: Handlers, page: sync.Difference.Page, watched: []const i64) !void {
+        if (self.on_difference) |callback| try callback(self.context, page);
+        try self.pageTexts(page, watched);
+    }
+
+    pub fn dispatchChannel(self: Handlers, id: i64, page: ChannelPage) !void {
+        if (self.on_channel_difference) |callback| try callback(self.context, id, page);
+        try self.pageTexts(page, &.{});
+    }
+
+    fn emit(self: Handlers, event: ?Text, watched: []const i64) !void {
+        const value = event orelse return;
+        if (value.peer == .channel and
+            std.mem.indexOfScalar(i64, watched, value.peer.channel) != null) return;
+        if (self.on_text) |callback| try callback(self.context, value);
+    }
+
+    fn pageTexts(self: Handlers, page: anytype, watched: []const i64) !void {
+        if (self.on_text == null) return;
+        var messages = page.new_messages.iterator();
+        while (try messages.next()) |*message| {
+            try self.emit(Text.fromMessage(message, false), watched);
+        }
+        var others = page.other_updates.iterator();
+        while (try others.next()) |*item| {
+            try self.emit(Text.fromUpdate(item), watched);
+        }
+    }
+};
+
+const Recorder = struct {
+    envelopes: usize = 0,
+    texts: [4]Text = undefined,
+    count: usize = 0,
+    reject_envelope: bool = false,
+    reject_text: ?usize = null,
+
+    fn handlers(self: *Recorder) Handlers {
+        return .{ .context = self, .on_updates = onUpdates, .on_text = onText };
+    }
+
+    fn onUpdates(context: ?*anyopaque, value: updates.Updates) !void {
+        const self: *Recorder = @ptrCast(@alignCast(context.?));
+        self.envelopes += 1;
+        if (self.reject_envelope) return error.EnvelopeRejected;
+        if (value == .combined) try std.testing.expectEqual(6, value.combined.seq_start.?);
+    }
+
+    fn onText(context: ?*anyopaque, event: Text) !void {
+        const self: *Recorder = @ptrCast(@alignCast(context.?));
+        try std.testing.expect(self.envelopes > 0);
+        if (self.count == self.texts.len) return error.UnexpectedText;
+        self.texts[self.count] = event;
+        self.count += 1;
+        if (self.count == self.reject_text) return error.TextRejected;
+    }
+};
+
+test "short messages distinguish the private dialog from the group sender" {
+    var short: updates.ShortMessage = .{
+        .out = false,
+        .mentioned = false,
+        .media_unread = false,
+        .silent = false,
+        .id = 42,
+        .user_id = 100,
+        .message = "hello",
+        .pts = 1,
+        .pts_count = 1,
+        .date = 1000,
+        .fwd_from = null,
+        .via_bot_id = null,
+        .reply_to = null,
+        .entities = null,
+        .ttl_period = null,
+    };
+    var record: Recorder = .{};
+    const handlers = record.handlers();
+    try handlers.dispatch(.{ .short_message = short });
+    short.out = true;
+    try handlers.dispatch(.{ .short_message = short });
+    short.chat_id = 200;
+    try handlers.dispatch(.{ .short_chat_message = short });
+
+    try std.testing.expectEqual(3, record.envelopes);
+    try std.testing.expectEqual(3, record.count);
+    const texts = record.texts;
+    try std.testing.expectEqual(100, texts[0].peer.user);
+    try std.testing.expectEqual(100, texts[0].sender.?.user);
+    try std.testing.expect(!texts[0].outgoing and !texts[0].edited);
+    try std.testing.expect(texts[0].text.ptr == short.message.ptr);
+    try std.testing.expectEqual(100, texts[1].peer.user);
+    try std.testing.expect(texts[1].outgoing and texts[1].sender == null);
+    try std.testing.expectEqual(200, texts[2].peer.chat);
+    try std.testing.expectEqual(100, texts[2].sender.?.user);
+    try std.testing.expect(texts[2].outgoing);
+}
+
+const ids = @import("zmtproto").api.constructor_ids;
+
+fn mixedUpdates(storage: []u8, tag: u32) !updates.Updates {
+    var writer: @import("zmtproto").tl.Writer = .{ .output = storage };
+    try writer.writeInt(u32, tag);
+    const tags = [_]u32{
+        ids.updateNewMessage,
+        ids.updateNewMessage, // Media caption, not a text event.
+        ids.updateEditMessage,
+        ids.updateNewChannelMessage,
+        ids.updateEditChannelMessage,
+    };
+    try writer.writeVectorHeader(tags.len);
+    for (tags, 1..) |update, id| {
+        const channel = id >= 4;
+        const media = id == 2;
+        const outgoing = id == 3;
+        const from = id == 5;
+        var flags: u32 = 0;
+        if (media) flags |= 1 << 9;
+        if (outgoing) flags |= 1 << 1;
+        if (from) flags |= 1 << 8;
+        try writer.writeInt(u32, update);
+        try writer.writeInt(u32, ids.message);
+        try writer.writeInt(u32, flags);
+        try writer.writeInt(u32, 0); // flags2
+        try writer.writeInt(i32, @intCast(id));
+        if (from) {
+            try writer.writeInt(u32, ids.peerUser);
+            try writer.writeInt(i64, 100);
+        }
+        try writer.writeInt(u32, if (channel) ids.peerChannel else ids.peerUser);
+        try writer.writeInt(i64, 200);
+        try writer.writeInt(i32, 1000);
+        try writer.writeString("hello");
+        if (media) try writer.writeInt(u32, ids.messageMediaUnsupported);
+        try writer.writeInt(i32, @intCast(id)); // pts
+        try writer.writeInt(i32, 1); // pts_count
+    }
+    try writer.writeVectorHeader(0); // users
+    try writer.writeVectorHeader(0); // chats
+    try writer.writeInt(i32, 1001);
+    if (tag == ids.updatesCombined) try writer.writeInt(i32, 6);
+    try writer.writeInt(i32, 7);
+    return updates.Updates.decode(try writer.written(), .{});
+}
+
+test "checked delivery filters old global texts but preserves channel events and edits" {
+    var storage: [512]u8 = undefined;
+    const value = try mixedUpdates(&storage, ids.updates);
+    var record: Recorder = .{};
+    try record.handlers().dispatchLive(value, .{
+        .pts = 2,
+        .qts = 0,
+        .date = 1000,
+        .seq = 6,
+        .unread_count = 0,
+    });
+    try std.testing.expectEqual(1, record.envelopes);
+    try std.testing.expectEqual(3, record.count);
+    try std.testing.expect(record.texts[0].id == 3 and record.texts[0].edited);
+    try std.testing.expect(record.texts[1].id == 4 and record.texts[2].id == 5);
+}
+test "full and combined updates preserve wire order and skip captions" {
+    var storage: [512]u8 = undefined;
+    for ([_]u32{ ids.updates, ids.updatesCombined }) |tag| {
+        const value = try mixedUpdates(&storage, tag);
+        var record: Recorder = .{};
+        try record.handlers().dispatch(value);
+
+        try std.testing.expectEqual(1, record.envelopes);
+        try std.testing.expectEqual(4, record.count);
+        const texts = record.texts;
+        for (texts, [_]i32{ 1, 3, 4, 5 }) |event, id| {
+            try std.testing.expectEqual(id, event.id);
+            try std.testing.expectEqual(1000, event.date);
+            try std.testing.expectEqualStrings("hello", event.text);
+            try std.testing.expectEqual(id == 3 or id == 5, event.edited);
+            try std.testing.expectEqual(id == 3, event.outgoing);
+        }
+        try std.testing.expectEqual(200, texts[0].sender.?.user);
+        try std.testing.expect(texts[1].sender == null);
+        try std.testing.expectEqual(200, texts[2].peer.channel);
+        try std.testing.expect(texts[2].sender == null);
+        try std.testing.expectEqual(100, texts[3].sender.?.user);
+    }
+}
+
+test "short update dispatches its message but not mappings, sent receipts or gaps" {
+    var storage: [512]u8 = undefined;
+    const value = try mixedUpdates(&storage, ids.updates);
+    var items = value.updates.updates.iterator();
+    const first = (try items.next()).?;
+    var record: Recorder = .{};
+    const handlers = record.handlers();
+    try handlers.dispatch(.{ .short = .{ .update = first, .date = 1001 } });
+    try handlers.dispatch(.{ .short = .{
+        .update = .{ .message_id = .{ .id = 1, .random_id = 2 } },
+        .date = 1001,
+    } });
+    try handlers.dispatch(.{ .short_sent_message = .{
+        .out = true,
+        .id = 1,
+        .pts = 2,
+        .pts_count = 1,
+        .date = 1001,
+        .entities = null,
+        .ttl_period = null,
+    } });
+    try handlers.dispatch(.too_long);
+
+    try std.testing.expectEqual(4, record.envelopes);
+    try std.testing.expectEqual(1, record.count);
+    try std.testing.expect(record.texts[0].text.ptr == first.new_message.message.text.message.ptr);
+}
+
+test "dispatch stops at the first rejected envelope or text" {
+    var storage: [512]u8 = undefined;
+    const value = try mixedUpdates(&storage, ids.updates);
+    var record: Recorder = .{ .reject_envelope = true };
+    try std.testing.expectError(error.EnvelopeRejected, record.handlers().dispatch(value));
+    try std.testing.expectEqual(1, record.envelopes);
+    try std.testing.expectEqual(0, record.count);
+
+    record = .{ .reject_text = 2 };
+    try std.testing.expectError(error.TextRejected, record.handlers().dispatch(value));
+    try std.testing.expectEqual(1, record.envelopes);
+    try std.testing.expectEqual(2, record.count);
+    try std.testing.expectEqual(3, record.texts[1].id);
+}

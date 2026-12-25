@@ -1,4 +1,4 @@
-// Exact declarations from TDLib commit d18edaa2992e9caf2968d44b5fb8bec52ebd1e66, layer 234.
+// Exact declarations from TDLib commit 48b4c4b1aaa24244f6a1795a39c9d33c2e73b06b, layer 238.
 // Nonempty encrypted-message vectors are outside the private-text subset.
 
 updates.state#a56c2a3e pts:int qts:int date:int seq:int unread_count:int = updates.State;
