@@ -9,6 +9,7 @@ const stop = @import("bot_echo/stop.zig");
 
 const Options = struct {
     echo: bool = false,
+    echo_first: bool = false,
     duration: u64 = 0,
     max_replies: usize = 0,
     stop_file: ?[]const u8 = null,
@@ -28,10 +29,14 @@ const Options = struct {
         var options: Options = .{};
         var mode_set = false;
         while (args.next()) |arg| {
-            if (std.mem.eql(u8, arg, "--echo") or std.mem.eql(u8, arg, "--listen")) {
+            if (std.mem.eql(u8, arg, "--echo") or
+                std.mem.eql(u8, arg, "--listen") or
+                std.mem.eql(u8, arg, "--echo-first"))
+            {
                 if (mode_set) return error.InvalidArgument;
                 mode_set = true;
                 options.echo = std.mem.eql(u8, arg, "--echo");
+                options.echo_first = std.mem.eql(u8, arg, "--echo-first");
             } else if (std.mem.eql(u8, arg, "--duration")) {
                 options.duration = std.fmt.parseInt(u64, args.next() orelse return error.InvalidArgument, 10) catch return error.InvalidArgument;
                 if (options.duration > 86400) return error.InvalidArgument;
@@ -91,7 +96,15 @@ const Options = struct {
                 options.subscription_count += 1;
             } else return error.InvalidArgument;
         }
-        if (!options.echo and options.max_replies != 0) return error.InvalidArgument;
+        if (options.echo_first) {
+            if (options.max_replies > 1 or options.subscription_count != 0 or options.interactive or
+                options.discard_unknown or options.discard_actions or options.reset_baseline or
+                options.recover_from_id != null or options.recover_through_id != null)
+                return error.InvalidArgument;
+            options.max_replies = 1;
+            if (options.duration == 0) options.duration = 120;
+        }
+        if (!options.echo and !options.echo_first and options.max_replies != 0) return error.InvalidArgument;
         if ((options.recover_from_id == null) != (options.recover_through_id == null))
             return error.InvalidHistoryBounds;
         if (options.reset_baseline and options.recover_from_id != null)
@@ -121,9 +134,13 @@ pub fn main(init: std.process.Init) !void {
     options.state_dir = options.state_dir orelse env.get("ZMTPROTO_STATE_DIR") orelse return error.MissingStateDirectory;
     const credentials = try zmt.auth.bot.Credentials.fromEnvironment(&env);
     const dc = std.fmt.parseInt(i32, env.get("ZMTPROTO_DC") orelse "2", 10) catch return error.InvalidDc;
-    const allowed: ?i64 = if (env.get("ZMTPROTO_ALLOWED_USER_ID")) |value| std.fmt.parseInt(i64, value, 10) catch return error.InvalidAllowedUser else null;
+    const allowed: ?i64 = if (options.echo_first) null else if (env.get("ZMTPROTO_ALLOWED_USER_ID")) |value|
+        std.fmt.parseInt(i64, value, 10) catch return error.InvalidAllowedUser
+    else
+        null;
     if (allowed) |id| if (id <= 0) return error.InvalidAllowedUser;
-    if ((options.echo or options.interactive) and allowed == null) return error.MissingAllowedUser;
+    if ((options.echo or options.interactive) and allowed == null)
+        return error.MissingAllowedUser;
     var guard = try stop.Guard.init();
     defer guard.deinit();
     var loop: mox.DefaultLoop = undefined;
@@ -138,6 +155,7 @@ pub fn main(init: std.process.Init) !void {
     }
     runtime.run(client, credentials, dc, allowed, .{
         .echo = options.echo,
+        .echo_first = options.echo_first,
         .duration = options.duration,
         .max_replies = options.max_replies,
         .stop_file = options.stop_file,
@@ -194,6 +212,20 @@ test "Bot options enable only explicit peers and bounded recovery" {
     const empty = try Options.parse(&defaults);
     try std.testing.expect(!empty.echo and !empty.interactive);
     try std.testing.expectEqual(@as(usize, 0), empty.subscription_count);
+}
+
+test "Bot options make echo-first explicit and single-shot" {
+    var args: TestArgs = .{ .values = &.{"--echo-first"} };
+    const parsed = try Options.parse(&args);
+    try std.testing.expect(parsed.echo_first);
+    try std.testing.expectEqual(@as(usize, 1), parsed.max_replies);
+    try std.testing.expectEqual(@as(u64, 120), parsed.duration);
+    var extra: TestArgs = .{ .values = &.{ "--echo-first", "--max-replies", "2" } };
+    try std.testing.expectError(error.InvalidArgument, Options.parse(&extra));
+    try std.testing.expect(!parsed.echo);
+
+    var unsafe: TestArgs = .{ .values = &.{ "--echo-first", "--group", "12" } };
+    try std.testing.expectError(error.InvalidArgument, Options.parse(&unsafe));
 }
 
 test "Bot options reject ambiguous or unsafe execution settings" {

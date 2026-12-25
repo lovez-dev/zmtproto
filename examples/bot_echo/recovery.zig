@@ -44,14 +44,15 @@ pub const Snapshot = struct {
                 if (!try self.liveUpdate(io, short.update, envelope != .duplicate)) return false;
             },
             .updates, .combined => |container| {
-                var users = container.users.iterator();
-                while (try users.next()) |user| self.flow.learn(user);
                 var chats = container.chats.iterator();
                 while (try chats.next()) |chat| self.learnChat(chat);
                 var it = container.updates.iterator();
                 while (try it.next()) |update| {
                     if (!try self.liveUpdate(io, update, envelope != .duplicate)) return false;
                 }
+                // A one-shot echo only knows the sender after applying the update.
+                var users = container.users.iterator();
+                while (try users.next()) |user| self.flow.learn(user);
             },
         }
         sync.finishEnvelope(state, value);
@@ -214,8 +215,6 @@ pub const Snapshot = struct {
             },
             .complete, .slice => |page| {
                 if (page.state.pts < old.pts or page.state.qts < old.qts or page.state.date < old.date or (value == .complete and page.state.seq < old.seq)) return error.RegressingUpdateState;
-                var users = page.users.iterator();
-                while (try users.next()) |user| self.flow.learn(user);
                 var chats = page.chats.iterator();
                 while (try chats.next()) |chat| self.learnChat(chat);
                 var messages = page.new_messages.iterator();
@@ -230,6 +229,8 @@ pub const Snapshot = struct {
                         try self.appliedUpdate(io, update);
                     }
                 }
+                var users = page.users.iterator();
+                while (try users.next()) |user| self.flow.learn(user);
                 var next = page.state;
                 // differenceSlice's seq is not yet the final sequence boundary.
                 if (value == .slice) next.seq = old.seq;
@@ -325,7 +326,7 @@ test "cursor and reply queue apply together; duplicates never produce another ra
 
 fn mixedServiceBytes(output: []u8, service_pts: i32) ![]const u8 {
     var w: zmt.tl.Writer = .{ .output = output };
-    // Independent pinned layer-234 words: text followed by a TTL service update.
+    // Independent pinned layer-238 words: text followed by a TTL service update.
     for ([_]u32{ zmt.api.constructor_ids.updates, 0x1cb5c415, 2, zmt.api.constructor_ids.updateNewMessage, zmt.api.constructor_ids.message, 0, 0, 42, zmt.api.constructor_ids.peerUser, 100, 0, 1001 }) |word| try w.writeInt(u32, word);
     try w.writeString("hello");
     for ([_]u32{ 11, 1, zmt.api.constructor_ids.updateNewMessage, zmt.api.constructor_ids.messageService, 0, 43, zmt.api.constructor_ids.peerUser, 100, 0, 1001, zmt.api.constructor_ids.messageActionSetMessagesTTL, 0, 86400 }) |word| try w.writeInt(u32, word);
@@ -484,7 +485,7 @@ test "matching difference mappings resolve a restored unknown send without retry
     try std.testing.expectEqual(@as(usize, 1), value.flow.confirmed);
 }
 
-// Kept within the Bot package so store tests can reuse real layer-234 wire pages.
+// Kept within the Bot package so store tests can reuse real layer-238 wire pages.
 pub const MediaFixture = struct {
     pub const Kind = enum {
         text,

@@ -32,6 +32,8 @@ pub const Flow = struct {
     allowed_user_id: ?i64,
     bot_id: i64,
     echo: bool,
+    /// Selects the first private sender in memory; never persisted by the checkpoint store.
+    first_only: bool = false,
     peer: ?struct { id: i64, access_hash: i64 } = null,
     targets: [target_capacity]Target = undefined,
     targets_len: usize = 0,
@@ -54,6 +56,14 @@ pub const Flow = struct {
         if (bot_id <= 0 or (echo and allowed == null)) return error.InvalidEchoConfig;
         if (allowed) |id| if (id <= 0 or id == bot_id) return error.InvalidEchoConfig;
         return .{ .echo = echo, .allowed_user_id = allowed, .bot_id = bot_id };
+    }
+
+    /// Enables a single in-memory private reply target. The selected ID is never checkpointed.
+    pub fn initFirst(bot_id: i64) !Flow {
+        var flow = try Flow.init(false, null, bot_id);
+        flow.echo = true;
+        flow.first_only = true;
+        return flow;
     }
 
     /// Copies a bounded peer whitelist. Empty config preserves private-only behavior.
@@ -129,7 +139,7 @@ pub const Flow = struct {
     pub fn permits(self: *const Flow, peer: PeerKey) bool {
         if (peer.kind == .private) {
             if (self.allowed_user_id) |allowed| return allowed == peer.id;
-            return !self.echo;
+            return self.first_only or !self.echo;
         }
         for (self.targets[0..self.targets_len]) |target| {
             if (target.kind == peer.kind and target.id == peer.id) return true;
@@ -173,6 +183,8 @@ pub const Flow = struct {
         text: []const u8,
     ) !void {
         if (id <= 0 or peer.id <= 0 or user_id == self.bot_id) return;
+        // A single envelope may contain several messages from the same user.
+        if (self.first_only and (text.len == 0 or self.allowed_user_id != null)) return;
         if (!self.permits(peer)) {
             self.ignored += 1;
             return;
@@ -198,6 +210,7 @@ pub const Flow = struct {
             random_id = try randomInt(i64, io);
             while (random_id == 0) random_id = try randomInt(i64, io);
         }
+        if (self.first_only) self.allowed_user_id = user_id;
         self.received += 1;
         self.seen[self.seen_next] = id;
         self.seen_peers[self.seen_next] = peer;
@@ -266,12 +279,12 @@ pub const Flow = struct {
             },
             .short => |short| try self.update(io, short.update),
             .updates, .combined => |container| {
-                var users = container.users.iterator();
-                while (try users.next()) |user| self.learn(user);
                 var chats = container.chats.iterator();
                 while (try chats.next()) |chat| self.learnChat(chat);
                 var items = container.updates.iterator();
                 while (try items.next()) |item| try self.update(io, item);
+                var users = container.users.iterator();
+                while (try users.next()) |user| self.learn(user);
             },
             else => {},
         }
@@ -425,6 +438,35 @@ test "echo limits replies to the allowed private user and copies text before reu
     try std.testing.expectEqual(@as(usize, 1), flow.confirmed);
     try flow.ingest(std.testing.io, shortMessage(42, 100, "duplicate"));
     try std.testing.expectEqual(@as(usize, 0), flow.len);
+}
+
+test "echo-first selects one private sender and rejects other peers" {
+    var flow = try Flow.initFirst(200);
+    defer flow.clear();
+
+    try flow.ingest(std.testing.io, shortMessage(1, 101, ""));
+    try flow.enqueuePeer(std.testing.io, 2, 101, .{ .kind = .group, .id = 10 }, "group");
+    var outgoing = shortMessage(3, 101, "out");
+    outgoing.short_message.out = true;
+    try flow.ingest(std.testing.io, outgoing);
+    try std.testing.expect(flow.allowed_user_id == null);
+    try flow.ingest(std.testing.io, shortMessage(1, 100, "first"));
+    try flow.ingest(std.testing.io, shortMessage(2, 101, "other"));
+    try flow.ingest(std.testing.io, shortMessage(3, 100, "second"));
+
+    try std.testing.expectEqual(@as(?i64, 100), flow.allowed_user_id);
+    try std.testing.expectEqual(@as(usize, 1), flow.received);
+    try std.testing.expectEqual(@as(usize, 1), flow.ignored);
+    try std.testing.expectEqual(@as(usize, 1), flow.len);
+
+    flow.peer = .{ .id = 100, .access_hash = 7 };
+    const query = (try flow.next()).?;
+    try std.testing.expectEqual(@as(i64, 100), query.peer.user.id);
+    try std.testing.expectEqualStrings("first", query.message);
+    try flow.sent(7);
+    flow.removeConfirmed();
+    try flow.ingest(std.testing.io, shortMessage(4, 100, "late"));
+    try std.testing.expect(try flow.next() == null);
 }
 
 test "listen mode sends nothing and unknown send outcomes never become automatic retries" {

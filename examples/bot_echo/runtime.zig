@@ -16,6 +16,7 @@ const Rotation = driver.key_rotation.Manager(driver.Client);
 
 pub const Options = struct {
     echo: bool = false,
+    echo_first: bool = false,
     duration: u64 = 0,
     max_replies: usize = 0,
     stop_file: ?[]const u8 = null,
@@ -108,7 +109,8 @@ const Runtime = struct {
             else
                 self.client.savedAuthorization();
         }
-        self.store.save(self.candidate) catch |err| {
+        // A test run borrows the listener's authorization, never its durable outbox or cursor.
+        if (!self.options.echo_first) self.store.save(self.candidate) catch |err| {
             // Publication may have happened before a later sync failed. Never
             // overwrite that checkpoint using an older in-memory cursor.
             self.persistence_failed = true;
@@ -223,7 +225,7 @@ const Runtime = struct {
                 needs_sync = true;
                 client.notifications_pending = false;
             }
-            const drain_replies = self.options.echo and self.current.flow.len != 0 and
+            const drain_replies = self.current.flow.echo and self.current.flow.len != 0 and
                 !self.current.flow.uncertain and !self.reset_requested;
             if (needs_sync and sync_request == null and auxiliary.pending == null and
                 (self.reset_requested or !auxiliary.recovering(self.current)) and !rotation_due and
@@ -323,7 +325,9 @@ const Runtime = struct {
                             needs_sync = !done or sync_dirty;
                             if (!needs_sync) {
                                 pages = 0;
-                                std.debug.print("Updates synchronized and checkpoint saved.\n", .{});
+                                if (self.options.echo_first) {
+                                    std.debug.print("Updates synchronized in memory.\n", .{});
+                                } else std.debug.print("Updates synchronized and checkpoint saved.\n", .{});
                             }
                         } else if (auxiliary.matches(result.request_message_id)) {
                             const bytes = try self.rpcBytes(outcome);
@@ -390,7 +394,7 @@ const Runtime = struct {
                 try client.acknowledge();
             }
             try client.checkDeadlines();
-            const drain_now = self.options.echo and self.current.flow.len != 0 and
+            const drain_now = self.current.flow.echo and self.current.flow.len != 0 and
                 !self.current.flow.uncertain;
             if (!rotation_due and sync_request == null and peer_request == null and
                 self.current.flow.pending == null and self.current.actions.pending_id == null and
@@ -407,7 +411,7 @@ const Runtime = struct {
                 try self.commit();
                 next_channel_poll = loop.now() + 30 * std.time.ns_per_s;
             }
-            if (self.options.echo and self.current.flow.peer == null and
+            if (self.current.flow.echo and self.current.flow.peer == null and
                 self.current.flow.len != 0 and self.current.flow.queue[0].target.kind == .private and
                 peer_request == null)
             {
@@ -418,7 +422,10 @@ const Runtime = struct {
             }
             if (peer_request != null) continue;
             if (!ready and !needs_sync) {
-                std.debug.print("Bot ready: mode={s}, DC {d}.\n", .{ if (self.options.echo) @as([]const u8, "echo") else "listen", client.key.?.dc });
+                std.debug.print("Bot ready: mode={s}, DC {d}.\n", .{
+                    if (self.options.echo_first) "echo-first" else if (self.options.echo) "echo" else "listen",
+                    client.key.?.dc,
+                });
                 ready = true;
             }
             if (self.current.flow.uncertain) {
@@ -475,9 +482,18 @@ pub fn runWithSession(client: *driver.Client, credentials: zmt.auth.bot.Credenti
     defer candidate.clear();
     const token_end = std.mem.indexOfScalar(u8, credentials.bot_token, ':') orelse return error.InvalidBotToken;
     const bot_id = try std.fmt.parseInt(i64, credentials.bot_token[0..token_end], 10);
-    current.* = (try store.load(options.echo, allowed)) orelse .{ .flow = try @import("flow.zig").Flow.init(options.echo, allowed, bot_id) };
+    current.* = (try store.load(options.echo, allowed)) orelse .{
+        .flow = try @import("flow.zig").Flow.init(options.echo, allowed, bot_id),
+    };
     defer current.clear();
     if (current.flow.bot_id != bot_id) return error.CheckpointIdentityMismatch;
+    if (options.echo_first) {
+        // Always start at a fresh updates.getState baseline, even with a saved login.
+        current.* = .{
+            .authorization = current.authorization,
+            .flow = try @import("flow.zig").Flow.initFirst(bot_id),
+        };
+    }
     if ((options.recover_from_id == null) != (options.recover_through_id == null) or
         (options.reset_baseline and options.recover_from_id != null))
         return error.InvalidHistoryBounds;
@@ -590,7 +606,7 @@ pub fn runWithSession(client: *driver.Client, credentials: zmt.auth.bot.Credenti
                     current.authorization.?.clear();
                     current.authorization = client.savedAuthorization() orelse
                         return error.MissingAuthorization;
-                    try store.save(current);
+                    if (!options.echo_first) try store.save(current);
                 }
             }
         }
@@ -604,7 +620,7 @@ pub fn runWithSession(client: *driver.Client, credentials: zmt.auth.bot.Credenti
             dc = target;
             // A verified USER_MIGRATE retains its imported permanent key.
             // Login migration has no authorization to transfer.
-            try store.save(current);
+            if (!options.echo_first) try store.save(current);
         } else if (!expired and retry_after == null and !recovery.retryable(err)) return err;
         if (client.loop.now() - started >= 60 * std.time.ns_per_s) backoff.reset();
         const delay = if (retry_after) |seconds| @as(u64, seconds) * std.time.ns_per_s else backoff.next(try randomInt(u16, client.io));
@@ -612,6 +628,13 @@ pub fn runWithSession(client: *driver.Client, credentials: zmt.auth.bot.Credenti
         const retry_at = @min(runtime.until, client.loop.now() + delay);
         while (client.loop.now() < retry_at and !try runtime.stopped()) try client.io.sleep(.fromMilliseconds(100), .awake);
         try client.init(client.io, client.loop, &stop.requested);
+    }
+    if (options.echo_first) {
+        std.debug.print("One-shot echo stopped: received {d}, confirmed {d}.\n", .{
+            current.flow.received, current.flow.confirmed,
+        });
+        if (current.flow.uncertain) return error.SendOutcomeUnknown;
+        return;
     }
     std.debug.print("Bot stopped: received {d}, ignored {d}, confirmed {d}; checkpoint retained.\n", .{ current.flow.received, current.flow.ignored, current.flow.confirmed });
 }
@@ -746,6 +769,51 @@ test "runtime baseline requires reset permission and validates before mutation" 
     else |_| {}
     try std.testing.expectEqualDeep(state, snapshot.updates.?);
     try std.testing.expect(snapshot.history.active);
+}
+
+test "echo-first commits only in memory and preserves the listener checkpoint" {
+    var candidate: Snapshot = .{
+        .flow = try @import("flow.zig").Flow.initFirst(200),
+        .updates = .{ .pts = 10, .qts = 0, .date = 1000, .seq = 2, .unread_count = 0 },
+    };
+    defer candidate.clear();
+    try candidate.flow.ingest(std.testing.io, .{ .short_message = .{
+        .out = false,
+        .mentioned = false,
+        .media_unread = false,
+        .silent = false,
+        .id = 42,
+        .user_id = 100,
+        .message = "hello",
+        .pts = 11,
+        .pts_count = 1,
+        .date = 1001,
+        .fwd_from = null,
+        .via_bot_id = null,
+        .reply_to = null,
+        .entities = null,
+        .ttl_period = null,
+    } });
+
+    var current: Snapshot = .{ .flow = try @import("flow.zig").Flow.initFirst(200) };
+    defer current.clear();
+    var runtime: Runtime = .{
+        .client = undefined,
+        .store = undefined,
+        .current = &current,
+        .candidate = &candidate,
+        .options = .{ .echo_first = true },
+        .until = 0,
+        .initial_confirmed = 0,
+    };
+    try runtime.commit();
+    try std.testing.expectEqual(@as(?i64, 100), current.flow.allowed_user_id);
+    try std.testing.expectEqual(@as(usize, 1), current.flow.len);
+    try std.testing.expectEqual(@as(i32, 10), current.updates.?.pts);
+    try current.flow.sent(12);
+    try runtime.preserve();
+    try std.testing.expect(current.flow.uncertain);
+    try std.testing.expectError(error.SendOutcomeUnknown, current.flow.next());
 }
 
 fn fatal(phase: []const u8, err: anyerror) noreturn {
