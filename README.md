@@ -217,11 +217,25 @@ try recordProgress(current);
 - Use one private, single-writer directory per account. With no saved cursor, the first successful `updates.getState` establishes a baseline, **not** a history import. Later calls recover from the last saved global pts/qts/date/seq. A different API ID, account or account kind must not reuse that directory. This is not an authorization file or a defense against malicious edits or rollback.
 - The loop reconnects only on transient transport failures. It drains the old connection, restores the in-memory authorization on a new session, verifies the same identity and requests differences. The first attempt is immediate; later attempts use capped exponential backoff and jitter. The budget covers the entire call. Cancellation, flood waits, migration, failed callbacks and storage errors stop the loop. No business RPC is replayed. After a stream error, close the session; retain storage until cleanup succeeds.
 - `on_updates` sees original live envelopes. `on_difference` sees each borrowed global recovery page before its text callbacks. The global cursor suppresses stale ordered texts; a mixed raw envelope can still contain duplicates. Effects must be idempotent: callbacks run before cursor replacement and a crash between them can redeliver work. Business RPCs outside `follow` are not covered by its cursor.
+- A repeated container sequence number does not discard fresh account pts/qts. The loop checks those counters independently before dispatching any text. A gap defers the batch to recovery; the text callback skips events that depend on the old sequence alone. The raw callback still receives the entire mixed container.
 - An incomplete, regressing, stalled or oversized difference stops recovery rather than resetting to a fresh baseline. The default page budget is 64 per catch-up. Completed pages stay committed. Reconcile `DifferenceTooLong` explicitly; never delete the cursor as an automatic retry.
 
 To follow up to 32 known channels or supergroups, add `.channels = &.{.{ .peer = channel_peer, .initial_pts = dialog_pts }}` to the options above. Each channel requires its own valid access hash and a trusted positive initial pts, not the account pts. The first call pins that baseline in `channel-{id}-cursor.bin`. Later calls always resume from disk. Access hashes are supplied each time, never stored in these files. Keep the watch list unchanged for the call.
 
 On startup, reconnect, global recovery or a newer channel hint, `follow` queries `updates.getChannelDifference`. This trades extra read RPCs for one authoritative text source per watched channel. Live and global raw callbacks can still see hints; watched texts come only from channel pages. `on_channel_difference(context, channel_id, page)` receives each borrowed non-empty-form page before `on_text`. Its checkpoint advances after both callbacks succeed, before acknowledging the page. Each channel has its own page budget. Reconcile `ChannelDifferenceTooLong` explicitly. Unwatched channels retain live delivery without automatic recovery.
+
+#### Read-only user example
+
+[examples/user_follow.zig](examples/user_follow.zig) restores an existing SDK user authorization and calls `Session.follow`. It prints only incoming text and edit counts, not message contents or account IDs. With no arguments it stays offline.
+
+```sh
+zig build build-user-follow -Dwith-mox=true -Doptimize=safe
+./zig-out/bin/user-follow --help
+```
+
+For a live run, set the same `ZMTPROTO_API_ID`, `ZMTPROTO_USER_ID`, `ZMTPROTO_USER_STORE_DIR` and `ZMTPROTO_USER_STORE_KEY` as for `session-probe --live-user`. This is the portable encrypted SDK store, **not** the Windows probe profile. Set `ZMTPROTO_CURSOR_DIR` to a separate private directory. Both paths must be absolute and already exist (0700 on POSIX, a private ACL on Windows). Stop any other process using this authorization or cursor first.
+
+Run `./zig-out/bin/user-follow --live-user --duration 120` to listen for two minutes after restore. The default is 60 seconds, maximum 86400. Ctrl+C closes the connection without logging out. Only the global cursor is saved; reuse it for catch-up. Counts reflect callbacks, not unique messages. The example does not subscribe to channel recovery or mark messages read.
 
 #### Replies, edits, forwarding and deletion
 
@@ -335,6 +349,8 @@ Supply `.expected_sha256` when an independent digest is known. Retain partial fi
 #### Live mox client
 
 The optional `zmtproto_mox` module exports `Client` and `ClientWithLimits(Loop, frame_bytes, expansion_bytes)`. `Client` uses `mox_io.DefaultLoop`, 1 MiB + 16 KiB limits for both frames and expansion. The caller allocates the client, initializes it in its final location with `init(io, loop, stop_flag)`, serializes calls, and keeps its address and loop valid until `close()` succeeds. The client contains large buffers; allocating this object with an explicit allocator avoids a large application stack frame. It does not allocate on its own.
+
+The client has three frame-sized areas (receive, plaintext and transmit) and one expansion area. It stages the request body, encrypts it and adds the transport header in the same transmit area. ACKs therefore do not overwrite borrowed receive data. `pollUpdatesUntil(wake_at, until)` lets a scheduled heartbeat wake an idle receiver without shortening the ACK deadline for a frame already in progress. Neither the application deadline nor the key lifetime is extended.
 
 `open(dc)` connects to the selected main DC, negotiates an auth key and initializes RPC/session tracking. `authorizeBot(credentials)` performs identity-only authorization and self-query using `auth.bot.Credentials` and `auth.bot.Flow`. `migration_dc` and `last_rpc_error` retain numeric diagnostics after failed authorization. `request(query, deadline)` encodes a query immediately; query slices need remain valid only for that call. The encoded send buffer stays in the client until completion. Deadlines use the caller's `loop.now()` clock.
 

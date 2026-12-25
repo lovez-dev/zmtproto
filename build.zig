@@ -174,6 +174,7 @@ pub fn build(b: *std.Build) void {
     });
     ctx.addTest(runtime_tests, "src/client/router_test.zig", mox_imports);
     ctx.addTest(runtime_tests, "src/client/call_test.zig", mox_imports);
+    ctx.addTest(runtime_tests, "examples/user_follow.zig", mox_imports);
     test_step.dependOn(runtime_tests);
 
     ctx.addTest(test_step, "tests/mox_loopback.zig", mox_imports);
@@ -190,6 +191,9 @@ pub fn build(b: *std.Build) void {
         bot_runtime_tests.dependOn(&b.addRunArtifact(artifact).step);
         test_step.dependOn(bot_runtime_tests);
     }
+
+    const user_follow = ctx.addExe("user-follow", "examples/user_follow.zig", mox_imports);
+    b.step("build-user-follow", "Build the read-only user update example").dependOn(&b.addInstallArtifact(user_follow, .{}).step);
 
     const bot_echo = ctx.addExe("bot-echo", "examples/bot_echo.zig", mox_imports);
     const process_fixture = ctx.addExe("bot-process-fixture", "examples/bot_echo/process_fixture.zig", mox_imports);
