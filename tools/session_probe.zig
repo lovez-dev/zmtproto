@@ -10,8 +10,9 @@ const store = zmt.auth.user_store;
 
 const usage =
     \\Usage: session-probe --live-bot | --live-user | --live-login | --live-media | --live-album | --live-recovery | --help
-    \\       session-probe --live-enroll | --live-resume | --live-pair | --live-logout
-    \\All live modes contact Telegram production. Resume and logout use the saved API ID.
+    \\       session-probe --live-enroll | --live-resume | --live-directory | --live-pair | --live-logout
+    \\All live modes contact Telegram production. Resume, directory and logout use the saved API ID.
+    \\Directory: read contacts and sample existing group/channel dialogs without printing content.
     \\For other live modes set ZMTPROTO_API_ID unless prompted.
     \\Bot: ZMTPROTO_API_HASH, ZMTPROTO_BOT_TOKEN, optional ZMTPROTO_DC (1-5, default 2).
     \\Media: Bot settings and ZMTPROTO_STATE_DIR (existing private absolute directory).
@@ -35,7 +36,7 @@ const usage =
     \\
 ;
 
-const Mode = enum { bot, user, login, media, album, recovery, enroll, resume_profile, pair, logout };
+const Mode = enum { bot, user, login, media, album, recovery, enroll, resume_profile, directory, pair, logout };
 
 fn parse(first: ?[]const u8, extra: ?[]const u8) !?Mode {
     const arg = first orelse return error.ExpectedOneMode;
@@ -49,6 +50,7 @@ fn parse(first: ?[]const u8, extra: ?[]const u8) !?Mode {
     if (std.mem.eql(u8, arg, "--live-login")) return .login;
     if (std.mem.eql(u8, arg, "--live-enroll")) return .enroll;
     if (std.mem.eql(u8, arg, "--live-resume")) return .resume_profile;
+    if (std.mem.eql(u8, arg, "--live-directory")) return .directory;
     if (std.mem.eql(u8, arg, "--live-pair")) return .pair;
     if (std.mem.eql(u8, arg, "--live-logout")) return .logout;
     return error.InvalidArgument;
@@ -77,6 +79,7 @@ fn execute(init: std.process.Init) !void {
     const status: ?[]const u8 = switch (mode) {
         .enroll => "Local profile saved and checked. This login stays active.",
         .resume_profile => "Profile restored: identity and update state verified.",
+        .directory => "Directory probe finished. No changes requested.",
         .logout => "Profile logout confirmed; local authorization removed.",
         .pair => "Paired check succeeded: user message and Bot reply received.",
         else => null,
@@ -158,13 +161,13 @@ fn verify(io: std.Io, env: *const Environment, mode: Mode, session: *Session) !v
     }
     const parent = switch (mode) {
         .album, .media, .recovery => try openMediaParent(io, env),
-        .enroll, .resume_profile, .logout, .pair => return profileCheck(io, env, mode, session),
+        .enroll, .resume_profile, .directory, .logout, .pair => return profileCheck(io, env, mode, session),
         .user, .login, .bot => null,
     };
     defer if (parent) |dir| dir.close(io);
     const until = session.now() +| 30 * std.time.ns_per_s;
     switch (mode) {
-        .enroll, .resume_profile, .logout, .pair => unreachable,
+        .enroll, .resume_profile, .directory, .logout, .pair => unreachable,
         .login => return @import("user_login.zig").run(session, io, env),
         .bot, .media, .album, .recovery => {
             try connectBot(session, try Bot.load(env), until);
@@ -209,6 +212,7 @@ test {
     _ = @import("user_profile.zig");
     _ = @import("profile_key.zig");
     _ = @import("paired_check.zig");
+    _ = @import("directory_check.zig");
 }
 
 fn connectBot(session: *Session, bot: Bot, until: u64) !void {
@@ -248,6 +252,7 @@ fn profileCheck(io: std.Io, env: *const Environment, mode: Mode, session: *Sessi
     }
     const id = try profile.restore(io, session, null);
     if (mode == .logout) return profile.logout(io, session, id);
+    if (mode == .directory) return @import("directory_check.zig").run(session);
     var output: [64 * 1024]u8 = undefined;
     defer std.crypto.secureZero(u8, &output);
     const until = session.now() +| 30 * std.time.ns_per_s;
@@ -334,6 +339,8 @@ fn fatal(err: anyerror) noreturn {
 test "only one explicit live mode enables a session probe" {
     try std.testing.expectEqual(Mode.enroll, (try parse("--live-enroll", null)).?);
     try std.testing.expectEqual(Mode.resume_profile, (try parse("--live-resume", null)).?);
+    try std.testing.expectEqual(Mode.directory, (try parse("--live-directory", null)).?);
+    try std.testing.expectError(error.ExpectedOneMode, parse("--live-directory", "--live-pair"));
     try std.testing.expectEqual(Mode.pair, (try parse("--live-pair", null)).?);
     try std.testing.expectEqual(Mode.logout, (try parse("--live-logout", null)).?);
     try std.testing.expectError(error.ExpectedOneMode, parse("--live-enroll", "--live-pair"));

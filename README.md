@@ -268,7 +268,7 @@ if (page.next) |older| {
 }
 ```
 
-`getDialogs(.{ .limit = 25 }, output, until)` returns dialogs, top messages and peer tables. For another page, set `options.offset` to the non-null result of `try page.nextOffset()` and keep the folder selection unchanged. Both list methods accept limits from 1 to 100 and never commit update cursors. History continuation moves toward older messages using an exclusive message ID; it does not reconstruct deleted content.
+`getDialogs(.{ .limit = 25 }, output, until)` returns dialogs, top messages and peer tables. On the first page Telegram may include pinned entries in addition to the requested limit. Set `.exclude_pinned = true` for a strict row limit; continuation requests do so automatically. For another page, set `options.offset` to the non-null result of `try page.nextOffset()` and keep the folder selection unchanged. Both list methods accept limits from 1 to 100 and never commit update cursors. History continuation moves toward older messages using an exclusive message ID; it does not reconstruct deleted content.
 
 #### Contacts, membership and permissions
 
@@ -538,6 +538,7 @@ Use a private Windows account and a dedicated Telegram test account. Each comman
 
 - `--live-enroll`: confirm persistence, then use the same masked login dialogs. The tool checks the encrypted authorization by reading it back before closing. It refuses an existing or incomplete profile.
 - `--live-resume`: restore the saved session and check the account and update state without a code or Bot settings.
+- `--live-directory`: read the contacts list and one page of up to 20 recent dialogs plus pinned entries. Check at most one existing basic group, supergroup and broadcast channel, including the current account’s membership for channel peers and a one-entry supergroup member page when visible. Missing samples are reported as skipped. The probe prints no names, identifiers, counts or messages and makes no changes.
 - `--live-pair`: provide the Bot settings above using the same API ID and set `ZMTPROTO_BOT_USERNAME` to the test Bot handle. Stop competing Bot listeners first. Confirm the destination in the dialog. The tool checks that the handle resolves to the authenticated Bot, sends one random challenge from the saved account and verifies the Bot's private reply to that message. Both messages remain. Ambiguous sends are not retried.
 - `--live-logout`: confirm revocation of this profile. Only after the server confirms logout does the tool remove the saved authorization and key.
 

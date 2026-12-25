@@ -88,7 +88,21 @@ pub const Page = struct {
             },
             .dialogsNotModified => return error.UnexpectedDialogsNotModified,
         };
-        if (page.dialogs.count > options.limit) return error.DialogPageTooLarge;
+        // Telegram can append pinned dialogs outside the initial page budget.
+        // Keep a separate hard bound and reject any excess ordinary rows.
+        if (page.dialogs.count > options.limit) {
+            if (options.exclude_pinned or options.offset != null or page.dialogs.count > options.limit + 100)
+                return error.DialogPageTooLarge;
+            var ordinary: usize = 0;
+            var rows = page.dialogs.iterator();
+            while (try rows.next()) |item| {
+                const pinned = switch (item) {
+                    inline else => |value| value.pinned,
+                };
+                if (!pinned) ordinary += 1;
+            }
+            if (ordinary > options.limit) return error.DialogPageTooLarge;
+        }
         if (page.total) |total| {
             if (total < page.dialogs.count) return error.InvalidDialogCount;
         }
@@ -353,6 +367,20 @@ test "complete dialog results and empty slices stop without resolving a cursor" 
     try testing.expectEqual(77, (try it.next()).?.forumTopicDeleted.id);
 }
 
+test "only initial pages may include extra pinned dialogs" {
+    var pinned = Fixture.dialog(.{ .peerChat = .{ .chat_id = 9 } });
+    pinned.dialog.flags = 4;
+    pinned.dialog.pinned = true;
+    const rows = [_]api.full.Dialog{ pinned, Fixture.dialog(Fixture.peer) };
+    var bytes: [1024]u8 = undefined;
+    const body = try Fixture.encode(&bytes, try Fixture.slice(&rows, &.{Fixture.service}));
+    const page = try Page.decode(body, .{ .limit = 1 });
+    try testing.expectEqual(2, page.dialogs.count);
+    const next = (try page.nextOffset()).?;
+    try testing.expectEqual(8, next.peer.channel.id);
+    try testing.expectError(error.DialogPageTooLarge, Page.decode(body, .{ .limit = 1, .exclude_pinned = true }));
+    try testing.expectError(error.DialogPageTooLarge, Page.decode(body, .{ .limit = 1, .offset = next }));
+}
 test "dialog decoding rejects incoherent counts, cached results and trailing data" {
     var bytes: [1024]u8 = undefined;
     const rows = [_]api.full.Dialog{ Fixture.dialog(Fixture.peer), Fixture.dialog(Fixture.peer) };
