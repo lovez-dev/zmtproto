@@ -197,6 +197,28 @@ const Reply = struct {
     }
 };
 
+test "the client retains only three frame-sized areas plus the expansion area" {
+    const larger = integration.ClientWithLimits(Loop, 8192, 8192);
+    try std.testing.expect(@sizeOf(larger) - @sizeOf(Client) <= 3 * 4096);
+}
+
+test "an incomplete TL request clears the staging buffer without sending" {
+    const Invalid = struct {
+        pub fn encode(_: @This(), writer: *zmt.tl.Writer) !void {
+            try writer.writeInt(u32, 0xfedcba98);
+            return error.InvalidTestRequest;
+        }
+    };
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.close() catch @panic("loopback cleanup failed");
+    const client = &fixture.client;
+    try std.testing.expectError(error.InvalidTestRequest, client.request(Invalid{}, client.now() + std.time.ns_per_s));
+    try std.testing.expect(std.mem.allEqual(u8, &client.tx, 0));
+    try std.testing.expect(!client.broken and client.rpc.?.pendingCount() == 0);
+    try expectNoClientBytes(&fixture);
+}
+
 test "loopback call correlates actual allocated PFS-style ID copies response and exposes notifications" {
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -208,6 +230,7 @@ test "loopback call correlates actual allocated PFS-style ID copies response and
     try fixture.readRequest(observed, null);
     try std.testing.expect(fixture.client.notifications_pending);
     try std.testing.expectEqual(@as(usize, 0), fixture.client.rpc.?.pendingCount());
+    try std.testing.expect(std.mem.allEqual(u8, &fixture.client.tx, 0));
     @memset(&fixture.client.plaintext, 0);
     @memset(&fixture.client.expanded, 0);
     try std.testing.expectEqualSlices(u8, &.{ 0xb5, 0x75, 0x72, 0x99 }, result);
@@ -838,6 +861,46 @@ test "loopback notification failure propagates without ACK and retires synchrono
     try std.testing.expectEqual(@as(usize, 0), fixture.client.rpc.?.pendingCount());
     try std.testing.expectError(error.ConnectionNotReady, fixture.client.acknowledge());
     try expectNoClientBytes(&fixture);
+}
+
+test "an update callback crossing the heartbeat wakeup still sends its ACK" {
+    const Delay = struct {
+        wake_at: u64,
+        client: *Client,
+
+        fn handle(raw: ?*anyopaque, value: zmt.api.updates.Updates) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try std.testing.expect(value == .too_long);
+            while (true) {
+                const now = self.client.now();
+                if (now >= self.wake_at) break;
+                try std.testing.io.sleep(.fromNanoseconds(self.wake_at - now), .awake);
+            }
+        }
+    };
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.close() catch @panic("loopback cleanup failed");
+    const client = &fixture.client;
+    const seconds = (try integration.wallTime(std.testing.io)).unix_seconds;
+    const id = (@as(u64, seconds) << 32) | 1;
+    var body: [4]u8 = undefined;
+    std.mem.writeInt(u32, &body, zmt.api.constructor_ids.updatesTooLong, .little);
+    try sendNotificationPacket(&fixture, &body, id, 1);
+    var delay: Delay = .{ .client = client, .wake_at = client.now() + 100 * std.time.ns_per_ms };
+    client.on_notification = Delay.handle;
+    client.notification_context = &delay;
+    const end = client.now() + 5 * std.time.ns_per_s;
+    try std.testing.expectEqual(@as(?usize, 1), try client.pollUpdatesUntil(delay.wake_at, end));
+    try std.testing.expect(!client.broken and client.now() >= delay.wake_at);
+    try std.testing.expectEqual(0, client.rpc.?.session.ackIds().len);
+    var cipher: [256]u8 = undefined;
+    var plaintext: [256]u8 = undefined;
+    var reader: LargeServer = .{ .cipher = &cipher, .plaintext = &plaintext, .payload = &.{}, .result = &.{}, .body = &.{}, .frame = &.{} };
+    const frame = try reader.receive(&fixture.server_loop, fixture.peer, end);
+    const ack = try zmt.mtproto.service.decode(frame.body, .{});
+    try std.testing.expect(ack == .msgs_ack and ack.msgs_ack.count() == 1);
+    try std.testing.expectEqual(id, ack.msgs_ack.at(0));
 }
 
 test "failed update callbacks leave both RPC result and push frames unacknowledged" {

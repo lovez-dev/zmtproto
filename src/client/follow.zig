@@ -35,8 +35,8 @@ pub const Options = struct {
 };
 
 fn advance(next: *sync.State, value: Updates) !sync.Decision {
-    const decision = try sync.beginEnvelope(next.*, value);
-    if (decision != .apply) return decision;
+    const sequence = try sync.beginEnvelope(next.*, value);
+    if (sequence == .gap) return .gap;
     return switch (value) {
         .too_long => .gap,
         inline .short_message, .short_chat_message, .short_sent_message => |short| blk: {
@@ -44,16 +44,16 @@ fn advance(next: *sync.State, value: Updates) !sync.Decision {
         },
         .short => |short| sync.advanceUpdate(next, short.update),
         .updates, .combined => |batch| blk: {
-            var applied = false;
+            var applied = batch.updates.count == 0 and sequence == .apply;
             var it = batch.updates.iterator();
             while (try it.next()) |item| {
-                switch (try sync.advanceUpdate(next, item)) {
+                switch (try events.advanceLiveItem(next, item, sequence)) {
                     .duplicate => {},
                     .apply => applied = true,
                     .gap => break :blk .gap,
                 }
             }
-            break :blk if (applied or batch.updates.count == 0) .apply else .duplicate;
+            break :blk if (applied) .apply else .duplicate;
         },
     };
 }
@@ -264,7 +264,7 @@ const Tracker = struct {
                 if (client.ping == null) try client.heartbeatUntil(until);
                 ping_at = session.now() +| 30 * std.time.ns_per_s;
             }
-            if (try session.poll(@min(until, ping_at))) |_| {
+            if (try client.pollUpdatesUntil(ping_at, until)) |_| {
                 self.frames +|= 1;
                 try self.drain(session, options, until);
             }
@@ -480,4 +480,134 @@ test "a new baseline commits before ordered pushes in the same receive batch" {
     try std.testing.expect(saved.pts == 11 and saved.date == 1001);
     try std.testing.expectError(error.UnexpectedBaseline, tracker.baseline(try writer.written()));
     try std.testing.expectEqualDeep(saved, tracker.state.?);
+}
+
+// A sequence-only mapping, an old text, another text and an independent vote.
+fn liveBatch(bytes: []u8, seq: i32, pts: i32, qts: i32) !Updates {
+    const tags = zmt.api.constructor_ids;
+    var w: zmt.tl.Writer = .{ .output = bytes };
+    try w.writeInt(u32, tags.updates);
+    try w.writeVectorHeader(4);
+    try w.writeInt(u32, tags.updateMessageID);
+    try w.writeInt(i32, 41);
+    try w.writeInt(i64, 42);
+    for ([_]i32{ initial_state.pts, pts }, 1..) |point, id| {
+        try w.writeInt(u32, tags.updateNewMessage);
+        try w.writeInt(u32, tags.message);
+        try w.writeInt(u32, 0);
+        try w.writeInt(u32, 0);
+        try w.writeInt(i32, @intCast(id));
+        try w.writeInt(u32, tags.peerUser);
+        try w.writeInt(i64, 200);
+        try w.writeInt(i32, 999);
+        try w.writeString("hello");
+        try w.writeInt(i32, point);
+        try w.writeInt(i32, 1);
+    }
+    try w.writeInt(u32, tags.updateMessagePollVote);
+    try w.writeInt(i64, 77);
+    try w.writeInt(u32, tags.peerUser);
+    try w.writeInt(i64, 200);
+    try w.writeVectorHeader(0);
+    try w.writeVectorHeader(0);
+    try w.writeInt(i32, qts);
+    try w.writeVectorHeader(0);
+    try w.writeVectorHeader(0);
+    try w.writeInt(i32, 999);
+    try w.writeInt(i32, seq);
+    return Updates.decode(try w.written(), .{});
+}
+
+const Delivery = struct {
+    envelopes: usize = 0,
+    texts: usize = 0,
+
+    fn handlers(self: *Delivery) events.Handlers {
+        return .{ .context = self, .on_updates = raw, .on_text = text };
+    }
+
+    fn raw(context: ?*anyopaque, value: Updates) !void {
+        const self: *Delivery = @ptrCast(@alignCast(context.?));
+        try std.testing.expectEqual(4, value.updates.updates.count);
+        self.envelopes += 1;
+    }
+
+    fn text(context: ?*anyopaque, event: events.Text) !void {
+        const self: *Delivery = @ptrCast(@alignCast(context.?));
+        try std.testing.expectEqual(2, event.id);
+        self.texts += 1;
+    }
+};
+
+test "old seq and date still deliver fresh pts and qts without replaying old texts" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var tracker = testTracker(tmp.dir);
+    var delivery: Delivery = .{};
+    tracker.handlers = delivery.handlers();
+    var bytes: [256]u8 = undefined;
+
+    const mixed = try liveBatch(&bytes, 1, 11, 2);
+    try Tracker.notification(&tracker, mixed);
+    try Tracker.notification(&tracker, mixed);
+    try std.testing.expectEqual(1, delivery.envelopes);
+    try std.testing.expectEqual(1, delivery.texts);
+    var expected = initial_state;
+    expected.pts = 11;
+    expected.qts = 2;
+    try std.testing.expectEqualDeep(expected, (try tracker.store.load(tracker.binding)).?);
+
+    try Tracker.notification(&tracker, try liveBatch(&bytes, 2, 11, 3));
+    try std.testing.expectEqual(2, delivery.envelopes);
+    try std.testing.expectEqual(1, delivery.texts);
+    expected.qts = 3;
+    try std.testing.expectEqualDeep(expected, tracker.state.?);
+
+    // seq=0 is unsequenced, so the mapping still reaches the raw callback.
+    try Tracker.notification(&tracker, try liveBatch(&bytes, 0, 11, 3));
+    try std.testing.expectEqual(3, delivery.envelopes);
+    try std.testing.expectEqual(1, delivery.texts);
+    try std.testing.expectEqualDeep(expected, tracker.state.?);
+}
+
+test "pts and qts gaps inside a repeated seq recover the whole batch before delivery" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var bytes: [256]u8 = undefined;
+    for ([_]i32{ 12, 11 }, [_]i32{ 2, 3 }) |pts, qts| {
+        var tracker = testTracker(tmp.dir);
+        var delivery: Delivery = .{};
+        tracker.handlers = delivery.handlers();
+        try Tracker.notification(&tracker, try liveBatch(&bytes, 2, pts, qts));
+
+        try std.testing.expect(tracker.recovering and tracker.dirty);
+        try std.testing.expectEqual(pts, tracker.target.pts);
+        try std.testing.expectEqual(qts, tracker.target.qts);
+        try std.testing.expectEqual(0, delivery.envelopes);
+        try std.testing.expectEqual(0, delivery.texts);
+        try std.testing.expectEqualDeep(initial_state, tracker.state.?);
+        try std.testing.expect(try tracker.store.load(tracker.binding) == null);
+    }
+}
+
+test "rejecting a fresh text under a repeated combined seq keeps the old checkpoint" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var tracker = testTracker(tmp.dir);
+    try tracker.store.save(tracker.binding, initial_state);
+    tracker.handlers.on_text = struct {
+        fn reject(_: ?*anyopaque, event: events.Text) !void {
+            try std.testing.expectEqual(2, event.id);
+            return error.TextRejected;
+        }
+    }.reject;
+    var bytes: [256]u8 = undefined;
+    var batch = (try liveBatch(&bytes, 2, 11, 1)).updates;
+    batch.seq_start = 1;
+
+    const value: Updates = .{ .combined = batch };
+    try std.testing.expectError(error.TextRejected, Tracker.notification(&tracker, value));
+    try std.testing.expect(tracker.failed);
+    try std.testing.expectEqualDeep(initial_state, tracker.state.?);
+    try std.testing.expectEqualDeep(initial_state, (try tracker.store.load(tracker.binding)).?);
 }

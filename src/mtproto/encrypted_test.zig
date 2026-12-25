@@ -50,6 +50,21 @@ fn expectDecodeErrorAndWipe(expected: encrypted.Error, packet: []const u8, id: u
     try testing.expect(std.mem.allEqual(u8, storage[plaintext_len..], 0xa5));
 }
 
+test "in-place body uses the independent wire vector without relaxing disjoint encoding" {
+    const id = crypto.kdf.authKeyId(&auth_key);
+    const padding = deterministicPadding(16);
+    var packet: [136]u8 = undefined;
+    const staged = packet[encrypted.body_offset..][0..body.len];
+    @memcpy(staged, &body);
+    try testing.expectError(error.OverlappingBuffers, encrypted.encode(.{ .auth_key_id = id, .header = input_header, .body = staged }, &auth_key, .client_to_server, &padding, &packet));
+    try testing.expectError(error.OverlappingBuffers, encrypted.encodeInPlace(id, input_header, body.len, &auth_key, .client_to_server, packet[0..16], &packet));
+    try testing.expectError(error.NoSpace, encrypted.encodeInPlace(id, input_header, body.len, &auth_key, .client_to_server, &padding, packet[0..135]));
+    try testing.expectError(error.NoSpace, encrypted.encodeInPlace(id, input_header, body.len, &auth_key, .client_to_server, &padding, packet[0..48]));
+    try testing.expectEqualSlices(u8, &body, staged);
+    const encoded = try encrypted.encodeInPlace(id, input_header, body.len, &auth_key, .client_to_server, &padding, &packet);
+    try testing.expectEqualSlices(u8, &expected_packet_hash, &crypto.hash.sha256(&.{encoded}));
+}
+
 test "MTProto 2.0 encrypted envelope matches independent wire vector" {
     const id = crypto.kdf.authKeyId(&auth_key);
     try testing.expectEqual(@as(u64, 0xc8df57a46e58d132), id);

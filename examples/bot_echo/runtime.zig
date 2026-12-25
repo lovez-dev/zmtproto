@@ -385,7 +385,8 @@ const Runtime = struct {
                         } else return error.UnexpectedReply;
                     },
                     .ping => |ping_id| {
-                        const body = try zmt.mtproto.service.encode(.{ .pong = .{ .msg_id = event.message.message_id, .ping_id = ping_id } }, &client.body, .{});
+                        var pong: [4 + 2 * @sizeOf(i64)]u8 = undefined;
+                        const body = try zmt.mtproto.service.encode(.{ .pong = .{ .msg_id = event.message.message_id, .ping_id = ping_id } }, &pong, .{});
                         const header = try client.rpc.?.session.allocateSend(try driver.wallTime(client.io), false);
                         try client.sendService(header, body, try self.deadline());
                     },

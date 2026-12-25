@@ -18,7 +18,7 @@ pub const JoinOutcome = union(enum) {
 pub const Connection = tcp.Connection;
 pub const Kind = tcp.Kind;
 pub const Error = tcp.Error;
-/// Six fixed file buffers plus bounded session/event state. Allocate the default
+/// Four fixed file buffers plus bounded session/event state. Allocate the default
 /// client in final heap storage; ClientWithLimits keeps smaller control/test uses
 /// explicit. The slack covers TL, MTProto, padding and transport envelopes.
 pub const file_frame_bytes = 1024 * 1024 + 16 * 1024;
@@ -65,9 +65,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         handshake: zmt.auth.handshake.Handshake = .{},
         rx: [frame_bytes + 4]u8 = undefined,
         tx: [frame_bytes + 4]u8 = undefined,
-        encoded: [frame_bytes]u8 = undefined,
         plaintext: [frame_bytes]u8 = undefined,
-        body: [frame_bytes]u8 = undefined,
         expanded: [expansion_bytes]u8 = undefined,
         scratch: [128]zmt.mtproto.client_session.Event = undefined,
         events: [128]zmt.mtproto.rpc_session.Event = undefined,
@@ -316,11 +314,18 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         /// Process one unsolicited frame. Null means idle; zero denotes a service
         /// frame. A handler error invalidates the connection without an ACK.
         pub fn pollUpdates(self: *Self, until: u64) !?usize {
+            return self.pollUpdatesUntil(until, until);
+        }
+
+        /// Wake an idle receiver for scheduled work without imposing that wakeup
+        /// on the ACK of a frame already being processed.
+        pub fn pollUpdatesUntil(self: *Self, wake_at: u64, until: u64) !?usize {
             if (self.notification_active) return error.NotificationReentry;
             if (self.rpc == null or self.rpc.?.pendingCount() != 0) return error.ConnectionNotReady;
             errdefer self.broken = true;
             try self.checkDeadlines();
-            const end = if (self.ping) |ping| @min(until, ping.deadline) else until;
+            const receive_until = @min(wake_at, until);
+            const end = if (self.ping) |ping| @min(receive_until, ping.deadline) else receive_until;
             const batch = (try self.next(end)) orelse {
                 try self.checkDeadlines();
                 return null;
@@ -334,7 +339,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                 .bad_server_salt, .bad_msg_notification => return error.ServerRejectedRequest,
                 else => {},
             };
-            try self.acknowledgeUntil(until);
+            try self.acknowledgeUntil(@min(until, self.now() +| operation_timeout));
             return count;
         }
 
@@ -474,16 +479,31 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             if (completion.bytes != expected.bytes) return error.ByteCountMismatch;
         }
 
-        fn sendFrame(self: *Self, payload: []const u8, until: u64) !void {
+        // A timed-out send may still borrow tx until close drains it. Check before
+        // staging anything, not just before submitting the next send.
+        fn requireTx(self: *const Self) !void {
             if (self.broken or self.closing or self.pending != null or self.terminal != null) return error.ConnectionNotReady;
+        }
+
+        fn clearTx(self: *Self) void {
+            if (self.pending == null) std.crypto.secureZero(u8, &self.tx);
+        }
+
+        fn stageBody(self: *Self) ![]u8 {
+            try self.requireTx();
+            if (frame_bytes < zmt.mtproto.encrypted.body_offset) return error.NoSpace;
+            return self.tx[4 + zmt.mtproto.encrypted.body_offset ..];
+        }
+
+        fn sendFrame(self: *Self, length: usize, until: u64) !void {
+            try self.requireTx();
             if (self.stopped()) return error.Canceled;
             const handle = self.handle orelse return error.ConnectionNotReady;
-            const bytes = try zmt.transport.abridged.encodeFrame(payload, &self.tx, frame_bytes);
+            const bytes = try zmt.transport.abridged.frameInPlace(self.tx[0 .. 4 + length], frame_bytes);
             const id = try self.loop.sendAll(handle, bytes, .{ .deadline = until });
             self.pending = .{ .id = id, .kind = .send, .bytes = bytes.len };
             errdefer self.broken = true;
             try self.wait(until);
-            std.crypto.secureZero(u8, &self.tx);
         }
 
         /// Returned payload retains internal rx storage until the next frame call.
@@ -588,8 +608,10 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                 try self.handshake.start(self.io, wire_dc);
             defer std.crypto.secureZero(u8, std.mem.asBytes(&packet));
             for (0..8) |_| {
-                const envelope = try zmt.mtproto.plain_envelope.encode(.{ .message_id = try generator.next(try wallTime(self.io)), .body = packet.bytes() }, &self.encoded);
-                try self.sendFrame(envelope, until);
+                try self.requireTx();
+                defer self.clearTx();
+                const envelope = try zmt.mtproto.plain_envelope.encode(.{ .message_id = try generator.next(try wallTime(self.io)), .body = packet.bytes() }, self.tx[4..]);
+                try self.sendFrame(envelope.len, until);
                 const payload = (try self.frame(until)) orelse return error.HandshakeTimeout;
                 const plain = try zmt.mtproto.plain_envelope.parse(payload, frame_bytes);
                 try zmt.mtproto.message_id.validateParity(plain.message_id, .server);
@@ -718,8 +740,8 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             try self.requireActiveKey();
             if (self.stopped()) return error.Canceled;
             if (self.now() >= until) return error.RpcTimeout;
-            var writer: zmt.tl.Writer = .{ .output = &self.body };
-            defer std.crypto.secureZero(u8, &self.body);
+            var writer: zmt.tl.Writer = .{ .output = try self.stageBody() };
+            errdefer self.clearTx();
             const Query = switch (@typeInfo(@TypeOf(query))) {
                 .pointer => |pointer| pointer.child,
                 else => @TypeOf(query),
@@ -752,16 +774,21 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         }
 
         fn sendEncrypted(self: *Self, header: zmt.mtproto.encrypted.Header, body: []const u8, until: u64) !void {
+            const staged = try self.stageBody();
+            defer self.clearTx();
             const send_until = try self.encryptedDeadline(until);
             const key = if (self.key) |*value| value else return error.ConnectionNotReady;
             var padding: [32]u8 = undefined;
             try self.io.randomSecure(&padding);
             defer std.crypto.secureZero(u8, &padding);
-            defer std.crypto.secureZero(u8, &self.encoded);
-            const encrypted = try zmt.mtproto.encrypted.encode(.{ .auth_key_id = key.id, .header = header, .body = body }, &key.bytes, .client_to_server, &padding, &self.encoded);
+            const packet = self.tx[4..];
+            const encrypted = if (body.ptr == staged.ptr)
+                try zmt.mtproto.encrypted.encodeInPlace(key.id, header, body.len, &key.bytes, .client_to_server, &padding, packet)
+            else
+                try zmt.mtproto.encrypted.encode(.{ .auth_key_id = key.id, .header = header, .body = body }, &key.bytes, .client_to_server, &padding, packet);
             try self.requireActiveKey();
             if (self.now() >= send_until) return error.RpcTimeout;
-            try self.sendFrame(encrypted, send_until);
+            try self.sendFrame(encrypted.len, send_until);
         }
 
         /// Sends an already allocated service header. Failures require closing
@@ -819,7 +846,9 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             const rpc = if (self.rpc) |*value| value else return error.ConnectionNotReady;
             const count = rpc.session.ackIds().len;
             if (count == 0) return;
-            const body = try zmt.mtproto.service.encodeAck(rpc.session.ackIds(), &self.body, .{});
+            const output = try self.stageBody();
+            errdefer self.clearTx();
+            const body = try zmt.mtproto.service.encodeAck(rpc.session.ackIds(), output, .{});
             const header = try rpc.session.allocateSend(try wallTime(self.io), false);
             self.sendEncrypted(header, body, until) catch |err| {
                 self.broken = true;
@@ -837,7 +866,9 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             if (self.ping != null) return error.PingAlreadyPending;
             const rpc = if (self.rpc) |*value| value else return error.ConnectionNotReady;
             const ping_id = try randomInt(u64, self.io);
-            const body = try zmt.mtproto.service.encode(.{ .ping = ping_id }, &self.body, .{});
+            const output = try self.stageBody();
+            errdefer self.clearTx();
+            const body = try zmt.mtproto.service.encode(.{ .ping = ping_id }, output, .{});
             const header = try rpc.session.allocateSend(try wallTime(self.io), false);
             const until = @min(deadline_ns, self.now() +| operation_timeout);
             self.sendEncrypted(header, body, until) catch |err| {
@@ -874,8 +905,8 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             for (0..2) |_| {
                 const until = @min(deadline_ns, self.now() +| operation_timeout);
                 const request_id = blk: {
-                    var writer: zmt.tl.Writer = .{ .output = &self.body };
-                    defer std.crypto.secureZero(u8, &self.body);
+                    var writer: zmt.tl.Writer = .{ .output = try self.stageBody() };
+                    errdefer self.clearTx();
                     try flow.encode(credentials, &writer);
                     break :blk try self.requestBody(try writer.written(), until);
                 };
@@ -973,7 +1004,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             self.terminal = null;
             self.read_status = null;
             std.crypto.secureZero(u8, &self.rpc_error_text);
-            inline for (.{ "rx", "tx", "encoded", "plaintext", "body", "expanded", "scratch", "events" }) |field| std.crypto.secureZero(u8, std.mem.asBytes(&@field(self, field)));
+            inline for (.{ "rx", "tx", "plaintext", "expanded", "scratch", "events" }) |field| std.crypto.secureZero(u8, std.mem.asBytes(&@field(self, field)));
         }
     };
 }

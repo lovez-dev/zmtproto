@@ -11,22 +11,38 @@ pub const ParseResult = union(enum) {
 
 /// Encodes an abridged frame in 32-bit words. Input/output must be disjoint.
 pub fn encodeFrame(payload: []const u8, output: []u8, max_frame_bytes: usize) Error![]const u8 {
-    if (payload.len == 0 or payload.len % 4 != 0) return error.InvalidLength;
-    if (payload.len > max_frame_bytes) return error.LengthLimit;
-    const words = payload.len / 4;
-    const header: usize = if (words < 127) 1 else 4;
+    const header = try headerSize(payload.len, max_frame_bytes);
     if (output.len < header or payload.len > output.len - header) return error.NoSpace;
-    if (header == 1) {
+    writeHeader(output[0..header], payload.len);
+    @memcpy(output[header..][0..payload.len], payload);
+    return output[0 .. header + payload.len];
+}
+
+/// Prepend a header to the payload in storage[4..]. No payload bytes move.
+pub fn frameInPlace(storage: []u8, max_frame_bytes: usize) Error![]const u8 {
+    if (storage.len < 4) return error.NoSpace;
+    const length = storage.len - 4;
+    const start = 4 - try headerSize(length, max_frame_bytes);
+    writeHeader(storage[start..4], length);
+    return storage[start..];
+}
+
+fn headerSize(length: usize, max_frame_bytes: usize) Error!usize {
+    if (length == 0 or length % 4 != 0) return error.InvalidLength;
+    if (length > max_frame_bytes or length / 4 > 0xffffff) return error.LengthLimit;
+    return if (length / 4 < 127) 1 else 4;
+}
+
+fn writeHeader(output: []u8, length: usize) void {
+    const words = length / 4;
+    if (output.len == 1) {
         output[0] = @intCast(words);
     } else {
-        if (words > 0xffffff) return error.LengthLimit;
         output[0] = 0x7f;
         output[1] = @truncate(words);
         output[2] = @truncate(words >> 8);
         output[3] = @intCast(words >> 16);
     }
-    @memcpy(output[header..][0..payload.len], payload);
-    return output[0 .. header + payload.len];
 }
 
 /// Parses one frame without consuming caller storage; incomplete input is need_more.
@@ -84,6 +100,21 @@ test "abridged short and long frame encoding, fragmentation and coalescing" {
     try std.testing.expectEqual(short.len, combined.len - first.frame.consumed);
     const second = try parseFrame(combined[first.frame.consumed..], default_max_frame_bytes);
     try std.testing.expectEqual(short.len, second.frame.consumed);
+}
+
+test "abridged in-place headers match the disjoint encoder at the word boundary" {
+    var buffer: [1028]u8 = @splat(0x55);
+    var expected: [1028]u8 = undefined;
+    for ([_]usize{ 4, 504, 508, 1024 }) |length| {
+        const bytes = try encodeFrame(buffer[4..][0..length], &expected, length);
+        const framed = try frameInPlace(buffer[0 .. 4 + length], length);
+        try std.testing.expectEqualSlices(u8, bytes, framed);
+        try std.testing.expect((try parseFrame(framed, length)).frame.payload.ptr == buffer[4..].ptr);
+    }
+    try std.testing.expectError(error.NoSpace, frameInPlace(buffer[0..3], 64));
+    try std.testing.expectError(error.InvalidLength, frameInPlace(buffer[0..4], 64));
+    try std.testing.expectError(error.InvalidLength, frameInPlace(buffer[0..7], 64));
+    try std.testing.expectError(error.LengthLimit, frameInPlace(buffer[0..12], 4));
 }
 
 test "abridged rejects malformed lengths, quick ack, limit, and short output" {

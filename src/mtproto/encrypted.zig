@@ -44,12 +44,27 @@ fn overlaps(a: []const u8, b: []const u8) bool {
     return a_start < b_start + b.len and b_start < a_start + a.len;
 }
 
+/// Offset of the TL body in a packet before encryption.
+pub const body_offset = 24 + 32;
+
+/// Only a body staged at this exact offset can skip the copy. Key and random
+/// padding must still be disjoint from the entire packet.
+pub fn encodeInPlace(id: u64, header: Header, body_len: usize, auth_key: *const [256]u8, direction: crypto.kdf.Direction, random_padding: []const u8, packet: []u8) Error![]const u8 {
+    if (packet.len < body_offset or body_len > packet.len - body_offset) return error.NoSpace;
+    const view: View = .{ .auth_key_id = id, .header = header, .body = packet[body_offset..][0..body_len] };
+    return encodePacket(view, auth_key, direction, random_padding, packet, true);
+}
+
 /// Encodes an authenticated encrypted message. The body must be nonempty, 4-byte aligned,
 /// and disjoint from output storage. Padding is random data from the caller's secure RNG.
 pub fn encode(view: View, auth_key: *const [256]u8, direction: crypto.kdf.Direction, random_padding: []const u8, encrypted_output: []u8) Error![]const u8 {
+    return encodePacket(view, auth_key, direction, random_padding, encrypted_output, false);
+}
+
+fn encodePacket(view: View, auth_key: *const [256]u8, direction: crypto.kdf.Direction, random_padding: []const u8, encrypted_output: []u8, comptime in_place: bool) Error![]const u8 {
     if (view.auth_key_id == 0 or view.auth_key_id != crypto.kdf.authKeyId(auth_key)) return error.InvalidAuthKeyId;
     if (view.body.len == 0 or view.body.len % 4 != 0 or view.body.len > std.math.maxInt(u32)) return error.InvalidBodyLength;
-    if (overlaps(encrypted_output, view.body) or overlaps(encrypted_output, random_padding) or overlaps(encrypted_output, auth_key)) return error.OverlappingBuffers;
+    if ((!in_place and overlaps(encrypted_output, view.body)) or overlaps(encrypted_output, random_padding) or overlaps(encrypted_output, auth_key)) return error.OverlappingBuffers;
     try validateMessageId(view.header.message_id, direction);
     if (view.header.session_id == 0) return error.InvalidSession;
     if (view.header.sequence_no < 0) return error.InvalidSequence;
@@ -67,7 +82,7 @@ pub fn encode(view: View, auth_key: *const [256]u8, direction: crypto.kdf.Direct
     std.mem.writeInt(u64, ciphertext[16..24], view.header.message_id.value, .little);
     std.mem.writeInt(i32, ciphertext[24..28], view.header.sequence_no, .little);
     std.mem.writeInt(u32, ciphertext[28..32], @intCast(view.body.len), .little);
-    @memcpy(ciphertext[32 .. 32 + view.body.len], view.body);
+    if (!in_place) @memcpy(ciphertext[32 .. 32 + view.body.len], view.body);
     @memcpy(ciphertext[32 + view.body.len ..], random_padding[0..padding_len]);
 
     const msg_key = crypto.kdf.messageKey(auth_key, ciphertext, direction);

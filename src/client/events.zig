@@ -45,6 +45,22 @@ pub const Text = struct {
     }
 };
 
+/// Use the same per-item decision for preflight and text delivery. An old seq can
+/// contain fresh account pts/qts. It cannot establish freshness for other items;
+/// watched channels consume hints separately and publish only from differences.
+pub fn advanceLiveItem(
+    state: *sync.State,
+    item: updates.Update,
+    sequence: sync.Decision,
+) !sync.Decision {
+    if (sequence == .gap) return .gap;
+    return switch (try item.cursor()) {
+        .pts => |v| sync.advancePts(state, v.pts, v.count),
+        .qts => |v| sync.advanceQts(state, v),
+        .none, .channel => sequence,
+    };
+}
+
 pub const Handlers = struct {
     context: ?*anyopaque = null,
     on_updates: ?*const fn (?*anyopaque, updates.Updates) anyerror!void = null,
@@ -104,9 +120,13 @@ pub const Handlers = struct {
             .updates, .combined => |container| {
                 var items = container.updates.iterator();
                 var cursor = previous;
+                const sequence = if (previous) |state|
+                    try sync.beginEnvelope(state, value)
+                else
+                    .apply;
                 while (try items.next()) |*item| {
                     if (cursor) |*state| {
-                        if (try sync.advanceUpdate(state, item.*) == .duplicate) continue;
+                        if (try advanceLiveItem(state, item.*, sequence) != .apply) continue;
                     }
                     try self.emit(Text.fromUpdate(item), watched);
                 }
@@ -280,6 +300,23 @@ test "checked delivery filters old global texts but preserves channel events and
     try std.testing.expect(record.texts[0].id == 3 and record.texts[0].edited);
     try std.testing.expect(record.texts[1].id == 4 and record.texts[2].id == 5);
 }
+
+test "a repeated combined sequence with fresh pts does not replay channel texts" {
+    var storage: [512]u8 = undefined;
+    const value = try mixedUpdates(&storage, ids.updatesCombined);
+    var record: Recorder = .{};
+    try record.handlers().dispatchLive(value, .{
+        .pts = 2,
+        .qts = 0,
+        .date = 1002,
+        .seq = 7,
+        .unread_count = 0,
+    });
+    try std.testing.expectEqual(1, record.envelopes);
+    try std.testing.expectEqual(1, record.count);
+    try std.testing.expect(record.texts[0].id == 3 and record.texts[0].edited);
+}
+
 test "full and combined updates preserve wire order and skip captions" {
     var storage: [512]u8 = undefined;
     for ([_]u32{ ids.updates, ids.updatesCombined }) |tag| {
