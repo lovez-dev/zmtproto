@@ -217,6 +217,10 @@ pub fn build(b: *std.Build) void {
     offline_probe.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ctx.module("tools/probe_bot_test.zig", core) })).step);
     ctx.addTest(offline_probe, "tools/auth_key_probe.zig", mox_imports);
     const session_probe = ctx.addExe("session-probe", "tools/session_probe.zig", mox_imports);
+    if (target.result.os.tag == .windows) {
+        session_probe.root_module.linkSystemLibrary("user32", .{});
+        session_probe.root_module.addWin32ResourceFile(.{ .file = b.path("tools/login.rc") });
+    }
     ctx.addTest(offline_probe, "tools/session_probe.zig", mox_imports);
     b.step("build-session-probe", "Compile the account and opt-in media probe")
         .dependOn(&b.addInstallArtifact(session_probe, .{}).step);

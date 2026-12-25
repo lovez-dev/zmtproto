@@ -1,5 +1,5 @@
 //! Opt-in Session verification. Media, album and recovery modes send test messages;
-//! the user path only reads an existing SDK authorization.
+//! --live-login creates and logs out a disposable user authorization.
 
 const std = @import("std");
 const mox = @import("mox_io");
@@ -9,8 +9,8 @@ const Environment = std.process.Environ.Map;
 const store = zmt.auth.user_store;
 
 const usage =
-    \\Usage: session-probe --live-bot | --live-user | --live-media | --live-album | --live-recovery | --help
-    \\All live modes contact Telegram production and require ZMTPROTO_API_ID.
+    \\Usage: session-probe --live-bot | --live-user | --live-login | --live-media | --live-album | --live-recovery | --help
+    \\All live modes contact Telegram production. Set ZMTPROTO_API_ID unless prompted.
     \\Bot: ZMTPROTO_API_HASH, ZMTPROTO_BOT_TOKEN, optional ZMTPROTO_DC (1-5, default 2).
     \\Media: Bot settings and ZMTPROTO_STATE_DIR (existing private absolute directory).
     \\       A new private challenge triggers one test document and one photo.
@@ -20,10 +20,15 @@ const usage =
     \\          the indicated resume file to test catch-up and same-chat forwarding.
     \\User: ZMTPROTO_USER_ID, ZMTPROTO_USER_STORE_DIR (absolute private directory),
     \\      ZMTPROTO_USER_STORE_KEY (64 hex digits). Stop other users of this store first.
+    \\Login (Windows): use the masked dialogs (Ctrl+V or right-click > Paste) for
+    \\      app ID/hash if unset, phone, code and optional two-step password.
+    \\      ZMTPROTO_DC defaults to 2.
+    \\      Checks a temporary encrypted store, identity, dialogs and Saved Messages,
+    \\      then logs out only this new login. No messages are sent.
     \\
 ;
 
-const Mode = enum { bot, user, media, album, recovery };
+const Mode = enum { bot, user, login, media, album, recovery };
 
 fn parse(first: ?[]const u8, extra: ?[]const u8) !?Mode {
     const arg = first orelse return error.ExpectedOneMode;
@@ -34,6 +39,7 @@ fn parse(first: ?[]const u8, extra: ?[]const u8) !?Mode {
     if (std.mem.eql(u8, arg, "--live-album")) return .album;
     if (std.mem.eql(u8, arg, "--live-recovery")) return .recovery;
     if (std.mem.eql(u8, arg, "--live-user")) return .user;
+    if (std.mem.eql(u8, arg, "--live-login")) return .login;
     return error.InvalidArgument;
 }
 
@@ -57,6 +63,10 @@ fn execute(init: std.process.Init) !void {
     };
 
     try probe(init.io, init.environ_map, mode);
+    if (mode == .login) {
+        std.debug.print("Login probe succeeded: authorization restored, identity, state, dialogs and Saved Messages checked; logged out.\n", .{});
+        return;
+    }
     if (mode == .recovery) {
         std.debug.print("Recovery probe succeeded: reconnect, catch-up and forward confirmed.\n", .{});
         return;
@@ -126,11 +136,12 @@ fn verify(io: std.Io, env: *const Environment, mode: Mode, session: *Session) !v
     }
     const parent = switch (mode) {
         .album, .media, .recovery => try openMediaParent(io, env),
-        .user, .bot => null,
+        .user, .login, .bot => null,
     };
     defer if (parent) |dir| dir.close(io);
     const until = session.now() +| 30 * std.time.ns_per_s;
     switch (mode) {
+        .login => return @import("user_login.zig").run(session, io, env),
         .bot, .media, .album, .recovery => {
             const bot = try Bot.load(env);
             try session.connectBot(bot.dc, bot.credentials, until);
@@ -172,6 +183,8 @@ fn openMediaParent(io: std.Io, env: *const Environment) !std.Io.Dir {
 
 test {
     _ = @import("media_roundtrip.zig");
+    _ = @import("user_login.zig");
+    _ = @import("console_input.zig");
     _ = @import("recovery_probe.zig");
 }
 
@@ -191,12 +204,13 @@ fn probe(io: std.Io, env: *const Environment, mode: Mode) !void {
 
     const session = try std.heap.page_allocator.create(Session);
     defer std.heap.page_allocator.destroy(session);
+    defer if (mode == .login) std.crypto.secureZero(u8, std.mem.asBytes(session));
     try session.init(io, &loop, null, .{});
     const result = verify(io, env, mode, session);
     // Copy only validated numeric hints before close clears the diagnostics.
     if (session.client.retry_after_seconds) |seconds| {
         std.debug.print("Telegram requested a wait of {d} seconds.\n", .{seconds});
-    } else if (mode != .user) {
+    } else if (mode != .user and mode != .login) {
         if (session.client.migration_dc) |dc| {
             if (dc >= 1 and dc <= 5)
                 std.debug.print("Bot authorization requires ZMTPROTO_DC={d}.\n", .{dc});
@@ -220,6 +234,8 @@ fn fatal(err: anyerror) noreturn {
 }
 
 test "only one explicit live mode enables a session probe" {
+    try std.testing.expectEqual(Mode.login, (try parse("--live-login", null)).?);
+    try std.testing.expectError(error.ExpectedOneMode, parse("--live-login", "--live-user"));
     try std.testing.expectEqual(Mode.bot, (try parse("--live-bot", null)).?);
     try std.testing.expectEqual(Mode.media, (try parse("--live-media", null)).?);
     try std.testing.expectEqual(Mode.album, (try parse("--live-album", null)).?);

@@ -1,0 +1,13 @@
+#include <winuser.h>
+
+101 DIALOGEX 0, 0, 294, 110
+STYLE DS_MODALFRAME | DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "zmtproto - Telegram login"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT           "", 1001, 12, 10, 270, 22
+    EDITTEXT        1002, 12, 34, 270, 16, ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT           "Ctrl+V or right-click > Paste. Input is masked.", 1003, 12, 56, 270, 20
+    DEFPUSHBUTTON   "Continue", IDOK, 149, 82, 64, 17
+    PUSHBUTTON      "Cancel", IDCANCEL, 218, 82, 64, 17
+END

@@ -524,6 +524,14 @@ zig build build-session-probe -Dwith-mox=true -Dwith-auth-probe=true -Doptimize=
 
 Both modes verify the expected identity through `Session.getMe` and read `updates.getState` under a shared 30-second deadline. Neither sends messages, persists local state nor calls logout. On Windows use `.\zig-out\bin\session-probe.exe`.
 
+### Interactive user login check (Windows, opt-in)
+
+Run `.\zig-out\bin\session-probe.exe --live-login` in a private Windows console with an existing test account. No Bot token, user ID or saved authorization is needed. Enter your own Telegram app ID and hash if `ZMTPROTO_API_ID` and `ZMTPROTO_API_HASH` are unset.
+
+Type or paste one value at a time into the Windows dialog, **not the terminal** (Ctrl+V or right-click > Paste). Dots indicate input. Press Enter to submit or Esc to cancel. Submitting the international phone number (`+` and digits) requests a real code. Only confirm a login DC redirect with `y` if you want to request the code there. Enter the code and, if prompted, your two-step verification password locally. Never share these values. No automatic retries or signup.
+
+The probe tests a fresh authorization, an encrypted save/load in a unique directory under `%LOCALAPPDATA%` with a memory-only key, reconnection, identity, update state, one non-pinned dialog and one Saved Messages history entry. It does not print account data, mark messages read or send messages. It removes the temporary checkpoint and attempts to log out only this new authorization. If interrupted, or if logout is not confirmed, check **Settings > Devices** in Telegram for `zmtproto login probe` and end that session there. This mode does not retain a reusable login for `--live-user`.
+
 ### One-shot media round trip (opt-in)
 
 Use the same Bot settings, set `ZMTPROTO_STATE_DIR` to an existing private absolute directory and run `session-probe --live-media`. After identity verification it prints a fresh challenge. Send that exact text in a private chat with the test Bot within ten minutes. Only the first matching sender receives a synthetic document and photo. The probe downloads the confirmed document, verifies its SHA-256 and removes its per-run files. Never include the challenge in a group. Neither send is retried on an ambiguous result.
