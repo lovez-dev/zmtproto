@@ -7,15 +7,18 @@ const mox = @import("mox_io");
 const zmt = @import("zmtproto");
 const sdk = @import("zmtproto_mox");
 const stop = @import("bot_echo/stop.zig");
+const profile = @import("user_profile");
 const store = zmt.auth.user_store;
 const Environment = std.process.Environ.Map;
 const Dir = std.Io.Dir;
 
 const usage =
-    \\Usage: user-follow --live-user [--duration SECONDS] | --help
+    \\Usage: user-follow (--live-user | --live-profile) [--duration SECONDS] | --help
     \\Count incoming text and edit callbacks on Telegram production. Ctrl+C stops early.
     \\Duration: 1-86400 seconds after restore (default 60). No login prompts or sends.
-    \\Set ZMTPROTO_API_ID, ZMTPROTO_USER_ID, ZMTPROTO_USER_STORE_KEY (64 hex digits),
+    \\--live-profile: Windows only. Reuse the session-probe --live-enroll profile and
+    \\its own update cursor. The profile is locked until this process exits.
+    \\--live-user: set ZMTPROTO_API_ID, ZMTPROTO_USER_ID, ZMTPROTO_USER_STORE_KEY (64 hex digits),
     \\ZMTPROTO_USER_STORE_DIR (SDK encrypted store, not a Windows profile) and
     \\ZMTPROTO_CURSOR_DIR (separate global cursor; no channel subscriptions).
     \\Use existing private absolute directories (0700 on POSIX, private ACL on Windows).
@@ -23,16 +26,24 @@ const usage =
     \\
 ;
 
-fn parse(args: []const [:0]const u8) !?u64 {
+const Options = struct { mode: enum { user, profile }, seconds: u64 = 60 };
+
+fn parse(args: []const [:0]const u8) !?Options {
     if (args.len == 0) return null;
     if (args.len == 1 and (std.mem.eql(u8, args[0], "--help") or
         std.mem.eql(u8, args[0], "-h"))) return null;
-    if (!std.mem.eql(u8, args[0], "--live-user")) return error.InvalidArgument;
-    if (args.len == 1) return 60;
+    var options: Options = .{ .mode = if (std.mem.eql(u8, args[0], "--live-user"))
+        .user
+    else if (std.mem.eql(u8, args[0], "--live-profile"))
+        .profile
+    else
+        return error.InvalidArgument };
+    if (args.len == 1) return options;
     if (args.len != 3 or !std.mem.eql(u8, args[1], "--duration")) return error.InvalidArgument;
     const seconds = std.fmt.parseInt(u64, args[2], 10) catch return error.InvalidDuration;
     if (seconds == 0 or seconds > 86400) return error.InvalidDuration;
-    return seconds;
+    options.seconds = seconds;
+    return options;
 }
 
 pub fn main(init: std.process.Init) u8 {
@@ -46,7 +57,7 @@ pub fn main(init: std.process.Init) u8 {
 
 fn execute(init: std.process.Init) !void {
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
-    const seconds = try parse(argv[@min(1, argv.len)..]) orelse {
+    const options = try parse(argv[@min(1, argv.len)..]) orelse {
         std.debug.print("{s}", .{usage});
         return;
     };
@@ -54,7 +65,7 @@ fn execute(init: std.process.Init) !void {
     var guard = try stop.Guard.init();
     defer guard.deinit();
     var counts: Counts = .{};
-    run(init.io, init.environ_map, seconds, &counts) catch |err| {
+    run(init.io, init.environ_map, options, &counts) catch |err| {
         if (err != error.Canceled or !stop.requested.load(.acquire)) return err;
     };
     std.debug.print("User follow stopped: incoming texts {d}, edits {d}.\n", .{
@@ -131,10 +142,9 @@ const State = struct {
     }
 };
 
-fn run(io: std.Io, env: *const Environment, seconds: u64, counts: *Counts) !void {
-    var state = try State.load(io, env);
-    defer state.cursor.close(io);
-    defer state.saved.clear();
+fn run(io: std.Io, env: *const Environment, options: Options, counts: *Counts) !void {
+    const local = if (options.mode == .profile) try profile.Profile.open(io, env, false) else null;
+    defer if (local) |p| p.close(io);
 
     // Session borrows the loop and callback context. Do not move either after init.
     const session = try std.heap.page_allocator.create(sdk.Session);
@@ -161,20 +171,32 @@ fn run(io: std.Io, env: *const Environment, seconds: u64, counts: *Counts) !void
         std.crypto.secureZero(u8, std.mem.asBytes(session));
     }
 
-    const metadata: zmt.api.connection.Init = .{
-        .api_id = state.saved.api_id,
-        .device_model = "zmtproto user follow",
-        .system_version = @tagName(builtin.os.tag),
-        .app_version = "0.0.0",
+    var metadata: zmt.api.connection.Init = undefined;
+    const cursor = if (local) |p| blk: {
+        _ = try p.restore(io, session, null);
+        metadata = profile.connection(session.api_id);
+        break :blk p.dir;
+    } else blk: {
+        var state = try State.load(io, env);
+        defer state.saved.clear();
+        errdefer state.cursor.close(io);
+        metadata = .{
+            .api_id = state.saved.api_id,
+            .device_model = "zmtproto user follow",
+            .system_version = @tagName(builtin.os.tag),
+            .app_version = "0.0.0",
+        };
+        try session.restoreUser(metadata, &state.saved, session.now() +| 30 * std.time.ns_per_s);
+        break :blk state.cursor;
     };
-    try session.restoreUser(metadata, &state.saved, session.now() +| 30 * std.time.ns_per_s);
-    state.saved.clear();
+    defer if (local == null) cursor.close(io);
+    std.debug.print("User authorization restored. Following updates.\n", .{});
     // follow establishes the first baseline or catches up from the persisted cursor.
     // Reuse the same metadata so every reconnect also verifies the saved identity.
     _ = try session.follow(.{
-        .dir = state.cursor,
+        .dir = cursor,
         .user_init = metadata,
-    }, session.now() +| seconds * std.time.ns_per_s);
+    }, session.now() +| options.seconds * std.time.ns_per_s);
 }
 
 fn fatal(err: anyerror) noreturn {
@@ -187,8 +209,10 @@ test "user follow stays offline unless explicitly requested with bounded duratio
     try std.testing.expect(try parse(&.{"--help"}) == null);
     try std.testing.expectError(error.InvalidArgument, parse(&.{ "--help", "--live-user" }));
     try std.testing.expectError(error.InvalidArgument, parse(&.{ "--duration", "1" }));
-    try std.testing.expectEqual(60, (try parse(&.{"--live-user"})).?);
-    try std.testing.expectEqual(86400, (try parse(&.{ "--live-user", "--duration", "86400" })).?);
+    try std.testing.expectEqual(Options{ .mode = .user }, (try parse(&.{"--live-user"})).?);
+    try std.testing.expectEqual(Options{ .mode = .profile }, (try parse(&.{"--live-profile"})).?);
+    try std.testing.expectError(error.InvalidArgument, parse(&.{ "--live-profile", "--live-user" }));
+    try std.testing.expectEqual(86400, (try parse(&.{ "--live-user", "--duration", "86400" })).?.seconds);
     for ([_][:0]const u8{ "-1", "0", "86401", "invalid" }) |duration| {
         try std.testing.expectError(error.InvalidDuration, parse(&.{
             "--live-user", "--duration", duration,

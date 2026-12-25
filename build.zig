@@ -174,7 +174,14 @@ pub fn build(b: *std.Build) void {
     });
     ctx.addTest(runtime_tests, "src/client/router_test.zig", mox_imports);
     ctx.addTest(runtime_tests, "src/client/call_test.zig", mox_imports);
-    ctx.addTest(runtime_tests, "examples/user_follow.zig", mox_imports);
+    const profile_module = ctx.module("tools/user_profile.zig", mox_imports);
+    const follow_imports: []const Import = &.{
+        .{ .name = "zmtproto", .module = module },
+        .{ .name = "zmtproto_mox", .module = mox_module },
+        .{ .name = "mox_io", .module = mox_io },
+        .{ .name = "user_profile", .module = profile_module },
+    };
+    ctx.addTest(runtime_tests, "examples/user_follow.zig", follow_imports);
     test_step.dependOn(runtime_tests);
 
     ctx.addTest(test_step, "tests/mox_loopback.zig", mox_imports);
@@ -192,7 +199,7 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(bot_runtime_tests);
     }
 
-    const user_follow = ctx.addExe("user-follow", "examples/user_follow.zig", mox_imports);
+    const user_follow = ctx.addExe("user-follow", "examples/user_follow.zig", follow_imports);
     b.step("build-user-follow", "Build the read-only user update example").dependOn(&b.addInstallArtifact(user_follow, .{}).step);
 
     const bot_echo = ctx.addExe("bot-echo", "examples/bot_echo.zig", mox_imports);

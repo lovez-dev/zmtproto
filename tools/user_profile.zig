@@ -12,6 +12,15 @@ const name = "zmtproto-user-profile";
 const lock_name = "profile.lock";
 const timeout = 30 * std.time.ns_per_s;
 
+pub fn connection(api_id: i32) @import("zmtproto").api.connection.Init {
+    return .{
+        .api_id = api_id,
+        .device_model = login.profile_device,
+        .system_version = @tagName(builtin.os.tag),
+        .app_version = "0.0.0",
+    };
+}
+
 pub const Profile = struct {
     dir: Dir,
     lock: std.Io.File,
@@ -111,12 +120,7 @@ pub const Profile = struct {
         defer saved.clear();
         if (expected_api) |id| if (id != saved.api_id) return error.UserStoreIdentityMismatch;
         const until = session.now() +| timeout;
-        try session.restoreUser(.{
-            .api_id = saved.api_id,
-            .device_model = login.profile_device,
-            .system_version = @tagName(builtin.os.tag),
-            .app_version = "0.0.0",
-        }, &saved, until);
+        try session.restoreUser(connection(saved.api_id), &saved, until);
         const account = session.identity() orelse return error.UnexpectedAccountIdentity;
         if (account != .user or account.user != saved.user_id) return error.UnexpectedAccountIdentity;
         return saved.user_id;
@@ -126,6 +130,8 @@ pub const Profile = struct {
         try revoke(session, id);
         try store.remove(io, self.dir);
         try protection.remove(io, self.dir);
+        const cursor: @import("zmtproto_mox").cursor_store.Store = .{ .io = io, .dir = self.dir };
+        try cursor.remove();
     }
 };
 
@@ -174,6 +180,14 @@ test "local profile survives reopen and failed logout, then clears only on confi
             .key = .{ .bytes = bytes, .id = @import("zmtproto").crypto.kdf.authKeyId(&bytes), .server_salt = 1, .dc = 2, .server_time = 1_800_000_000 },
             .clock_offset_ns = 0,
         } });
+        const cursor: @import("zmtproto_mox").cursor_store.Store = .{ .io = io, .dir = profile.dir };
+        try cursor.save(.{ .api_id = 42, .account_id = 100, .bot = false }, .{
+            .pts = 1,
+            .qts = 0,
+            .date = 1_800_000_000,
+            .seq = 1,
+            .unread_count = 0,
+        });
     }
     {
         const profile = try Profile.acquire(io, tmp.dir, false);
@@ -181,11 +195,14 @@ test "local profile survives reopen and failed logout, then clears only on confi
         var fake: Fake = .{};
         try std.testing.expectError(error.UnexpectedAccountIdentity, profile.logout(io, &fake, 99));
         try std.testing.expectError(error.LogoutUnconfirmed, profile.logout(io, &fake, 100));
+        const cursor: @import("zmtproto_mox").cursor_store.Store = .{ .io = io, .dir = profile.dir };
+        try std.testing.expect(try cursor.load(.{ .api_id = 42, .account_id = 100, .bot = false }) != null);
         var loaded = try profile.load(io);
         defer loaded.clear();
         try std.testing.expectEqualSlices(u8, &bytes, &loaded.authorization.key.bytes);
         fake.confirmed = true;
         try profile.logout(io, &fake, 100);
+        try std.testing.expect(try cursor.load(.{ .api_id = 42, .account_id = 100, .bot = false }) == null);
     }
     try std.testing.expectError(error.ProfileNotFound, Profile.acquire(io, tmp.dir, false));
 }

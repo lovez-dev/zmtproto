@@ -65,6 +65,15 @@ pub const Store = struct {
         return try decode(&wire, binding);
     }
 
+    /// Remove the global checkpoint when the owner retires this cursor directory.
+    pub fn remove(self: Store) !void {
+        self.dir.deleteFile(self.io, filename) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        try syncDirectory(self.io, self.dir);
+    }
+
     fn readWire(self: Store, output: *Wire) !void {
         const file = try self.dir.openFile(self.io, filename, .{
             .follow_symlinks = false,
