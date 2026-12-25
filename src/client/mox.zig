@@ -46,7 +46,8 @@ pub fn wallTime(io: std.Io) !zmt.mtproto.message_id.Time {
 pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, comptime expansion_bytes: usize) type {
     return struct {
         const Self = @This();
-        pub const Rpc = zmt.mtproto.rpc_session.State(256, 64, 128, 16);
+        const request_capacity = 16;
+        pub const Rpc = zmt.mtproto.rpc_session.State(256, 64, 128, request_capacity);
         pub const Role = ConnectionRole;
         io: std.Io,
         loop: *Loop,
@@ -218,21 +219,25 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             if (self.now() >= until) return error.RpcTimeout;
             if (self.rpc == null or self.rpc.?.pendingCount() != 0) return error.ConnectionNotReady;
             const wire_query = if (mode == .sync_page) query.query else query;
-            const request_id = try self.request(wire_query, until);
-            defer {
-                self.rpc.?.cancel(request_id, self.now()) catch {};
-                var expired: [16]u64 = undefined;
-                _ = self.rpc.?.expire(self.now(), &expired) catch {};
-            }
+            var request_id = try self.request(wire_query, until);
+            var salt_retries: u8 = 0;
+            defer self.retireRequest(request_id);
             while (self.now() < until) {
                 const received = (try self.next(until)) orelse return error.RpcTimeout;
                 var result: ?Result(mode) = null;
                 var failure: ?anyerror = null;
+                var salt_rejected = false;
                 for (received) |event| {
                     if (event.message.message == .updates) try self.notify(event.message.message.updates);
-                    if (event.message.message == .bad_server_salt or
-                        event.message.message == .bad_msg_notification)
-                    {
+                    if (event.message.message == .bad_server_salt) {
+                        // The authenticated receive path already validated code 48 and
+                        // the sent sequence number, and installed the replacement salt.
+                        if (@TypeOf(wire_query) == zmt.auth.user.VerifySelf and
+                            event.message.message.bad_server_salt.bad_msg_id == request_id)
+                            salt_rejected = true
+                        else
+                            failure = error.ServerRejectedRequest;
+                    } else if (event.message.message == .bad_msg_notification) {
                         failure = error.ServerRejectedRequest;
                     }
                     if (event.response) |response| {
@@ -306,6 +311,13 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                 // before any subsequent receive can replace plaintext storage.
                 try self.acknowledgeUntil(until);
                 if (failure) |err| return err;
+                if (salt_rejected) {
+                    if (result != null or salt_retries >= 2) return error.ServerRejectedRequest;
+                    self.retireRequest(request_id);
+                    salt_retries += 1;
+                    request_id = try self.request(wire_query, until);
+                    continue;
+                }
                 if (result) |value| return value;
             }
             return error.RpcTimeout;
@@ -734,6 +746,17 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             return error.ServerRejectedRequest;
         }
 
+        // Cancel only the local wait. An accepted send may still borrow tx until close.
+        fn retireRequest(self: *Self, request_id: u64) void {
+            const rpc = &self.rpc.?;
+            const timestamp = self.now();
+            rpc.cancel(request_id, timestamp) catch {
+                // Cancellation excludes expired waits, including a send that timed out.
+                var expired: [request_capacity]u64 = undefined;
+                _ = rpc.expire(timestamp, &expired) catch unreachable;
+            };
+        }
+
         /// Encodes immediately. Query slices need remain valid only during this
         /// call; accepted send storage remains in the client through completion.
         pub fn request(self: *Self, query: anytype, until: u64) !u64 {
@@ -750,7 +773,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                 const rpc = if (self.rpc) |*value| value else return error.ConnectionNotReady;
                 const header = try rpc.allocateRequest(try wallTime(self.io), self.now(), until);
                 errdefer {
-                    rpc.cancel(header.message_id.value, self.now()) catch {};
+                    self.retireRequest(header.message_id.value);
                     self.broken = true;
                 }
                 try query.encodeForMessage(&writer, header.message_id.value);
@@ -766,10 +789,11 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             try self.requireActiveKey();
             const rpc = if (self.rpc) |*value| value else return error.ConnectionNotReady;
             const header = try rpc.allocateRequest(try wallTime(self.io), self.loop.now(), until);
-            self.sendEncrypted(header, body, until) catch |err| {
+            errdefer {
+                self.retireRequest(header.message_id.value);
                 self.broken = true;
-                return err;
-            };
+            }
+            try self.sendEncrypted(header, body, until);
             return header.message_id.value;
         }
 

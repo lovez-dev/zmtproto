@@ -20,7 +20,7 @@ pub const Options = struct {
     retry: reconnect.Policy = .{},
     max_pages: u16 = 64,
     /// Stop after this many live frames, including service frames. Zero runs
-    /// until the deadline. Finish any gap recovery triggered by the last frame.
+    /// until the deadline. Finish gap recovery only within the receive budget.
     max_frames: u32 = 0,
 
     pub fn validate(self: Options, api_id: i32, bot: bool) !void {
@@ -264,9 +264,11 @@ const Tracker = struct {
                 if (client.ping == null) try client.heartbeatUntil(until);
                 ping_at = session.now() +| 30 * std.time.ns_per_s;
             }
-            if (try client.pollUpdatesUntil(ping_at, until)) |_| {
+            // Stop receiving at the requested deadline. Give the last accepted
+            // frame a bounded ACK grace period, never another receive window.
+            if (try client.pollUpdatesUntil(@min(ping_at, until), until +| std.time.ns_per_s)) |_| {
                 self.frames +|= 1;
-                try self.drain(session, options, until);
+                if (session.now() < until) try self.drain(session, options, until);
             }
         }
         return self.state.?;
@@ -413,6 +415,49 @@ test "global recovery refuses regression, stalled slices and an unmet gap target
         try std.testing.expectEqualDeep(initial_state, tracker.state.?);
         try std.testing.expect(try tracker.store.load(tracker.binding) == null);
     }
+}
+
+test "the final frame gets a bounded ACK grace without extending receive or recovery" {
+    const Mock = struct {
+        client: Receiver = .{},
+        subscribed: bool = false,
+
+        fn now(self: *const @This()) u64 {
+            return self.client.clock;
+        }
+
+        const Receiver = struct {
+            clock: u64 = 1,
+            ping: ?u64 = null,
+            on_notification: ?*const fn (?*anyopaque, Updates) anyerror!void = null,
+            notification_context: ?*anyopaque = null,
+
+            fn heartbeatUntil(_: *@This(), _: u64) !void {
+                return error.UnexpectedHeartbeat;
+            }
+
+            fn callSync(_: *@This(), query: anytype, _: anytype, _: u64) !bool {
+                if (@TypeOf(query) != sync.GetDifference) return error.UnexpectedQuery;
+                return true;
+            }
+
+            fn pollUpdatesUntil(self: *@This(), wake_at: u64, ack_until: u64) !?usize {
+                try std.testing.expectEqual(100, wake_at);
+                try std.testing.expectEqual(100 + std.time.ns_per_s, ack_until);
+                try self.on_notification.?(self.notification_context, .too_long);
+                self.clock = 101;
+                return 1;
+            }
+        };
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var tracker = testTracker(tmp.dir);
+    var mock: Mock = .{};
+    const state = try tracker.connected(&mock, .{ .dir = tmp.dir }, 100);
+    try std.testing.expectEqualDeep(initial_state, state);
+    try std.testing.expect(tracker.recovering and tracker.frames == 1);
+    try std.testing.expect(mock.client.on_notification == null);
 }
 
 test "recovery stops at a page budget even when slices advance" {

@@ -1,5 +1,5 @@
 //! Existing-account login on a serialized permanent control client. Calls are
-//! synchronous and never replay an RPC, including after an ambiguous failure.
+//! synchronous. Only the restore-time identity read may retry a rejected stale salt.
 const std = @import("std");
 const api = @import("../api/generated.zig");
 const tl = @import("../tl/root.zig");
@@ -53,6 +53,9 @@ fn Initial(comptime Query: type) type {
         }
     };
 }
+
+/// Separate from sign-in so transports can recognize the read-only restore query.
+pub const VerifySelf = Initial(api.full.UsersGetUsers);
 
 fn rpcIs(client: anytype, code: i32, name: []const u8) bool {
     return client.last_rpc_error == code and
@@ -292,7 +295,7 @@ pub const Login = struct {
         self.api_id = init.api_id;
         try self.checkBinding(client);
         const users = [_]api.full.InputUser{.{ .inputUserSelf = .{} }};
-        const request: Initial(api.full.UsersGetUsers) = .{
+        const request: VerifySelf = .{
             .init = init,
             .query = .{ .id = try api.full.Vector(api.full.InputUser).fromSlice(&users, .{}) },
         };

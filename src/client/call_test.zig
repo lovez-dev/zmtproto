@@ -219,6 +219,48 @@ test "an incomplete TL request clears the staging buffer without sending" {
     try expectNoClientBytes(&fixture);
 }
 
+test "cancellation after encoding retires the unsent RPC before close" {
+    const Cancel = struct {
+        stop: *std.atomic.Value(bool),
+
+        pub fn encode(self: @This(), writer: *zmt.tl.Writer) !void {
+            try writer.writeInt(u32, 0x12345678);
+            self.stop.store(true, .release);
+        }
+    };
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.close() catch @panic("loopback cleanup failed");
+    const client = &fixture.client;
+    const query = Cancel{ .stop = &fixture.stop };
+
+    const deadline = client.now() + std.time.ns_per_s;
+    try std.testing.expectError(error.Canceled, client.request(query, deadline));
+    try std.testing.expect(client.broken);
+    try std.testing.expectEqual(0, client.rpc.?.pendingCount());
+    try std.testing.expect(std.mem.allEqual(u8, &client.tx, 0));
+    try expectNoClientBytes(&fixture);
+}
+
+test "failed raw request retires only its own RPC and preserves earlier waits" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.close() catch @panic("loopback cleanup failed");
+    const client = &fixture.client;
+    const deadline = client.now() + 5 * std.time.ns_per_s;
+    var observed: u64 = 0;
+    const query = Reply{ .fixture = &fixture, .observed = &observed, .silent = true };
+    const first = try client.request(query, deadline);
+    try fixture.readRequest(first, null);
+
+    try std.testing.expectError(error.InvalidBodyLength, client.requestBody("bad", deadline));
+    try std.testing.expect(client.broken);
+    try std.testing.expectEqual(1, client.rpc.?.pendingCount());
+    try client.rpc.?.cancel(first, client.now());
+    try std.testing.expectEqual(0, client.rpc.?.pendingCount());
+    try expectNoClientBytes(&fixture);
+}
+
 test "loopback call correlates actual allocated PFS-style ID copies response and exposes notifications" {
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -1068,6 +1110,8 @@ const RunMode = enum {
     channel,
     reject_channel,
     stress,
+    stale_salt,
+    repeated_salt,
     cancel,
     eof,
     reject_page,
@@ -1117,9 +1161,11 @@ const RestoredServer = struct {
             .channel => 5,
             .reject_channel => 3,
             .stress => stress_count + 1,
+            .stale_salt, .repeated_salt => 1,
             .cancel, .eof, .reject_page => 2,
         };
         var expected_ack: ?u64 = null;
+        var stale = self.mode == .stale_salt or self.mode == .repeated_salt;
         var index: usize = 0;
         while (index < steps or expected_ack != null) {
             var prefix: [1]u8 = undefined;
@@ -1134,7 +1180,7 @@ const RestoredServer = struct {
             const now = try integration.wallTime(std.testing.io);
             const request = try zmt.mtproto.encrypted.decode(packet[0..length], &auth_key, zmt.crypto.kdf.authKeyId(&auth_key), &plaintext, .{
                 .direction = .client_to_server,
-                .expected_salt = salt,
+                .expected_salt = if (stale) salt - 1 else salt,
                 .expected_session = restored_session,
                 .server_time = now.unix_seconds,
             });
@@ -1167,6 +1213,19 @@ const RestoredServer = struct {
                 try std.testing.expectEqual(@as(u32, 1), users.id.count);
                 var iterator = users.id.iterator();
                 try std.testing.expect((try iterator.next()).? == .inputUserSelf);
+                if (stale or self.mode == .repeated_salt) {
+                    const correction = try zmt.mtproto.service.encode(.{ .bad_server_salt = .{
+                        .bad_msg_id = request.header.message_id.value,
+                        .bad_msg_seqno = request.header.sequence_no,
+                        .error_code = 48,
+                        .new_server_salt = salt,
+                    } }, &result, .{});
+                    try sendReply(&loop, peer, deadline, restored_session.?, now.unix_seconds, reply_index, correction);
+                    reply_index += 1;
+                    if (self.mode == .repeated_salt and reply_index == 3) break;
+                    stale = false;
+                    continue;
+                }
                 if (self.scenario != .migration) {
                     try self.writeSelf(&writer);
                 } else {
@@ -1491,7 +1550,11 @@ const RestoredServer = struct {
                 .server_salt = salt,
                 .session_id = session,
                 .message_id = .{ .value = (@as(u64, seconds) << 32) | (1 + 4 * index) },
-                .sequence_no = @intCast(1 + 2 * index),
+                .sequence_no = if (std.mem.readInt(u32, body[0..4], .little) ==
+                    @backingInt(zmt.mtproto.service.Constructor.bad_server_salt))
+                    0
+                else
+                    @intCast(1 + 2 * index),
             },
             .body = body,
         }, &auth_key, .server_to_client, &@as([32]u8, @splat(0x88)), &ciphertext);
@@ -1903,7 +1966,7 @@ fn runSession(bot: bool, mode: RunMode) !void {
             .bytes = auth_key,
             .id = zmt.crypto.kdf.authKeyId(&auth_key),
             .dc = 2,
-            .server_salt = salt,
+            .server_salt = if (mode == .stale_salt or mode == .repeated_salt) salt - 1 else salt,
             .server_time = @intCast(time.unix_seconds),
         }, .clock_offset_ns = 0 },
     };
@@ -1923,6 +1986,9 @@ fn runSession(bot: bool, mode: RunMode) !void {
         try std.testing.expectEqual(saved.authorization.key.id, copy.key.id);
         try std.testing.expectError(error.UnexpectedAccountIdentity, session.userSnapshot());
         try std.testing.expectError(error.UnexpectedAccountIdentity, session.logOutUser(deadline));
+    } else if (mode == .repeated_salt) {
+        try std.testing.expectError(error.ServerRejectedRequest, session.restoreUser(metadata, &saved, deadline));
+        try std.testing.expect(session.identity() == null);
     } else {
         try session.restoreUser(metadata, &saved, deadline);
         var copy = try session.userSnapshot();
@@ -2063,9 +2129,19 @@ test "rejected difference page breaks the connection before ACK or automatic rec
     try runSession(true, .reject_page);
 }
 
+test "restored user verifies self with the corrected server salt and retires the rejected request" {
+    try runSession(false, .stale_salt);
+}
+
+test "restored user stops after two salt retries without publishing an identity" {
+    try runSession(false, .repeated_salt);
+}
+
 fn exerciseFault(session: *TestSession, mode: RunMode, deadline: u64) !void {
     const client = &session.client;
     switch (mode) {
+        .repeated_salt => {},
+        .stale_salt => try std.testing.expectEqual(salt, client.rpc.?.session.salt),
         .stress => {
             for (1..stress_count + 1) |i| {
                 const state = try session.startUpdates(deadline);
