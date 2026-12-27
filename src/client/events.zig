@@ -45,9 +45,26 @@ pub const Text = struct {
     }
 };
 
-/// Use the same per-item decision for preflight and text delivery. An old seq can
+/// A borrowed message reaction update. Only actor changes identify the reacting peer.
+/// Snapshots and aggregate counts can be repeated and replace prior display data.
+pub const Reaction = union(enum) {
+    snapshot: @FieldType(updates.Update, "message_reactions"),
+    actor: @FieldType(updates.Update, "bot_message_reaction"),
+    counts: @FieldType(updates.Update, "bot_message_reactions"),
+
+    fn fromUpdate(item: *const updates.Update) ?Reaction {
+        return switch (item.*) {
+            .message_reactions => |v| .{ .snapshot = v },
+            .bot_message_reaction => |v| .{ .actor = v },
+            .bot_message_reactions => |v| .{ .counts = v },
+            else => null,
+        };
+    }
+};
+
+/// Use the same per-item decision for preflight and event delivery. An old seq can
 /// contain fresh account pts/qts. It cannot establish freshness for other items;
-/// watched channels consume hints separately and publish only from differences.
+/// watched channel texts are published only from channel differences.
 pub fn advanceLiveItem(
     state: *sync.State,
     item: updates.Update,
@@ -64,20 +81,23 @@ pub fn advanceLiveItem(
 pub const Handlers = struct {
     context: ?*anyopaque = null,
     on_updates: ?*const fn (?*anyopaque, updates.Updates) anyerror!void = null,
-    /// Authoritative catch-up page, delivered before its text callbacks in follow().
+    /// Authoritative catch-up page, delivered before its typed callbacks in follow().
     on_difference: ?*const fn (?*anyopaque, sync.Difference.Page) anyerror!void = null,
-    /// Watched channel ID and its authoritative borrowed page, before any texts.
+    /// Watched channel ID and its authoritative borrowed page, before typed events.
     on_channel_difference: ?*const fn (?*anyopaque, i64, ChannelPage) anyerror!void = null,
     on_text: ?*const fn (?*anyopaque, Text) anyerror!void = null,
+    /// Reaction events have no channel pts. Even for watched channels they can
+    /// arrive on the live stream or in the account difference.
+    on_reaction: ?*const fn (?*anyopaque, Reaction) anyerror!void = null,
 
-    /// Deliver the original envelope once, then its text messages in wire order. The first
+    /// Deliver the original envelope once, then typed events in wire order. The first
     /// error stops dispatch. All slices borrow the input; copy them before retaining them.
     pub fn dispatch(self: Handlers, value: updates.Updates) !void {
         return self.dispatchLive(value, null);
     }
 
     /// A checked container may mix already committed and new updates. Keep the
-    /// raw envelope intact but skip previously applied texts when a cursor is supplied.
+    /// raw envelope intact but skip previously applied events when a cursor is supplied.
     pub fn dispatchLive(
         self: Handlers,
         value: updates.Updates,
@@ -93,9 +113,10 @@ pub const Handlers = struct {
         watched: []const i64,
     ) !void {
         if (self.on_updates) |callback| try callback(self.context, value);
-        const on_text = self.on_text orelse return;
+        if (self.on_text == null and self.on_reaction == null) return;
         switch (value) {
             .short_message, .short_chat_message => |short| {
+                const on_text = self.on_text orelse return;
                 // In short chats user_id is from_id, even on outgoing messages. In private
                 // dialogs it is the other party, so it cannot identify an outgoing sender.
                 const user: updates.Peer = .{ .user = short.user_id };
@@ -114,9 +135,7 @@ pub const Handlers = struct {
                     .edited = false,
                 });
             },
-            .short => |*short| {
-                try self.emit(Text.fromUpdate(&short.update), watched);
-            },
+            .short => |*short| try self.emitUpdate(&short.update, watched),
             .updates, .combined => |container| {
                 var items = container.updates.iterator();
                 var cursor = previous;
@@ -128,7 +147,7 @@ pub const Handlers = struct {
                     if (cursor) |*state| {
                         if (try advanceLiveItem(state, item.*, sequence) != .apply) continue;
                     }
-                    try self.emit(Text.fromUpdate(item), watched);
+                    try self.emitUpdate(item, watched);
                 }
             },
             .too_long, .short_sent_message => {},
@@ -141,12 +160,19 @@ pub const Handlers = struct {
 
     pub fn dispatchGlobal(self: Handlers, page: sync.Difference.Page, watched: []const i64) !void {
         if (self.on_difference) |callback| try callback(self.context, page);
-        try self.pageTexts(page, watched);
+        try self.pageEvents(page, watched);
     }
 
     pub fn dispatchChannel(self: Handlers, id: i64, page: ChannelPage) !void {
         if (self.on_channel_difference) |callback| try callback(self.context, id, page);
-        try self.pageTexts(page, &.{});
+        try self.pageEvents(page, &.{});
+    }
+
+    fn emitUpdate(self: Handlers, item: *const updates.Update, watched: []const i64) !void {
+        if (self.on_reaction) |callback| {
+            if (Reaction.fromUpdate(item)) |event| return callback(self.context, event);
+        }
+        if (self.on_text != null) try self.emit(Text.fromUpdate(item), watched);
     }
 
     fn emit(self: Handlers, event: ?Text, watched: []const i64) !void {
@@ -156,15 +182,17 @@ pub const Handlers = struct {
         if (self.on_text) |callback| try callback(self.context, value);
     }
 
-    fn pageTexts(self: Handlers, page: anytype, watched: []const i64) !void {
-        if (self.on_text == null) return;
-        var messages = page.new_messages.iterator();
-        while (try messages.next()) |*message| {
-            try self.emit(Text.fromMessage(message, false), watched);
+    fn pageEvents(self: Handlers, page: anytype, watched: []const i64) !void {
+        if (self.on_text == null and self.on_reaction == null) return;
+        if (self.on_text != null) {
+            var messages = page.new_messages.iterator();
+            while (try messages.next()) |*message| {
+                try self.emit(Text.fromMessage(message, false), watched);
+            }
         }
         var others = page.other_updates.iterator();
         while (try others.next()) |*item| {
-            try self.emit(Text.fromUpdate(item), watched);
+            try self.emitUpdate(item, watched);
         }
     }
 };
@@ -383,4 +411,121 @@ test "dispatch stops at the first rejected envelope or text" {
     try std.testing.expectEqual(1, record.envelopes);
     try std.testing.expectEqual(2, record.count);
     try std.testing.expectEqual(3, record.texts[1].id);
+}
+
+test "watched channel reactions retain wire order and use account qts independently of seq" {
+    const Log = struct {
+        order: [4]u8 = undefined,
+        count: usize = 0,
+        reject: bool = false,
+
+        fn append(raw: ?*anyopaque, mark: u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.count == self.order.len) return error.TooManyEvents;
+            self.order[self.count] = mark;
+            self.count += 1;
+            if (self.reject) return error.ReactionRejected;
+        }
+
+        fn text(raw: ?*anyopaque, _: Text) !void {
+            try append(raw, 't');
+        }
+
+        fn reaction(raw: ?*anyopaque, event: Reaction) !void {
+            switch (event) {
+                .snapshot => |v| {
+                    try std.testing.expectEqual(77, v.peer.channel);
+                    try std.testing.expectEqual(0, (try v.reactions.value()).results.count);
+                    try append(raw, 's');
+                },
+                .actor => |v| {
+                    try std.testing.expectEqual(23, v.actor.user);
+                    var added = v.new_reactions.iterator();
+                    const first = (try added.next()).?;
+                    try std.testing.expectEqualStrings("👍", first.reactionEmoji.emoticon);
+                    try append(raw, 'a');
+                },
+                .counts => |v| {
+                    try std.testing.expectEqual(3, v.qts);
+                    try append(raw, 'c');
+                },
+            }
+        }
+    };
+    const full = @import("zmtproto").api.full;
+    var storage: [512]u8 = undefined;
+    var batch = (try mixedUpdates(&storage, ids.updates)).updates;
+    var originals = batch.updates.iterator();
+    var snapshot: [16]u8 = undefined;
+    var writer: @import("zmtproto").tl.Writer = .{ .output = &snapshot };
+    try writer.writeInt(u32, ids.messageReactions);
+    try writer.writeInt(u32, 0);
+    try writer.writeVectorHeader(0);
+    const peer: updates.Peer = .{ .channel = 77 };
+    const emoji = [_]full.Reaction{.{ .reactionEmoji = .{ .emoticon = "👍" } }};
+    const items = [_]updates.Update{
+        .{ .message_reactions = .{
+            .flags = 0,
+            .peer = peer,
+            .msg_id = 12,
+            .top_msg_id = null,
+            .saved_peer_id = null,
+            .reactions = .{ .bytes = &snapshot, .limits = .{} },
+        } },
+        (try originals.next()).?,
+        .{ .bot_message_reaction = .{
+            .peer = peer,
+            .msg_id = 12,
+            .date = 1000,
+            .actor = .{ .user = 23 },
+            .old_reactions = try full.Vector(full.Reaction).fromSlice(&.{}, .{}),
+            .new_reactions = try full.Vector(full.Reaction).fromSlice(&emoji, .{}),
+            .qts = 2,
+        } },
+        .{ .bot_message_reactions = .{
+            .peer = peer,
+            .msg_id = 12,
+            .date = 1001,
+            .reactions = try full.Vector(full.ReactionCount).fromSlice(&.{}, .{}),
+            .qts = 3,
+        } },
+    };
+    batch.updates = try full.Vector(updates.Update).fromSlice(&items, .{});
+    const value: updates.Updates = .{ .updates = batch };
+    var log: Log = .{};
+    var handlers: Handlers = .{
+        .context = &log,
+        .on_reaction = Log.reaction,
+        .on_text = Log.text,
+    };
+    try handlers.dispatchEnvelope(value, null, &.{77});
+    try std.testing.expectEqualStrings("stac", log.order[0..log.count]);
+
+    log = .{};
+    handlers.on_text = null;
+    try handlers.dispatchEnvelope(value, .{
+        .pts = 1,
+        .qts = 2,
+        .seq = batch.seq,
+        .date = 1001,
+        .unread_count = 0,
+    }, &.{77});
+    try std.testing.expectEqualStrings("c", log.order[0..log.count]);
+
+    log = .{};
+    try handlers.dispatchChannel(77, .{
+        .final = true,
+        .pts = 10,
+        .timeout = null,
+        .new_messages = try full.Vector(updates.Message).fromSlice(&.{}, .{}),
+        .other_updates = try full.Vector(updates.Update).fromSlice(items[0..1], .{}),
+        .chats = batch.chats,
+        .users = batch.users,
+    });
+    try std.testing.expectEqualStrings("s", log.order[0..log.count]);
+
+    log = .{ .reject = true };
+    handlers.on_text = Log.text;
+    try std.testing.expectError(error.ReactionRejected, handlers.dispatch(value));
+    try std.testing.expectEqualStrings("s", log.order[0..log.count]);
 }

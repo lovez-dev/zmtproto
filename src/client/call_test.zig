@@ -7,6 +7,7 @@ const queries = @import("query_fixture.zig");
 const writes = @import("message_fixture.zig");
 const transfers = @import("media_fixture.zig");
 const social = @import("social_fixture.zig");
+const interactions = @import("interaction_fixture.zig");
 const Loop = mox.DefaultLoop;
 const Client = integration.ClientWithLimits(Loop, 4096, 8192);
 const auth_key: [256]u8 = @splat(0x5a);
@@ -1328,12 +1329,13 @@ const RestoredServer = struct {
         const media_index = state_index + 2 + writes.count;
         const download_index = media_index + transfers.count;
         const social_index = download_index + 1;
+        const interaction_index = social_index + social.count(self.scenario == .bot);
         // Recovery: verify, lose a difference request, re-verify, then return
         // sliced history, a gap, authoritative catch-up and a final live frame.
         const steps = if (self.scenario == .migration)
             2
         else switch (self.mode) {
-            .business => social_index + social.count(self.scenario == .bot),
+            .business => interaction_index + interactions.count(self.scenario == .bot),
             .recovery => 6,
             .channel => 5,
             .reject_channel => 3,
@@ -1528,8 +1530,14 @@ const RestoredServer = struct {
                         .mtime = 0,
                         .bytes = "loopback document",
                     } }).encode(&writer);
-                } else {
+                } else if (index < interaction_index) {
                     try social.answer(index - social_index, request.body, &writer);
+                } else {
+                    const step = index - interaction_index;
+                    if (try interactions.answer(step, request.body, &writer) == .withhold) {
+                        index += 1;
+                        continue;
+                    }
                 }
             } else {
                 const query = try zmt.api.full.AuthExportAuthorization.decode(request.body, .{});
@@ -1829,7 +1837,8 @@ const LiveCapture = struct {
     session: *TestSession,
     envelopes: usize = 0,
     texts: usize = 0,
-    social_updates: ?usize = null,
+    batch_updates: ?usize = null,
+    reactions: usize = 0,
 
     fn update(raw: ?*anyopaque, value: zmt.api.updates.Updates) !void {
         const self: *LiveCapture = @ptrCast(@alignCast(raw.?));
@@ -1840,7 +1849,7 @@ const LiveCapture = struct {
             .scope = .{ .account = .{} },
             .ids = &.{53},
         }, 0));
-        if (self.social_updates) |*count| {
+        if (self.batch_updates) |*count| {
             try std.testing.expect(value == .updates);
             try std.testing.expectError(
                 error.NotificationReentry,
@@ -1857,6 +1866,21 @@ const LiveCapture = struct {
             else => return error.UnexpectedNotification,
         }
         self.envelopes += 1;
+    }
+
+    fn reaction(raw: ?*anyopaque, value: integration.events.Reaction) !void {
+        const self: *LiveCapture = @ptrCast(@alignCast(raw.?));
+        try std.testing.expect(value == .snapshot);
+        const snapshot = value.snapshot;
+        try std.testing.expect(snapshot.peer.user == 201 and snapshot.msg_id == 19);
+        const reactions = try snapshot.reactions.value();
+        const expected: u32 = if (self.reactions == 0) 1 else 0;
+        try std.testing.expectEqual(expected, reactions.results.count);
+        try std.testing.expectError(
+            error.NotificationReentry,
+            self.session.unpinMessage(.self, 19, 0),
+        );
+        self.reactions += 1;
     }
 
     fn text(raw: ?*anyopaque, value: integration.events.Text) !void {
@@ -2285,6 +2309,7 @@ fn runScenario(bot: bool, mode: RunMode, fault: RecoveryFault) !void {
         .context = &capture,
         .on_updates = LiveCapture.update,
         .on_text = LiveCapture.text,
+        .on_reaction = LiveCapture.reaction,
     });
     defer session.close() catch @panic("session cleanup failed");
     session.client.endpoint = mox.types.Address.loopback(server.port.load(.acquire));
@@ -2368,10 +2393,15 @@ fn runScenario(bot: bool, mode: RunMode, fault: RecoveryFault) !void {
     try transfers.exercise(&session, deadline);
     try checkSessionDownload(&session, stop, deadline);
     try std.testing.expectEqual(@as(usize, 7), capture.envelopes);
-    capture.social_updates = 0;
+    capture.batch_updates = 0;
     try social.exercise(&session, bot, deadline);
-    try std.testing.expectEqual(@as(usize, if (bot) 4 else 7), capture.social_updates.?);
-    capture.social_updates = null;
+    try std.testing.expectEqual(@as(usize, if (bot) 4 else 7), capture.batch_updates.?);
+
+    capture.batch_updates = 0;
+    try interactions.exercise(&session, bot, deadline);
+    try std.testing.expectEqual(@as(usize, if (bot) 4 else 5), capture.batch_updates.?);
+    try std.testing.expectEqual(@as(usize, if (bot) 2 else 3), capture.reactions);
+    capture.batch_updates = null;
     try std.testing.expectEqual(@as(?usize, 1), try session.poll(deadline));
     try std.testing.expectEqual(@as(usize, 2), capture.texts);
     try std.testing.expectEqual(@as(usize, 8), capture.envelopes);

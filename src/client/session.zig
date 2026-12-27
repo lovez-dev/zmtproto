@@ -8,6 +8,8 @@ const peers = @import("peers.zig");
 const dialogs = @import("dialogs.zig");
 const history = @import("history.zig");
 const lookup = @import("lookup.zig");
+const reactions = @import("reactions.zig");
+const activity = @import("activity.zig");
 const edit = @import("edit.zig");
 const forward = @import("forward.zig");
 const delete = @import("delete.zig");
@@ -606,6 +608,73 @@ pub fn SessionWithClient(comptime Client: type) type {
             try peers.validateText(message.message);
             const value = try self.updateResult(try message.query(reply_to_id), until);
             return confirmedId(value, message.random_id);
+        }
+
+        /// Replace the account's ordinary reactions. An empty selection clears them.
+        /// RPC updates reach the handlers before ACK. Never replay an uncertain write.
+        pub fn sendReaction(self: *Self, request: reactions.Send, until: u64) !void {
+            _ = try self.ready();
+            _ = try self.updateResult(request, until);
+        }
+
+        /// Request snapshots for one dialog. Consume them in on_reaction or on_updates.
+        /// The server can omit IDs, and unrelated updates can arrive during the call.
+        pub fn refreshReactions(self: *Self, peer: InputPeer, ids: []const i32, until: u64) !void {
+            _ = try self.requireUser();
+            _ = try self.updateResult(try reactions.refreshRequest(peer, ids), until);
+        }
+
+        /// Read visible reactions as a user. The page and next offset borrow output.
+        /// Pass next directly to reuse output. Keep the emoji filter separate and alive.
+        pub fn getMessageReactions(
+            self: *Self,
+            options: reactions.List,
+            output: []u8,
+            until: u64,
+        ) !reactions.Page {
+            _ = try self.requireUser();
+            const query = try options.request();
+            if (options.filter) |filter| {
+                if (filter == .emoji and zmt.mtproto.incoming.overlaps(filter.emoji, output))
+                    return error.AliasedBuffers;
+            }
+
+            // The request is encoded before the first receive. The progress check
+            // after that receive still needs the original cursor.
+            var saved: [reactions.max_offset_bytes]u8 = undefined;
+            var previous = options;
+            if (zmt.mtproto.incoming.overlaps(options.offset, output)) {
+                const offset = saved[0..options.offset.len];
+                @memcpy(offset, options.offset);
+                previous.offset = offset;
+            }
+            const body = try self.callResult(query, output, until);
+            return reactions.Page.decode(body, previous);
+        }
+
+        /// Pin a single message. Only a user can pin privately in a one-to-one dialog.
+        pub fn pinMessage(self: *Self, options: activity.Pin, until: u64) !void {
+            const account = try self.ready();
+            if (options.local_only) {
+                if (account == .bot) return error.UserAccountRequired;
+                if (options.peer == .user and options.peer.user.id == account.user)
+                    return error.InvalidPeer;
+            }
+            _ = try self.updateResult(try options.request(), until);
+        }
+
+        /// Unpin only the specified message, leaving other pins untouched.
+        pub fn unpinMessage(self: *Self, peer: InputPeer, message_id: i32, until: u64) !void {
+            _ = try self.ready();
+            _ = try self.updateResult(try activity.unpinRequest(peer, message_id), until);
+        }
+
+        /// Send one transient status and return Telegram's Bool. No automatic refresh.
+        pub fn sendChatAction(self: *Self, options: activity.ChatAction, until: u64) !bool {
+            _ = try self.ready();
+            var output: [4]u8 = undefined;
+            const body = try self.callResult(try options.request(), &output, until);
+            return activity.decodeResult(body);
         }
 
         /// Confirm the edit by dialog and message ID, not just RPC success.

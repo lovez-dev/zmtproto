@@ -445,6 +445,61 @@ test "a failed catch-up callback never commits or retries a transport-named erro
     try std.testing.expectEqualDeep(initial_state, (try tracker.store.load(tracker.binding)).?);
 }
 
+test "reaction-only catch-up preserves the Bot qts checkpoint until the handler succeeds" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var tracker = testTracker(tmp.dir);
+    tracker.binding.bot = true;
+    try tracker.store.save(tracker.binding, initial_state);
+    var next = initial_state;
+    next.qts += 1;
+    const tags = zmt.api.constructor_ids;
+    var bytes: [160]u8 = undefined;
+    var writer: zmt.tl.Writer = .{ .output = &bytes };
+    try writer.writeInt(u32, tags.@"updates.difference");
+    try writer.writeInt(u32, 0);
+    try writer.writeVectorHeader(0);
+    try writer.writeVectorHeader(0);
+    try writer.writeVectorHeader(1);
+    try writer.writeInt(u32, tags.updateBotMessageReactions);
+    try writer.writeInt(u32, tags.peerChannel);
+    try writer.writeInt(i64, 77);
+    try writer.writeInt(i32, 42);
+    try writer.writeInt(i32, 1000);
+    try writer.writeVectorHeader(0);
+    try writer.writeInt(i32, next.qts);
+    try writer.writeVectorHeader(0);
+    try writer.writeVectorHeader(0);
+    try next.encode(&writer);
+    const body = try writer.written();
+
+    const Capture = struct {
+        calls: u32 = 0,
+
+        fn receive(raw: ?*anyopaque, event: events.Reaction) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try std.testing.expectEqual(42, event.counts.msg_id);
+            try std.testing.expectEqual(2, event.counts.qts);
+            self.calls += 1;
+            if (self.calls == 1) return error.ConnectionClosed;
+        }
+    };
+    var capture: Capture = .{};
+    tracker.handlers = .{ .on_reaction = Capture.receive, .context = &capture };
+    try std.testing.expectError(error.ConnectionClosed, tracker.difference(body));
+    try std.testing.expect(tracker.failed);
+    try std.testing.expectEqualDeep(initial_state, tracker.state.?);
+    try std.testing.expectEqualDeep(initial_state, (try tracker.store.load(tracker.binding)).?);
+
+    var resumed = testTracker(tmp.dir);
+    resumed.binding = tracker.binding;
+    resumed.handlers = tracker.handlers;
+    resumed.state = try resumed.store.load(resumed.binding);
+    try std.testing.expect(try resumed.difference(body));
+    try std.testing.expectEqual(2, capture.calls);
+    try std.testing.expectEqualDeep(next, (try resumed.store.load(resumed.binding)).?);
+}
+
 test "global recovery refuses regression, stalled slices and an unmet gap target" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

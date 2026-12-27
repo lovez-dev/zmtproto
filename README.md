@@ -196,7 +196,7 @@ _ = try session.poll(session.now() + std.time.ns_per_s);
 
 For an existing user, replace `connectBot` with `connectUser(dc, start, until)` and pass the returned `.code` or `.password` challenge to the UI. Submit input through `signIn(code, until)` or `checkPassword(password, until)` until `.authorized`. A failed attempt is retryable only while `session.login.state` still holds that challenge. `identity()` reports a verified `.bot` or `.user`. Clear copies from `botSnapshot()` or `userSnapshot()` after protected storage. `restoreBot` and `restoreUser` verify the expected account on a fresh connection. `close()` disconnects without logging out; a successful close permits reuse. `logOutUser` revokes user authorization; remove the stored snapshot only on confirmed success, then close even on failure.
 
-`startUpdates` obtains a baseline; it does not recover missing updates. `poll` processes one frame and returns the number of update envelopes, zero for a service frame, or null on idle timeout. Drive polling and `heartbeat()` from the owner. An RPC can also deliver events. For each envelope, `on_updates` runs before `on_text` for new and edited plain text in wire order. Inspect `outgoing` before responding. Captions and sent receipts are not text events. Copy borrowed data before returning; queue follow-up work instead of calling back into the session. A callback failure stops the batch before ACK and requires closing the connection. The application owns deduplication, cursor persistence and gap recovery, including notifications received before identity verification.
+`startUpdates` obtains a baseline. Drive `poll` and `heartbeat()` from the owner. Each `poll` processes one frame and returns the number of update envelopes, zero for a service frame, or null on idle timeout. An RPC can also deliver events. For each envelope, `on_updates` runs first, then `on_text` and `on_reaction` run in wire order. `on_text` covers new and edited plain text. Check `outgoing` before responding. Copy borrowed data before returning and queue follow-up work outside the callback. A callback failure stops the batch before ACK and requires closing the connection. When polling manually, handle deduplication, cursor persistence and gap recovery, including notifications received before identity verification.
 
 `sendText` requires one nonzero random ID per logical send. Persist the intent before sending if restart recovery matters. An uncorrelated result, timeout or callback failure can leave delivery uncertain; the session never retries a send. Use `session.client.retry_after_seconds` and `session.client.migration` for server-directed waits and redirects.
 
@@ -221,13 +221,13 @@ try recordProgress(current);
 - An unexpected salt causes the whole packet to be discarded before delivery, ACK or cursor advancement. A correlated `bad_server_salt` for a service send or current sync read supplies a verified replacement. When the reconnect budget runs out, `follow` returns `InvalidSalt` for a mismatch, `ServerSaltChanged` for this correction or `SaltScheduleExpired` when no scheduled salt covers a send.
 - To inspect a run, pass a pointer to a caller-owned `zmtproto_mox.FollowStats` in `.stats`. The loop resets it on entry. After return, inspect heartbeats sent, reconnect attempts, salt requests, schedules received, corrections that interrupted polling or sync, mismatch count and the last mismatched outer frame type. The counters exclude the initial login and identity checks retried on the same connection.
 - On user restore, an authenticated salt correction for the current identity check permits at most two retries of that read within the original deadline. Other server rejections and ambiguous sends are not retried. The listener stops receiving at its deadline but allows up to one extra second for the final ACK.
-- `on_updates` sees original live envelopes. `on_difference` sees each borrowed global recovery page before its text callbacks. The global cursor suppresses stale ordered texts; a mixed raw envelope can still contain duplicates. Effects must be idempotent: callbacks run before cursor replacement and a crash between them can redeliver work. Business RPCs outside `follow` are not covered by its cursor.
-- A repeated container sequence number does not discard fresh account pts/qts. The loop checks those counters independently before dispatching any text. A gap defers the batch to recovery; the text callback skips events that depend on the old sequence alone. The raw callback still receives the entire mixed container.
+- `on_updates` sees original live envelopes. `on_difference` sees each borrowed global recovery page before its typed callbacks. Effects must be idempotent because a crash between callback delivery and cursor replacement can redeliver work. Business RPCs outside `follow` are outside its cursor.
+- The loop checks account pts and qts independently of the container sequence. A gap defers the batch to recovery. Typed callbacks skip stale ordered events, while the raw callback can receive a mixed container with duplicates.
 - An incomplete, regressing, stalled or oversized difference stops recovery rather than resetting to a fresh baseline. The default page budget is 64 per catch-up. Completed pages stay committed. Reconcile `DifferenceTooLong` explicitly; never delete the cursor as an automatic retry.
 
 To follow up to 32 known channels or supergroups, add `.channels = &.{.{ .peer = channel_peer, .initial_pts = dialog_pts }}` to the options above. Each channel requires its own valid access hash and a trusted positive initial pts, not the account pts. The first call pins that baseline in `channel-{id}-cursor.bin`. Later calls always resume from disk. Access hashes are supplied each time, never stored in these files. Keep the watch list unchanged for the call.
 
-On startup, reconnect, global recovery or a newer channel hint, `follow` queries `updates.getChannelDifference`. This trades extra read RPCs for one authoritative text source per watched channel. Live and global raw callbacks can still see hints; watched texts come only from channel pages. `on_channel_difference(context, channel_id, page)` receives each borrowed non-empty-form page before `on_text`. Its checkpoint advances after both callbacks succeed, before acknowledging the page. Each channel has its own page budget. Reconcile `ChannelDifferenceTooLong` explicitly. Unwatched channels retain live delivery without automatic recovery.
+On startup, reconnect, global recovery or a newer channel hint, `follow` queries `updates.getChannelDifference`. Watched texts come only from channel pages. Reaction snapshots have no channel pts and can also arrive live or in global pages. `on_channel_difference(context, channel_id, page)` receives each borrowed non-empty-form page before typed events. Its checkpoint advances after all callbacks succeed, before the page ACK. Each channel has its own page budget. Reconcile `ChannelDifferenceTooLong` explicitly. Unwatched channels retain live delivery without automatic recovery.
 
 #### Read-only user example
 
@@ -265,6 +265,65 @@ try recordEdit(edited_id);
 - `replyText` replies within the destination dialog. `editMessage` replaces nonempty text or a media caption and requires a unique edit update matching the dialog and message ID. Neither method schedules messages or edits inline results.
 - `forwardMessages(.{ .from_peer = source, .to_peer = destination, .ids = ids, .random_ids = random_ids }, until)` accepts 1–100 distinct positive message IDs, each paired with a distinct nonzero random ID. `receipt.ids()` borrows the receipt, not the network buffer, and follows input order. Missing or conflicting mappings never return partial success; Telegram may still have forwarded some messages.
 - `deleteMessages` requires 1–100 distinct positive IDs and an explicit `.scope`. **Account deletion has no peer filter**: `.{ .account = .{} }` uses account-wide non-channel IDs. It leaves `revoke` off unless explicitly requested. For a channel or supergroup use `.{ .channel = .{ .id = channel_id, .access_hash = hash } }`; this is not a local-only deletion and never falls back to account scope. The result's `pts` and `pts_count` describe the corresponding update stream, not how many messages were deleted. No cursor is committed automatically.
+
+#### Reactions, pins and chat actions
+
+Bots and users can react, pin and send transient chat actions. Use a connected session,
+an account-local peer and a positive message ID. Each call issues at most one RPC.
+After a timeout or callback failure, reconcile the outcome before repeating a write.
+
+```zig
+try session.sendReaction(.{
+    .peer = peer,
+    .message_id = message_id,
+    .reactions = &.{.{ .emoji = "👍" }},
+}, until);
+try session.pinMessage(.{
+    .peer = peer,
+    .message_id = message_id,
+    .silent = true,
+}, until);
+```
+
+- `sendReaction` replaces the complete ordinary selection in oldest-to-newest order.
+  Use `.{ .custom = document_id }` for a custom emoji or `.reactions = &.{}` to clear.
+  The SDK accepts up to 11 unique entries. Chat and account limits may be lower.
+  Paid reactions require a separate method.
+- `pinMessage` supports `.local_only = true` for a user in a private dialog with another
+  user. `unpinMessage(peer, message_id, until)` targets one pin.
+- `sendChatAction(.{ .peer = peer, .action = .typing }, until)` returns Telegram's
+  boolean result. Use `.cancel` to stop or `.{ .upload_photo = 50 }` for progress in
+  percent (0–100). An optional `top_msg_id` selects a thread. Refresh explicitly.
+
+Register `on_reaction(context, event)` in the session handlers to receive borrowed
+`zmtproto_mox.events.Reaction` values. For `.snapshot`, inspect
+`try event.snapshot.reactions.value()`. Bot events carry either `.actor` with old
+and new selections or `.counts` with aggregate totals. Snapshots can repeat.
+Apply the latest totals rather than adding them to a running count.
+
+Only user accounts can request fresh snapshots or list visible senders. Telegram
+restricts sender visibility in anonymous channels. `refreshReactions` delivers updates
+through the handlers and may return fewer snapshots than the 1–100 IDs requested.
+
+```zig
+try session.refreshReactions(peer, &.{message_id}, until);
+var request: zmtproto_mox.reactions.List = .{
+    .peer = peer,
+    .message_id = message_id,
+    .limit = 50,
+};
+for (0..10) |_| {
+    const page = try session.getMessageReactions(request, output, until);
+    var entries = page.reactions.iterator();
+    while (try entries.next()) |entry| try consumeReaction(entry);
+    request = page.next orelse break;
+}
+```
+
+Each page accepts a limit of 1–100. Consume its entries, chats and users before
+reusing `output`. Pass `page.next` directly to reuse the same buffer. Its opaque
+offset borrows the page. Keep an optional emoji filter separate from `output`
+and alive for every page. The example caps the scan at ten pages.
 
 #### Profile, username and conversation reads
 

@@ -180,6 +180,11 @@ fn checkPage(page: sync.Difference.Page, id: i64) !void {
             .channel_too_long => return error.ChannelDifferenceTooLong,
             .new_message, .edit_message => return error.UnexpectedChannel,
             .channel => |v| if (v.channel_id != id) return error.UnexpectedChannel,
+            // Reaction updates do not carry channel pts, so the cursor check
+            // below cannot establish which channel the message belongs to.
+            inline .message_reactions, .bot_message_reaction, .bot_message_reactions => |v| {
+                if (v.peer != .channel or v.peer.channel != id) return error.UnexpectedChannel;
+            },
             else => {},
         }
         const cursor = try item.cursor();
@@ -294,6 +299,21 @@ test "unmet targets, stalled pages, foreign messages and regression preserve cha
     try w.writeInt(i32, 42);
     try w.writeInt(u32, tags.peerChannel);
     try w.writeInt(i64, 78);
+    for (0..3) |_| try w.writeVectorHeader(0);
+    try std.testing.expectError(error.UnexpectedChannel, receiver.difference(try w.written()));
+    w = .{ .output = &bytes };
+    try w.writeInt(u32, tags.@"updates.channelDifference");
+    try w.writeInt(u32, 1);
+    try w.writeInt(i32, 23);
+    try w.writeVectorHeader(0);
+    try w.writeVectorHeader(1);
+    try w.writeInt(u32, tags.updateMessageReactions);
+    try w.writeInt(u32, 0);
+    try w.writeInt(u32, tags.peerChannel);
+    try w.writeInt(i64, 78);
+    try w.writeInt(i32, 42);
+    try w.writeInt(u32, tags.messageReactions);
+    try w.writeInt(u32, 0);
     for (0..3) |_| try w.writeVectorHeader(0);
     try std.testing.expectError(error.UnexpectedChannel, receiver.difference(try w.written()));
     try std.testing.expect(failed and entry.pts == 20);

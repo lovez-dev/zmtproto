@@ -16,6 +16,8 @@ pub const peers = @import("client/peers.zig");
 pub const dialogs = @import("client/dialogs.zig");
 pub const history = @import("client/history.zig");
 pub const lookup = @import("client/lookup.zig");
+pub const reactions = @import("client/reactions.zig");
+pub const activity = @import("client/activity.zig");
 pub const edit = @import("client/edit.zig");
 pub const forward = @import("client/forward.zig");
 pub const delete = @import("client/delete.zig");
@@ -47,6 +49,8 @@ test {
     _ = dialogs;
     _ = history;
     _ = lookup;
+    _ = reactions;
+    _ = activity;
     _ = edit;
     _ = forward;
     _ = delete;
