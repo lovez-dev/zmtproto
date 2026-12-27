@@ -905,6 +905,14 @@ test "loopback notification failure propagates without ACK and retires synchrono
     try expectNoClientBytes(&fixture);
 }
 
+fn waitForDeadline(client: *Client, deadline: u64) !void {
+    while (true) {
+        const now = client.now();
+        if (now >= deadline) return;
+        try std.testing.io.sleep(.fromNanoseconds(deadline - now), .awake);
+    }
+}
+
 test "an update callback crossing the heartbeat wakeup still sends its ACK" {
     const Delay = struct {
         wake_at: u64,
@@ -913,11 +921,7 @@ test "an update callback crossing the heartbeat wakeup still sends its ACK" {
         fn handle(raw: ?*anyopaque, value: zmt.api.updates.Updates) !void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             try std.testing.expect(value == .too_long);
-            while (true) {
-                const now = self.client.now();
-                if (now >= self.wake_at) break;
-                try std.testing.io.sleep(.fromNanoseconds(self.wake_at - now), .awake);
-            }
+            try waitForDeadline(self.client, self.wake_at);
         }
     };
     var fixture: Fixture = undefined;
@@ -1115,6 +1119,7 @@ const RunMode = enum {
     cancel,
     eof,
     reject_page,
+    final_frame,
 };
 const stress_count = 256;
 const RestoredServer = struct {
@@ -1162,9 +1167,10 @@ const RestoredServer = struct {
             .reject_channel => 3,
             .stress => stress_count + 1,
             .stale_salt, .repeated_salt => 1,
-            .cancel, .eof, .reject_page => 2,
+            .cancel, .eof, .reject_page, .final_frame => 2,
         };
         var expected_ack: ?u64 = null;
+        var push_ack: ?u64 = null;
         var stale = self.mode == .stale_salt or self.mode == .repeated_salt;
         var index: usize = 0;
         while (index < steps or expected_ack != null) {
@@ -1189,7 +1195,8 @@ const RestoredServer = struct {
                 const ack = try zmt.mtproto.service.decode(request.body, .{});
                 try std.testing.expect(ack == .msgs_ack and ack.msgs_ack.count() == 1);
                 try std.testing.expectEqual(message_id, ack.msgs_ack.at(0));
-                expected_ack = null;
+                expected_ack = push_ack;
+                push_ack = null;
                 continue;
             }
             // Content-related replies can produce a standalone transport ACK.
@@ -1239,7 +1246,9 @@ const RestoredServer = struct {
                 const query = try zmt.api.full.UpdatesGetDifference.decode(request.body, .{});
                 try std.testing.expectEqual(10, query.pts);
                 try recoveryPage(&writer, 3);
-            } else if (self.mode == .stress or self.mode == .cancel or self.mode == .eof) {
+            } else if (self.mode == .stress or self.mode == .cancel or
+                self.mode == .eof or self.mode == .final_frame)
+            {
                 _ = try zmt.api.messages.GetState.decode(request.body, .{});
                 if (self.mode == .cancel) {
                     self.stop.store(true, .release);
@@ -1313,7 +1322,8 @@ const RestoredServer = struct {
             } }, &body, .{});
             const id = restored_session.?;
             try sendReply(&loop, peer, deadline, id, now.unix_seconds, reply_index, rpc);
-            if (self.mode == .stress or (self.mode != .business and self.mode != .recovery and index == 0))
+            if (self.mode == .stress or self.mode == .final_frame or
+                (self.mode != .business and self.mode != .recovery and index == 0))
                 expected_ack = (@as(u64, now.unix_seconds) << 32) | (1 + 4 * reply_index);
             reply_index += 1;
             if (self.mode == .channel and index == 3) {
@@ -1345,15 +1355,22 @@ const RestoredServer = struct {
                 }
             }
             index += 1;
-            if (index == steps and self.scenario != .migration and self.mode == .business) {
+            if (index == steps and self.scenario != .migration and
+                (self.mode == .business or self.mode == .final_frame))
+            {
+                const pts: i32 = if (self.mode == .final_frame) 2 else 19;
                 writer.position = 0;
                 try writer.writeInt(u32, 0x313bc7f8); // updateShortMessage
                 try writer.writeInt(u32, 0);
                 try writer.writeInt(i32, 52);
                 try writer.writeInt(i64, 201);
                 try writer.writeString("received");
-                for ([_]i32{ 19, 1, 1006 }) |v| try writer.writeInt(i32, v);
-                try sendReply(&loop, peer, deadline, restored_session.?, now.unix_seconds, index, try writer.written());
+                for ([_]i32{ pts, 1, 1006 }) |v| try writer.writeInt(i32, v);
+                const push = try writer.written();
+                try sendReply(&loop, peer, deadline, id, now.unix_seconds, reply_index, push);
+                // The baseline and the live push must be acknowledged separately, in order.
+                if (self.mode == .final_frame)
+                    push_ack = (@as(u64, now.unix_seconds) << 32) | (1 + 4 * reply_index);
             }
         }
         // Drain any final ACKs until the client closes the connection.
@@ -1690,6 +1707,42 @@ test "follow restores account identity and repairs gaps without duplicate global
     try runSession(true, .recovery);
 }
 
+test "follow acknowledges a live frame after its text callback crosses the listening deadline" {
+    try runSession(false, .final_frame);
+}
+
+fn exerciseFinalFrame(session: *TestSession, metadata: zmt.api.connection.Init) !void {
+    const Delay = struct {
+        client: *Client,
+        until: u64,
+        seen: bool = false,
+
+        fn text(raw: ?*anyopaque, value: integration.events.Text) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try std.testing.expect(!self.seen and self.client.now() < self.until);
+            try std.testing.expectEqual(52, value.id);
+            try waitForDeadline(self.client, self.until);
+            // The slow handler still owns the frame when the receive window closes.
+            try std.testing.expectEqual(1, self.client.rpc.?.session.ackIds().len);
+            self.seen = true;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const previous = session.handlers;
+    defer session.handlers = previous;
+    var delay: Delay = .{ .client = &session.client, .until = session.now() + std.time.ns_per_s };
+    session.handlers = .{ .context = &delay, .on_text = Delay.text };
+    const current = try session.follow(.{ .dir = tmp.dir, .user_init = metadata }, delay.until);
+    try std.testing.expect(delay.seen and session.now() >= delay.until);
+    try std.testing.expect(!session.client.broken);
+    try std.testing.expectEqual(0, session.client.rpc.?.session.ackIds().len);
+    try std.testing.expectEqual(2, current.pts);
+    const store: integration.cursor_store.Store = .{ .io = std.testing.io, .dir = tmp.dir };
+    const saved = try store.load(.{ .api_id = 123, .account_id = 200, .bot = false });
+    try std.testing.expectEqualDeep(current, saved.?);
+}
+
 test "follow recovers a channel gap from saved pts without duplicate texts or global pts changes" {
     try runSession(false, .channel);
     try runSession(true, .channel);
@@ -1999,6 +2052,8 @@ fn runSession(bot: bool, mode: RunMode) !void {
     if (mode != .business) {
         if (mode == .recovery) {
             try exerciseFollow(&session, bot, metadata, deadline);
+        } else if (mode == .final_frame) {
+            try exerciseFinalFrame(&session, metadata);
         } else if (mode == .channel or mode == .reject_channel) {
             try exerciseChannels(&session, metadata, mode == .reject_channel, deadline);
         } else {
