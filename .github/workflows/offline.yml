@@ -91,10 +91,10 @@ jobs:
       - name: Run socket-free probe tests
         timeout-minutes: 10
         run: zig build test-auth-probe-offline -Dwith-mox=true -Dwith-auth-probe=true -Doptimize=safe -j1
-      - name: Compile the read-only user example and check offline startup
+      - name: Compile the user example and session probe and check offline startup
         timeout-minutes: 10
         run: |
-          zig build build-user-follow -Dwith-mox=true -Doptimize=safe -j1
+          zig build build-user-follow build-session-probe -Dwith-mox=true -Dwith-auth-probe=true -Doptimize=safe -j1
           ./zig-out/bin/user-follow --help
       - name: Compile Bot and opt-in probe examples
         timeout-minutes: 10
