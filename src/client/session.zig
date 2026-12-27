@@ -4,6 +4,9 @@ const std = @import("std");
 const zmt = @import("zmtproto");
 const driver = @import("mox.zig");
 const events = @import("events.zig");
+const bot = @import("bot.zig");
+const rich = @import("rich_text.zig");
+const polls = @import("polls.zig");
 const peers = @import("peers.zig");
 const dialogs = @import("dialogs.zig");
 const filters = @import("filters.zig");
@@ -330,6 +333,43 @@ pub fn SessionWithClient(comptime Client: type) type {
         fn requireUser(self: *const Self) !i64 {
             const account = try self.ready();
             return if (account == .user) account.user else error.UserAccountRequired;
+        }
+
+        fn requireBot(self: *const Self) !void {
+            if (try self.ready() != .bot) return error.BotAccountRequired;
+        }
+
+        /// Answer after the callback returns, using its copied query ID.
+        pub fn answerCallback(self: *Self, answer: bot.AnswerCallback, until: u64) !bool {
+            try self.requireBot();
+            return self.boolResult(try answer.request(), until);
+        }
+
+        pub fn answerInline(self: *Self, answer: bot.AnswerInline, until: u64) !bool {
+            try self.requireBot();
+            return self.boolResult(answer, until);
+        }
+
+        pub fn setBotCommands(self: *Self, menu: bot.SetCommands, until: u64) !bool {
+            try self.requireBot();
+            return self.boolResult(try menu.request(), until);
+        }
+
+        /// The returned commands and their strings borrow output.
+        pub fn getBotCommands(
+            self: *Self,
+            menu: bot.GetCommands,
+            output: []u8,
+            until: u64,
+        ) !full.Vector(full.BotCommand) {
+            try self.requireBot();
+            const body = try self.callResult(try menu.request(), output, until);
+            return full.Vector(full.BotCommand).decode(body, .{ .max_vector_items = 100 });
+        }
+
+        pub fn resetBotCommands(self: *Self, menu: bot.ResetCommands, until: u64) !bool {
+            try self.requireBot();
+            return self.boolResult(try menu.request(), until);
         }
 
         /// Uncached address book. Results and their iterators borrow output.
@@ -797,6 +837,112 @@ pub fn SessionWithClient(comptime Client: type) type {
             return confirmedId(value, message.random_id);
         }
 
+        /// Send formatted text or a reply. Only bots can attach an inline keyboard.
+        pub fn sendRichText(self: *Self, message: rich.Send, until: u64) !i32 {
+            const account = try self.ready();
+            if (message.keyboard.len != 0 and account != .bot) return error.BotAccountRequired;
+            var storage: rich.Storage = .{};
+            const value = try self.updateResult(try message.query(&storage), until);
+            return confirmedId(value, message.random_id);
+        }
+
+        /// Schedule against server Unix seconds. The returned ID belongs to
+        /// the scheduled queue and can change when Telegram publishes the message.
+        pub fn scheduleText(self: *Self, message: rich.Send, date: i32, until: u64) !i32 {
+            _ = try self.requireUser();
+            if (message.keyboard.len != 0) return error.BotAccountRequired;
+            var storage: rich.Storage = .{};
+            var query = try message.query(&storage);
+            try rich.validateSchedule(date, try self.serverSeconds());
+            query.flags |= 1 << 10;
+            query.schedule_date = date;
+            return confirmedId(try self.updateResult(query, until), message.random_id);
+        }
+
+        /// The queue is ordered by publication date, not by descending ID.
+        pub fn getScheduledHistory(
+            self: *Self,
+            peer: InputPeer,
+            output: []u8,
+            until: u64,
+        ) !history.Result {
+            const own_id = try self.requireUser();
+            try peers.validate(peer);
+            const query: full.MessagesGetScheduledHistory = .{ .peer = peer.toTl(), .hash = 0 };
+            const body = try self.callResult(query, output, until);
+            return history.scheduled(body, peer, own_id);
+        }
+
+        pub fn sendScheduledMessages(
+            self: *Self,
+            peer: InputPeer,
+            ids: []const i32,
+            until: u64,
+        ) !void {
+            _ = try self.requireUser();
+            const query: full.MessagesSendScheduledMessages = .{
+                .peer = peer.toTl(),
+                .id = try scheduledIds(peer, ids),
+            };
+            _ = try self.updateResult(query, until);
+        }
+
+        pub fn deleteScheduledMessages(
+            self: *Self,
+            peer: InputPeer,
+            ids: []const i32,
+            until: u64,
+        ) !void {
+            _ = try self.requireUser();
+            const query: full.MessagesDeleteScheduledMessages = .{
+                .peer = peer.toTl(),
+                .id = try scheduledIds(peer, ids),
+            };
+            _ = try self.updateResult(query, until);
+        }
+
+        fn scheduledIds(peer: InputPeer, ids: []const i32) !full.Vector(i32) {
+            try peers.validate(peer);
+            try (lookup.Request{ .ids = ids }).validate();
+            return full.Vector(i32).fromSlice(ids, .{});
+        }
+
+        pub fn sendPoll(self: *Self, request: polls.Send, until: u64) !i32 {
+            _ = try self.ready();
+            return confirmedId(try self.updateResult(request, until), request.random_id);
+        }
+
+        /// Pass the server's opaque option bytes. An empty list withdraws a vote.
+        pub fn sendVote(self: *Self, vote: zmt.interactions.Vote, until: u64) !void {
+            _ = try self.requireUser();
+            try peers.validate(vote.peer);
+            if (vote.options.len > 12) return error.LengthLimit;
+            for (vote.options, 0..) |option, i| {
+                for (vote.options[0..i]) |prior| {
+                    if (std.mem.eql(u8, option, prior)) return error.DuplicatePollOption;
+                }
+            }
+            _ = try self.updateResult(vote, until);
+        }
+
+        /// Results arrive through on_poll and on_updates.
+        pub fn refreshPoll(
+            self: *Self,
+            query: zmt.interactions.GetPollResults,
+            until: u64,
+        ) !void {
+            _ = try self.requireUser();
+            try peers.validate(query.peer);
+            _ = try self.updateResult(query, until);
+        }
+
+        pub fn closePoll(self: *Self, query: zmt.interactions.ClosePoll, until: u64) !void {
+            _ = try self.ready();
+            try peers.validate(query.peer);
+            if (query.poll.id == 0 or query.poll.closed) return error.InvalidPoll;
+            _ = try self.updateResult(query, until);
+        }
+
         /// Replace the account's ordinary reactions. An empty selection clears them.
         /// RPC updates reach the handlers before ACK. Never replay an uncertain write.
         pub fn sendReaction(self: *Self, request: reactions.Send, until: u64) !void {
@@ -865,7 +1011,10 @@ pub fn SessionWithClient(comptime Client: type) type {
         /// Confirm the edit by dialog and message ID, not just RPC success.
         pub fn editMessage(self: *Self, request: edit.Request, until: u64) !i32 {
             const account = try self.ready();
-            const value = try self.updateResult(try request.query(), until);
+            if (request.keyboard != null and account != .bot) return error.BotAccountRequired;
+            var storage: rich.Storage = .{};
+            const query = try request.withMarkup(&storage);
+            const value = try self.updateResult(query, until);
             return request.confirm(value, account.id());
         }
 

@@ -13,6 +13,7 @@ pub const Text = struct {
     sender: ?updates.Peer,
     date: i32,
     text: []const u8,
+    entities: ?full.Vector(full.MessageEntity) = null,
     outgoing: bool,
     edited: bool,
 
@@ -40,6 +41,7 @@ pub const Text = struct {
             .sender = value.from_id orelse if (incoming_private) value.peer_id else null,
             .date = value.date,
             .text = value.message,
+            .entities = value.entities,
             .outgoing = value.out,
             .edited = edited,
         };
@@ -174,6 +176,26 @@ pub const Draft = struct {
     }
 };
 
+/// Data is opaque and untrusted. Copy any bytes needed after dispatch.
+pub const Callback = struct {
+    query_id: i64,
+    user_id: i64,
+    chat_instance: i64,
+    data: ?[]const u8,
+    game_short_name: ?[]const u8,
+    target: union(enum) {
+        message: struct { peer: updates.Peer, id: i32 },
+        inline_message: full.InputBotInlineMessageID,
+    },
+};
+
+pub const InlineQuery = @FieldType(full.Update, "updateBotInlineQuery");
+
+pub const Poll = union(enum) {
+    results: @FieldType(updates.Update, "message_poll"),
+    vote: @FieldType(updates.Update, "message_poll_vote"),
+};
+
 pub const Handlers = struct {
     context: ?*anyopaque = null,
     on_updates: ?*const fn (?*anyopaque, updates.Updates) anyerror!void = null,
@@ -189,10 +211,14 @@ pub const Handlers = struct {
     on_read: ?*const fn (?*anyopaque, Read) anyerror!void = null,
     /// Draft snapshots can repeat across pushes, recovery and getAllDrafts.
     on_draft: ?*const fn (?*anyopaque, Draft) anyerror!void = null,
+    on_callback: ?*const fn (?*anyopaque, Callback) anyerror!void = null,
+    on_inline_query: ?*const fn (?*anyopaque, InlineQuery) anyerror!void = null,
+    on_poll: ?*const fn (?*anyopaque, Poll) anyerror!void = null,
 
     fn hasTypedHandlers(self: Handlers) bool {
         return self.on_text != null or self.on_reaction != null or
-            self.on_read != null or self.on_draft != null;
+            self.on_read != null or self.on_draft != null or self.on_poll != null or
+            self.on_callback != null or self.on_inline_query != null;
     }
 
     /// Deliver the original envelope once, then typed events in wire order. The first
@@ -236,6 +262,7 @@ pub const Handlers = struct {
                     .sender = if (chat or !short.out) user else null,
                     .date = short.date,
                     .text = short.message,
+                    .entities = short.entities,
                     .outgoing = short.out,
                     .edited = false,
                 });
@@ -274,6 +301,42 @@ pub const Handlers = struct {
     }
 
     fn emitUpdate(self: Handlers, item: *const updates.Update, watched: []const i64) !void {
+        if (self.on_poll) |callback| switch (item.*) {
+            .message_poll => |v| return callback(self.context, .{ .results = v }),
+            .message_poll_vote => |v| return callback(self.context, .{ .vote = v }),
+            else => {},
+        };
+        if (item.* == .other and (self.on_callback != null or self.on_inline_query != null)) {
+            var reader: @import("zmtproto").tl.Reader = .{ .input = item.other.bytes };
+            switch (try reader.readInt(u32)) {
+                ids.updateBotInlineQuery => if (self.on_inline_query) |callback| {
+                    return callback(self.context, (try item.other.value()).updateBotInlineQuery);
+                },
+                ids.updateBotCallbackQuery, ids.updateInlineBotCallbackQuery => {
+                    const callback = self.on_callback orelse return;
+                    switch (try item.other.value()) {
+                        inline .updateBotCallbackQuery, .updateInlineBotCallbackQuery => |v, tag| {
+                            return callback(self.context, .{
+                                .query_id = v.query_id,
+                                .user_id = v.user_id,
+                                .chat_instance = v.chat_instance,
+                                .data = v.data,
+                                .game_short_name = v.game_short_name,
+                                .target = if (tag == .updateBotCallbackQuery)
+                                    .{ .message = .{
+                                        .peer = updates.Peer.fromTl(v.peer),
+                                        .id = v.msg_id,
+                                    } }
+                                else
+                                    .{ .inline_message = v.msg_id },
+                            });
+                        },
+                        else => unreachable,
+                    }
+                },
+                else => {},
+            }
+        }
         if (self.on_read) |callback| {
             if (try Read.fromUpdate(item)) |event| return callback(self.context, event);
         }
@@ -534,6 +597,65 @@ fn updateBatch(storage: []u8, items: []const full.Update) !updates.Updates {
     try writer.writeInt(i32, 1000);
     try writer.writeInt(i32, 2);
     return updates.Updates.decode(try writer.written(), .{});
+}
+
+test "inline callback failure stops delivery before a later poll vote" {
+    const Log = struct {
+        fail: bool,
+        calls: usize = 0,
+
+        fn button(raw: ?*anyopaque, event: Callback) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try std.testing.expectEqual(0, self.calls);
+            try std.testing.expectEqual(-5, event.query_id);
+            try std.testing.expectEqual(87, event.target.inline_message.inputBotInlineMessageID.id);
+            try std.testing.expectEqualStrings("game", event.game_short_name.?);
+            try std.testing.expect(event.data == null);
+            self.calls += 1;
+            if (self.fail) return error.CallbackRejected;
+        }
+
+        fn vote(raw: ?*anyopaque, event: Poll) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try std.testing.expectEqual(1, self.calls);
+            try std.testing.expectEqual(40, event.vote.poll_id);
+            try std.testing.expectEqual(10, event.vote.qts);
+            self.calls += 1;
+        }
+    };
+    var log: Log = .{ .fail = true };
+    const handlers: Handlers = .{
+        .context = &log,
+        .on_callback = Log.button,
+        .on_poll = Log.vote,
+    };
+    var storage: [512]u8 = undefined;
+    const batch = try updateBatch(&storage, &.{
+        .{ .updateInlineBotCallbackQuery = .{
+            .flags = 2,
+            .user_id = 9,
+            .query_id = -5,
+            .chat_instance = 100,
+            .msg_id = .{ .inputBotInlineMessageID = .{
+                .dc_id = 2,
+                .id = 87,
+                .access_hash = 17,
+            } },
+            .game_short_name = "game",
+        } },
+        .{ .updateMessagePollVote = .{
+            .poll_id = 40,
+            .peer = .{ .peerUser = .{ .user_id = 9 } },
+            .options = try full.Vector([]const u8).fromSlice(&.{"a"}, .{}),
+            .positions = try full.Vector(i32).fromSlice(&.{0}, .{}),
+            .qts = 10,
+        } },
+    });
+    try std.testing.expectError(error.CallbackRejected, handlers.dispatch(batch));
+    try std.testing.expectEqual(1, log.calls);
+    log = .{ .fail = false };
+    try handlers.dispatch(batch);
+    try std.testing.expectEqual(2, log.calls);
 }
 
 test "draft-only listeners receive topic and saved-peer snapshots and clears in order" {

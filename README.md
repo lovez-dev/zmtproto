@@ -196,7 +196,7 @@ _ = try session.poll(session.now() + std.time.ns_per_s);
 
 For an existing user, replace `connectBot` with `connectUser(dc, start, until)` and pass the returned `.code` or `.password` challenge to the UI. Submit input through `signIn(code, until)` or `checkPassword(password, until)` until `.authorized`. A failed attempt is retryable only while `session.login.state` still holds that challenge. `identity()` reports a verified `.bot` or `.user`. Clear copies from `botSnapshot()` or `userSnapshot()` after protected storage. `restoreBot` and `restoreUser` verify the expected account on a fresh connection. `close()` disconnects without logging out; a successful close permits reuse. `logOutUser` revokes user authorization; remove the stored snapshot only on confirmed success, then close even on failure.
 
-`startUpdates` obtains a baseline. Drive `poll` and `heartbeat()` from the owner. Each `poll` processes one frame and returns the number of update envelopes, zero for a service frame, or null on idle timeout. An RPC can also deliver events. For each envelope, `on_updates` runs first, then `on_text`, `on_reaction` and `on_read` run in wire order. `on_text` covers new and edited plain text. Check `outgoing` before responding. Copy borrowed data before returning and queue follow-up work outside the callback. A callback failure stops the batch before ACK and requires closing the connection. When polling manually, handle deduplication, cursor persistence and gap recovery, including notifications received before identity verification.
+`startUpdates` obtains a baseline. Drive `poll` and `heartbeat()` from the owner. Each `poll` processes one frame and returns the number of update envelopes, zero for a service frame, or null on idle timeout. An RPC can also deliver events. For each envelope, `on_updates` runs first, then typed callbacks run in wire order. `on_text` covers new and edited text and exposes optional formatting entities. Check `outgoing` before responding. Copy borrowed data before returning and queue follow-up work outside the callback. A callback failure stops the batch before ACK and requires closing the connection. When polling manually, handle deduplication, cursor persistence and gap recovery, including notifications received before identity verification.
 
 `sendText` requires one nonzero random ID per logical send. Persist the intent before sending if restart recovery matters. An uncorrelated result, timeout or callback failure can leave delivery uncertain; the session never retries a send. Use `session.client.retry_after_seconds` and `session.client.migration` for server-directed waits and redirects.
 
@@ -265,6 +265,92 @@ try recordEdit(edited_id);
 - `replyText` replies within the destination dialog. `editMessage` replaces nonempty text or a media caption and requires a unique edit update matching the dialog and message ID. Neither method schedules messages or edits inline results.
 - `forwardMessages(.{ .from_peer = source, .to_peer = destination, .ids = ids, .random_ids = random_ids }, until)` accepts 1–100 distinct positive message IDs, each paired with a distinct nonzero random ID. `receipt.ids()` borrows the receipt, not the network buffer, and follows input order. Missing or conflicting mappings never return partial success; Telegram may still have forwarded some messages.
 - `deleteMessages` requires 1–100 distinct positive IDs and an explicit `.scope`. **Account deletion has no peer filter**: `.{ .account = .{} }` uses account-wide non-channel IDs. It leaves `revoke` off unless explicitly requested. For a channel or supergroup use `.{ .channel = .{ .id = channel_id, .access_hash = hash } }`; this is not a local-only deletion and never falls back to account scope. The result's `pts` and `pts_count` describe the corresponding update stream, not how many messages were deleted. No cursor is committed automatically.
+
+#### Formatted text and inline keyboards
+
+Both account types can send formatted text. This Bot example attaches a button.
+Omit `keyboard` for a user account. Set `reply_to_id` for a reply in the same chat.
+
+```zig
+const source = "**Order ready** — [Details](https://example.org/orders)";
+var rendered: [source.len]u8 = undefined;
+var spans: [2]zmtproto.api.full.MessageEntity = undefined;
+const text = try zmtproto_mox.formatting.parse(.markdown, source, &rendered, &spans);
+const message_id = try session.sendRichText(.{
+    .peer = destination,
+    .random_id = try zmtproto_mox.newRandomId(io),
+    .message = text.message,
+    .entities = text.entities,
+    .keyboard = &.{&.{
+        .{ .text = "View order", .action = .{ .callback = "view" } },
+    }},
+}, session.now() + timeout_ns);
+try recordMessage(message_id);
+```
+
+`formatting.parse` supports a strict subset of Markdown and lowercase HTML.
+Use bold, italic, strikethrough, inline code and links without nesting.
+The parser rejects malformed spans and unsupported HTML tags. Input, output and entity
+buffers must be disjoint. The text and decoded links borrow the output buffer, and the
+entity list borrows the span buffer. Keep both intact until the call returns.
+For direct entities, count offsets and lengths in UTF-16 units. A supplementary character
+such as 😀 occupies two units. The SDK checks ranges and accepts up to 100 entities.
+
+Bot keyboards support `.callback` (1–64 opaque bytes), `.url`, `.copy` and
+`.switch_inline`. Use at most eight buttons per row and 100 in total.
+`editMessage` accepts `entities` and an optional `keyboard`. An explicit empty
+`keyboard = &.{}` encodes an empty inline keyboard to remove the buttons.
+
+#### Bot queries and command menus
+
+Register handlers in `Session.init`. A handler can run while another RPC owns the
+connection. Copy required fields into an application queue and drain it promptly after
+`poll` or the RPC returns. Reentering the same session raises `NotificationReentry`.
+For interactive bots use short polling windows so answers reach Telegram in time.
+
+| Handler or method | Contract |
+| --- | --- |
+| `on_callback` | Receives a normal message target or an inline message ID. Verify the caller, target and untrusted payload before acting. A game can supply a name instead of data. |
+| `answerCallback` | Pass the copied `query_id`. Omit message and URL for a silent acknowledgement, or include a message and optional `alert`. |
+| `on_inline_query` | Receives the query, sender, offset and optional location and peer type. Enable inline mode for the Bot first. |
+| `answerInline` | Send 0–50 text articles with unique IDs and an optional next offset. Results are personal by default. |
+| `setBotCommands` | Replace the default-scope menu with 1–100 commands. Supply names without a slash and use an empty language code or two lowercase letters. |
+| `getBotCommands` | Pass menu options, output buffer and deadline. The vector and descriptions borrow the output buffer. |
+| `resetBotCommands` | Remove the default-scope menu for the selected language. |
+
+The five Bot methods reject user sessions locally. Check the returned booleans, including
+`false`. The [encrypted loopback example](src/client/rich_fixture.zig) shows how to
+answer both kinds of queries after the handler returns.
+
+#### Polls and scheduled text
+
+```zig
+const poll_id = try session.sendPoll(.{
+    .peer = destination,
+    .random_id = try zmtproto_mox.newRandomId(io),
+    .question = "Which day works?",
+    .answers = &.{ "Tuesday", "Thursday" },
+    .multiple_choice = true,
+}, session.now() + timeout_ns);
+try recordMessage(poll_id);
+```
+
+`sendPoll` returns the **message ID**. Use 2–12 text answers. Nonempty zero-based
+`correct_answers` select quiz mode and permit a text `solution`. Polls are anonymous
+unless `public_voters` is set. Telegram enforces chat and account permissions.
+To close a poll, pass the original server poll, peer and message ID to `closePoll`.
+User accounts can call `sendVote` with opaque option bytes from that poll or an empty
+list to withdraw. Use `refreshPoll` with the peer, message ID and poll hash to request
+updated results. `on_poll` receives result updates and visible votes.
+
+User accounts can call `scheduleText(request, unix_seconds, until)` with a
+`rich_text.Send` and no keyboard. The SDK requires at least 15 seconds of lead
+time against its server clock estimate. Allow extra time for network delays because
+Telegram may immediately deliver near-term schedules. The returned scheduled ID
+can change at publication. `getScheduledHistory(peer, output, until)` reads the queue
+in server order and borrows output. Pass 1–100 distinct scheduled IDs to
+`sendScheduledMessages(peer, ids, until)` for immediate publication or to
+`deleteScheduledMessages(peer, ids, until)` for cancellation.
 
 #### Reactions, pins and chat actions
 
@@ -578,7 +664,18 @@ try recordMessage(sent_id);
 
 Use `sendDocument` with `.kind = .{ .document = .{ .mime_type = "application/pdf" } }`. For an album, pass 2–10 `zmtproto_mox.media.Item` values to `session.sendAlbum(options, items, until)`. Each item uses a separate upload checkpoint. The returned receipt owns the confirmed message IDs in input order. Telegram still enforces file formats, grouping rules and account permissions.
 
-Resume with the original directory, sources, captions and destination. Completed journal entries return their saved result without sending or dispatching events again. A missing confirmation does not mean rejection: reconcile uncertain sends externally instead of starting a new operation. Transfer state can include private message data and is not an encrypted login store.
+`sendVoice` takes a prepared Ogg Opus file with `.kind = .{ .voice = .{ .duration = 7 } }`.
+Duration is in whole seconds. An optional `waveform` holds up to 63 bytes of packed
+five-bit samples. Voice notes must be sent individually. For MP4 use `sendVideo` with
+`.kind = .{ .video = .{ .duration = 2.75, .width = 640, .height = 360 } }`.
+Video supports albums and optional `supports_streaming`, `no_sound` and `spoiler` flags.
+Prepare the file and metadata yourself. The SDK does no transcoding or stream inspection.
+
+Resume with the original directory, sources, captions, playback metadata and destination.
+Changing voice or video metadata can cause `ResumeMismatch`. Completed journal entries
+return their saved result without sending or dispatching events again. Reconcile uncertain
+sends externally before starting a new operation. Keep transfer state private because
+it can contain message data.
 
 For an ordinary downloadable history message, keep the history buffer intact and choose your own local basename. Use a separate destination directory; never derive a path from untrusted metadata.
 

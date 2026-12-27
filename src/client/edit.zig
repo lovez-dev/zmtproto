@@ -3,22 +3,45 @@ const std = @import("std");
 const zmt = @import("zmtproto");
 const api = zmt.api;
 const peers = @import("peers.zig");
+const rich = @import("rich_text.zig");
 
 pub const Request = struct {
     peer: api.messages.InputPeer,
     id: i32,
     message: []const u8,
     no_webpage: bool = false,
+    entities: []const api.full.MessageEntity = &.{},
+    /// An explicit empty keyboard removes the buttons.
+    keyboard: ?rich.Keyboard = null,
 
     /// The query borrows the replacement text until encoded. Media is left unchanged.
     pub fn query(self: Request) !api.full.MessagesEditMessage {
+        if (self.keyboard != null) return error.KeyboardStorageRequired;
+        return self.textQuery();
+    }
+
+    pub fn withMarkup(self: Request, storage: *rich.Storage) !api.full.MessagesEditMessage {
+        var result = try self.textQuery();
+        if (self.keyboard) |keyboard| {
+            result.flags |= 1 << 2;
+            result.reply_markup = try storage.markup(keyboard);
+        }
+        return result;
+    }
+
+    fn textQuery(self: Request) !api.full.MessagesEditMessage {
         if (self.id <= 0) return error.InvalidMessageId;
         try peers.validate(self.peer);
         try peers.validateText(self.message);
         const text_flag = 1 << 11;
         const no_webpage_flag: u32 = 1 << 1;
+        const entities = try rich.entitiesFor(self.message, self.entities);
+        var flags: u32 = text_flag;
+        if (self.no_webpage) flags |= no_webpage_flag;
+        if (entities != null) flags |= 1 << 3;
         return .{
-            .flags = text_flag | (if (self.no_webpage) no_webpage_flag else 0),
+            .flags = flags,
+            .entities = entities,
             .no_webpage = self.no_webpage,
             .peer = self.peer.toTl(),
             .id = self.id,
@@ -71,6 +94,26 @@ pub const Request = struct {
 
 const testing = std.testing;
 const ids = api.constructor_ids;
+
+test "rich edit keeps UTF-16 spans and distinguishes omitted and empty keyboards" {
+    var request: Request = .{
+        .peer = .self,
+        .id = 90,
+        .message = "😀go",
+        .entities = &.{.{ .messageEntityBold = .{ .offset = 2, .length = 2 } }},
+    };
+    try testing.expectEqual(0x808, (try request.query()).flags);
+    request.keyboard = &.{};
+    try testing.expectError(error.KeyboardStorageRequired, request.query());
+    var storage: rich.Storage = .{};
+    var output: [200]u8 = undefined;
+    var writer: zmt.tl.Writer = .{ .output = &output };
+    try (try request.withMarkup(&storage)).encode(&writer);
+    const query = try api.full.MessagesEditMessage.decode(try writer.written(), .{});
+    try testing.expectEqual(0x80c, query.flags);
+    try testing.expectEqual(0, query.reply_markup.?.replyInlineMarkup.rows.count);
+    try testing.expectEqual(1, query.entities.?.count);
+}
 
 test "edit query encodes only replacement text and optional preview suppression" {
     var request: Request = .{

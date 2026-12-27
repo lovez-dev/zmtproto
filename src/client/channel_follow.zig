@@ -189,6 +189,9 @@ fn checkPage(page: sync.Difference.Page, id: i64, previous_pts: i32) !void {
             .channel_too_long => return error.ChannelDifferenceTooLong,
             .new_message, .edit_message => return error.UnexpectedChannel,
             .channel => |v| if (v.channel_id != id) return error.UnexpectedChannel,
+            .message_poll => |v| if (v.peer) |peer| {
+                if (peer != .channel or peer.channel != id) return error.UnexpectedChannel;
+            },
             .other => if (try Draft.fromUpdate(&item)) |draft| {
                 if (draft.peer != .channel or draft.peer.channel != id)
                     return error.UnexpectedChannel;

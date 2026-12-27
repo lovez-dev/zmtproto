@@ -298,6 +298,28 @@ pub const Result = struct {
     }
 };
 
+/// The scheduled queue may contain out-of-order IDs and has no history cursor.
+pub fn scheduled(body: []const u8, peer: InputPeer, own_id: i64) !Result {
+    const page = try Result.decode(body, 100, peer == .channel);
+    const options: Options = .{ .peer = peer };
+    var ids: [100]i32 = undefined;
+    var it = page.messages.iterator();
+    var count: usize = 0;
+    while (try it.next()) |message| {
+        const id, const target = switch (message) {
+            inline else => |v| .{ v.id, @as(?full.Peer, v.peer_id) },
+        };
+        if (target) |p| {
+            if (!options.matches(p, own_id)) return error.UnexpectedHistoryPeer;
+        }
+        if (id <= 0 or std.mem.indexOfScalar(i32, ids[0..count], id) != null)
+            return error.UnexpectedHistoryMessage;
+        ids[count] = id;
+        count += 1;
+    }
+    return page;
+}
+
 pub const Page = PageFor(Options);
 pub const SearchPage = PageFor(Search);
 pub const RepliesPage = PageFor(Replies);
@@ -360,6 +382,17 @@ fn sample(
     }
     for (0..3) |_| try writer.writeVectorHeader(0);
     return writer.written();
+}
+
+test "scheduled queue accepts nonmonotonic IDs but rejects duplicates and other peers" {
+    var storage: [256]u8 = undefined;
+    const peer: full.Peer = .{ .peerUser = .{ .user_id = 9 } };
+    const tag = api.constructor_ids.@"messages.messages";
+    const valid = try sample(&storage, tag, &.{ 3, 7, 1 }, peer);
+    try std.testing.expectEqual(3, (try scheduled(valid, .self, 9)).messages.count);
+    try std.testing.expectError(error.UnexpectedHistoryPeer, scheduled(valid, .self, 10));
+    const duplicate = try sample(&storage, tag, &.{ 3, 7, 3 }, peer);
+    try std.testing.expectError(error.UnexpectedHistoryMessage, scheduled(duplicate, .self, 9));
 }
 
 test "history enforces request bounds and validates response size and exact totals" {

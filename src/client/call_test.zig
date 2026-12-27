@@ -10,6 +10,7 @@ const social = @import("social_fixture.zig");
 const interactions = @import("interaction_fixture.zig");
 const dialog_state = @import("dialog_state_fixture.zig");
 const organization = @import("organization_fixture.zig");
+const rich = @import("rich_fixture.zig");
 const Loop = mox.DefaultLoop;
 const Client = integration.ClientWithLimits(Loop, 4096, 8192);
 const auth_key: [256]u8 = @splat(0x5a);
@@ -1334,12 +1335,13 @@ const RestoredServer = struct {
         const dialog_index = social_index + social.count(self.scenario == .bot);
         const organization_index = dialog_index + dialog_state.count(self.scenario == .bot);
         const interaction_index = organization_index + organization.count(self.scenario == .bot);
+        const rich_index = interaction_index + interactions.count(self.scenario == .bot);
         // Recovery: verify, lose a difference request, re-verify, then return
         // sliced history, a gap, authoritative catch-up and a final live frame.
         const steps = if (self.scenario == .migration)
             2
         else switch (self.mode) {
-            .business => interaction_index + interactions.count(self.scenario == .bot),
+            .business => rich_index + rich.count(self.scenario == .bot),
             .recovery => 6,
             .channel => 5,
             .reject_channel => 3,
@@ -1540,12 +1542,14 @@ const RestoredServer = struct {
                     try dialog_state.answer(index - dialog_index, request.body, &writer);
                 } else if (index < interaction_index) {
                     try organization.answer(index - organization_index, request.body, &writer);
-                } else {
+                } else if (index < rich_index) {
                     const step = index - interaction_index;
                     if (try interactions.answer(step, request.body, &writer) == .withhold) {
                         index += 1;
                         continue;
                     }
+                } else {
+                    try rich.answer(index - rich_index, request.body, &writer, self.scenario == .bot);
                 }
             } else {
                 const query = try zmt.api.full.AuthExportAuthorization.decode(request.body, .{});
@@ -2430,6 +2434,8 @@ fn runScenario(bot: bool, mode: RunMode, fault: RecoveryFault) !void {
     try interactions.exercise(&session, bot, deadline);
     try std.testing.expectEqual(@as(usize, if (bot) 4 else 5), capture.batch_updates.?);
     try std.testing.expectEqual(@as(usize, if (bot) 2 else 3), capture.reactions);
+    try rich.exercise(&session, bot, deadline);
+    try std.testing.expectEqual(0, session.client.rpc.?.pendingCount());
     capture.batch_updates = null;
     try std.testing.expectEqual(@as(?usize, 1), try session.poll(deadline));
     try std.testing.expectEqual(@as(usize, 2), capture.texts);
