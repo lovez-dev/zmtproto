@@ -949,6 +949,115 @@ test "an update callback crossing the heartbeat wakeup still sends its ACK" {
     try std.testing.expectEqual(id, ack.msgs_ack.at(0));
 }
 
+test "future salts match only their request and leave polling usable without an ACK" {
+    const service = zmt.mtproto.service;
+    for ([_]bool{ true, false }) |correlated| {
+        var fixture: Fixture = undefined;
+        try fixture.init();
+        defer fixture.close() catch @panic("loopback cleanup failed");
+        const client = &fixture.client;
+        const end = client.now() + 5 * std.time.ns_per_s;
+        var cipher: [256]u8 = undefined;
+        var plaintext: [256]u8 = undefined;
+        var reader: LargeServer = .{
+            .cipher = &cipher,
+            .plaintext = &plaintext,
+            .payload = &.{},
+            .result = &.{},
+            .body = &.{},
+            .frame = &.{},
+        };
+        try std.testing.expect(try client.refreshSaltsUntil(end));
+        try std.testing.expect(!try client.refreshSaltsUntil(end));
+        try std.testing.expectError(error.SaltRequestPending, client.requestFutureSaltsUntil(end));
+        const request = try reader.receive(&fixture.server_loop, fixture.peer, end);
+        try std.testing.expectEqual(0, request.header.sequence_no);
+        var query: zmt.tl.Reader = .{ .input = request.body };
+        try std.testing.expectEqual(@as(u32, 0xb921bd04), try query.readInt(u32));
+        try std.testing.expectEqual(@as(u32, 3), try query.readInt(u32));
+        try query.finish();
+
+        // A real, outstanding ping ID must not authorize a salt schedule.
+        try client.heartbeatUntil(end);
+        const heartbeat = try reader.receive(&fixture.server_loop, fixture.peer, end);
+        const ping = (try service.decode(heartbeat.body, .{})).ping;
+        const request_id = if (correlated)
+            request.header.message_id.value
+        else
+            heartbeat.header.message_id.value;
+        const now = (try integration.wallTime(std.testing.io)).unix_seconds;
+        const id = (@as(u64, now) << 32) | 1;
+        var body: [52]u8 = undefined;
+        var writer: zmt.tl.Writer = .{ .output = &body };
+        try writer.writeInt(u32, 0xae500895); // future_salts, outside rpc_result
+        try writer.writeInt(u64, request_id);
+        try writer.writeInt(u32, now);
+        try writer.writeInt(u32, 2); // Bare vector of bare future_salt entries.
+        try writer.writeInt(u32, now - 60);
+        try writer.writeInt(u32, now + 1740);
+        try writer.writeInt(u64, salt);
+        try writer.writeInt(u32, now + 1740);
+        try writer.writeInt(u32, now + 3540);
+        try writer.writeInt(u64, salt + 1);
+        try sendNotificationPacket(&fixture, try writer.written(), id, 0);
+        if (!correlated) {
+            try std.testing.expectError(error.UncorrelatedRepair, client.pollUpdates(end));
+            try std.testing.expect(client.broken);
+            try std.testing.expectEqual(salt, client.rpc.?.session.salt);
+            try std.testing.expectEqual(0, client.rpc.?.session.replay_len);
+            try std.testing.expectEqual(0, client.rpc.?.session.ackIds().len);
+            try expectNoClientBytes(&fixture);
+            continue;
+        }
+
+        try std.testing.expectEqual(@as(?usize, 0), try client.pollUpdates(end));
+        try std.testing.expectEqual(1, client.salt_schedules);
+        try std.testing.expect(client.salt_deadline == null);
+        client.salt_refresh_after = 0;
+        try std.testing.expect(!try client.refreshSaltsUntil(end));
+        try std.testing.expectEqual(0, client.rpc.?.session.ackIds().len);
+
+        const pong = try service.encode(.{ .pong = .{
+            .msg_id = heartbeat.header.message_id.value,
+            .ping_id = ping,
+        } }, &body, .{});
+        try sendNotificationPacket(&fixture, pong, id + 4, 0);
+        try std.testing.expectEqual(@as(?usize, 0), try client.pollUpdates(end));
+        try std.testing.expect(client.ping == null and !client.broken);
+        try expectNoClientBytes(&fixture);
+    }
+}
+
+test "future salts timeout closes polling without replaying the request" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.close() catch @panic("loopback cleanup failed");
+    const client = &fixture.client;
+    const end = client.now() + 5 * std.time.ns_per_s;
+    try std.testing.expectError(error.RpcTimeout, client.requestFutureSaltsUntil(client.now()));
+    try std.testing.expect(client.rpc.?.session.salt_request == null);
+    try client.requestFutureSaltsUntil(end);
+    try std.testing.expect(client.salt_deadline != null);
+    client.salt_deadline = client.now();
+    try std.testing.expectError(error.RpcTimeout, client.pollUpdates(end));
+    try std.testing.expect(client.broken);
+    try std.testing.expectEqual(1, client.rpc.?.session.sent_len);
+    try std.testing.expectEqual(0, client.rpc.?.pendingCount());
+}
+
+test "future salts deadline also bounds receives outside polling" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.close() catch @panic("loopback cleanup failed");
+    const client = &fixture.client;
+    const end = client.now() + 5 * std.time.ns_per_s;
+    try client.requestFutureSaltsUntil(end);
+    client.salt_deadline = client.now();
+    try std.testing.expectError(error.RpcTimeout, client.next(end));
+    try std.testing.expect(client.broken);
+    try std.testing.expectEqual(0, client.salt_schedules);
+}
+
 test "heartbeat distinguishes an unknown Pong salt from a correlated correction" {
     const service = zmt.mtproto.service;
     for ([_]bool{ false, true }) |corrected| {

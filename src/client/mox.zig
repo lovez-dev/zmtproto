@@ -93,6 +93,10 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         events: [128]zmt.mtproto.rpc_session.Event = undefined,
         ping: ?struct { message_id: u64, ping_id: u64, deadline: u64 } = null,
         salt_mismatch: ?SaltFrame = null,
+        salt_deadline: ?u64 = null,
+        salt_refresh_after: u64 = 0,
+        salt_schedules: u32 = 0,
+        follow_heartbeat_at: ?u64 = null,
         last_rpc_error: ?i32 = null,
         migration_dc: ?i32 = null,
         retry_after_seconds: ?u32 = null,
@@ -259,7 +263,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                         const may_resume = mode == .sync_page or
                             @TypeOf(wire_query) == zmt.auth.user.VerifySelf;
                         if (mode == .sync_page and notice.bad_msg_seqno & 1 == 0) {
-                            // A previous heartbeat or ACK can be rejected during catch-up.
+                            // An earlier service send can be rejected during catch-up.
                             service_corrected = true;
                         } else if (may_resume and notice.bad_msg_id == request_id) {
                             salt_rejected = true;
@@ -383,7 +387,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                     count += 1;
                 },
                 .bad_server_salt => |notice| {
-                    // A rejected heartbeat or ACK has no business side effects.
+                    // A rejected service query or ACK has no business side effects.
                     if (notice.bad_msg_seqno & 1 != 0) return error.ServerRejectedRequest;
                     corrected = true;
                 },
@@ -869,9 +873,12 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         pub fn next(self: *Self, until: u64) !?[]zmt.mtproto.rpc_session.Event {
             if (self.notification_active) return error.NotificationReentry;
             errdefer self.broken = true;
-            const receive_until = try self.encryptedDeadline(until);
+            const salt_until = self.salt_deadline orelse std.math.maxInt(u64);
+            if (self.now() >= salt_until) return error.RpcTimeout;
+            const receive_until = try self.encryptedDeadline(@min(until, salt_until));
             const payload = (try self.frame(receive_until)) orelse {
                 try self.requireActiveKey();
+                if (self.now() >= salt_until) return error.RpcTimeout;
                 return null;
             };
             try self.requireActiveKey();
@@ -888,10 +895,12 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             });
             rpc.session.limits.max_body_bytes = frame_bytes;
             rpc.session.incoming_options.max_decompressed_bytes = expansion_bytes;
+            const received_at = self.now();
+            if (received_at >= salt_until) return error.RpcTimeout;
             const events = rpc.receiveAuthenticatedWithStorage(
                 view,
                 time,
-                self.loop.now(),
+                received_at,
                 &self.expanded,
                 &self.scratch,
                 &self.events,
@@ -899,7 +908,11 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                 if (err == error.InvalidSalt) self.salt_mismatch = SaltFrame.classify(view.body);
                 return err;
             };
+            if (rpc.session.salt_request == null) self.salt_deadline = null;
             for (events) |event| switch (event.message.message) {
+                .future_salts => {
+                    self.salt_schedules +|= 1;
+                },
                 .pong => |pong| {
                     const ping = self.ping orelse return error.UnexpectedPong;
                     if (self.loop.now() >= ping.deadline) return error.PingTimeout;
@@ -931,6 +944,35 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             try rpc.session.commitAcks(count);
         }
 
+        /// Called at heartbeat cadence. Limit refreshes even if a server supplies
+        /// a short schedule. The reply is processed by the normal receive loop.
+        pub fn refreshSaltsUntil(self: *Self, until: u64) !bool {
+            const rpc = if (self.rpc) |*value| value else return error.ConnectionNotReady;
+            if (self.now() < self.salt_refresh_after) return false;
+            if (!try rpc.session.needsSalts(try wallTime(self.io))) return false;
+            try self.requestFutureSaltsUntil(until);
+            return true;
+        }
+
+        /// Submit a single service query without registering a business RPC.
+        /// Keep polling for the direct future_salts response or close on timeout.
+        pub fn requestFutureSaltsUntil(self: *Self, until: u64) !void {
+            if (self.notification_active) return error.NotificationReentry;
+            try self.requireActiveKey();
+            if (self.stopped()) return error.Canceled;
+            if (self.now() >= until) return error.RpcTimeout;
+            const rpc = if (self.rpc) |*value| value else return error.ConnectionNotReady;
+            const output = try self.stageBody();
+            errdefer self.clearTx();
+            const body = try zmt.mtproto.service.encode(.{
+                .get_future_salts = zmt.mtproto.client_session.salt_request_count,
+            }, output, .{});
+            const header = try rpc.session.allocateSaltRequest(try wallTime(self.io));
+            try self.sendService(header, body, @min(until, self.now() +| operation_timeout));
+            self.salt_deadline = self.now() +| operation_timeout;
+            self.salt_refresh_after = self.now() +| 60 * std.time.ns_per_s;
+        }
+
         pub fn heartbeat(self: *Self) !void {
             return self.heartbeatUntil(self.now() +| operation_timeout);
         }
@@ -957,6 +999,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         }
 
         pub fn checkDeadlines(self: *Self) !void {
+            if (self.salt_deadline) |until| if (self.now() >= until) return error.RpcTimeout;
             if (self.ping) |ping| if (self.loop.now() >= ping.deadline) return error.PingTimeout;
             var expired: [16]u64 = undefined;
             if ((try self.rpc.?.expire(self.loop.now(), &expired)).len != 0) return error.RpcTimeout;
@@ -1075,6 +1118,10 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             self.rpc_error_text_len = 0;
             self.ping = null;
             self.salt_mismatch = null;
+            self.salt_deadline = null;
+            self.salt_refresh_after = 0;
+            self.salt_schedules = 0;
+            self.follow_heartbeat_at = null;
             self.pending = null;
             self.terminal = null;
             self.read_status = null;

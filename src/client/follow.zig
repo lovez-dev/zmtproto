@@ -13,6 +13,8 @@ const timeout_ns = 15 * std.time.ns_per_s;
 /// Per-call counters and the last rejected outer frame type. No account data.
 pub const Stats = struct {
     heartbeats: u32 = 0,
+    salt_requests: u32 = 0,
+    salt_schedules: u32 = 0,
     reconnect_attempts: u8 = 0,
     salt_corrections: u32 = 0,
     salt_mismatches: u32 = 0,
@@ -251,6 +253,10 @@ const Tracker = struct {
 
     fn connected(self: *Tracker, session: anytype, options: Options, until: u64) !sync.State {
         const client = &session.client;
+        const schedules = client.salt_schedules;
+        defer if (options.stats) |stats| {
+            stats.salt_schedules +|= client.salt_schedules -| schedules;
+        };
         const previous = client.on_notification;
         const context = client.notification_context;
         client.on_notification = notification;
@@ -268,20 +274,27 @@ const Tracker = struct {
         }
         self.channels.refresh();
         try self.drain(session, options, until);
-        var ping_at = session.now() +| 30 * std.time.ns_per_s;
+        // Consecutive short follow calls share a heartbeat and salt refresh clock.
+        const interval = 30 * std.time.ns_per_s;
+        if (client.follow_heartbeat_at == null) {
+            client.follow_heartbeat_at = session.now() +| interval;
+        }
         while (session.now() < until) {
             if (options.max_frames != 0 and self.frames >= options.max_frames) break;
-            if (session.now() >= ping_at) {
+            if (session.now() >= client.follow_heartbeat_at.?) {
+                if (try client.refreshSaltsUntil(until)) {
+                    if (options.stats) |stats| stats.salt_requests +|= 1;
+                }
                 if (client.ping == null) {
                     try client.heartbeatUntil(until);
                     if (options.stats) |stats| stats.heartbeats +|= 1;
                 }
-                ping_at = session.now() +| 30 * std.time.ns_per_s;
+                client.follow_heartbeat_at = session.now() +| interval;
             }
             // Stop receiving at the requested deadline. Give the last accepted
             // frame a bounded ACK grace period, never another receive window.
             const frame = client.pollUpdatesUntil(
-                @min(ping_at, until),
+                @min(client.follow_heartbeat_at.?, until),
                 until +| std.time.ns_per_s,
             ) catch |err| {
                 // A correction can share a frame with successfully delivered updates.
@@ -301,6 +314,7 @@ const Tracker = struct {
 // already committed by the session can change the next connection's snapshot.
 fn canReconnect(client: anytype, options: Options, attempts: u8, err: anyerror) bool {
     switch (err) {
+        error.SaltScheduleExpired => {},
         error.InvalidSalt => if (options.stats) |stats| {
             stats.salt_mismatches +|= 1;
             stats.last_mismatch = client.salt_mismatch;
@@ -467,9 +481,15 @@ test "the final frame gets a bounded ACK grace without extending receive or reco
 
         const Receiver = struct {
             clock: u64 = 1,
+            salt_schedules: u32 = 0,
+            follow_heartbeat_at: ?u64 = null,
             ping: ?u64 = null,
             on_notification: ?*const fn (?*anyopaque, Updates) anyerror!void = null,
             notification_context: ?*anyopaque = null,
+
+            fn refreshSaltsUntil(_: *@This(), _: u64) !bool {
+                return error.UnexpectedSaltRequest;
+            }
 
             fn heartbeatUntil(_: *@This(), _: u64) !void {
                 return error.UnexpectedHeartbeat;
@@ -497,6 +517,57 @@ test "the final frame gets a bounded ACK grace without extending receive or reco
     try std.testing.expectEqualDeep(initial_state, state);
     try std.testing.expect(tracker.recovering and tracker.frames == 1);
     try std.testing.expect(mock.client.on_notification == null);
+}
+
+test "short follow windows share the service timer across calls" {
+    const Mock = struct {
+        client: Receiver = .{},
+        subscribed: bool = true,
+
+        fn now(self: *const @This()) u64 {
+            return self.client.clock;
+        }
+
+        const Receiver = struct {
+            clock: u64 = 0,
+            salt_schedules: u32 = 0,
+            follow_heartbeat_at: ?u64 = null,
+            ping: ?u64 = null,
+            on_notification: ?*const fn (?*anyopaque, Updates) anyerror!void = null,
+            notification_context: ?*anyopaque = null,
+
+            fn refreshSaltsUntil(self: *@This(), _: u64) !bool {
+                try std.testing.expectEqual(30 * std.time.ns_per_s, self.clock);
+                return true;
+            }
+
+            fn heartbeatUntil(self: *@This(), _: u64) !void {
+                try std.testing.expectEqual(30 * std.time.ns_per_s, self.clock);
+            }
+
+            fn callSync(_: *@This(), query: anytype, _: anytype, _: u64) !bool {
+                if (@TypeOf(query) != sync.GetDifference) return error.UnexpectedQuery;
+                return true;
+            }
+
+            fn pollUpdatesUntil(self: *@This(), wake_at: u64, _: u64) !?usize {
+                try std.testing.expect(wake_at > self.clock);
+                self.clock = wake_at;
+                return null;
+            }
+        };
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var mock: Mock = .{};
+    var stats: Stats = .{};
+    for ([_]u64{ 20, 40 }) |seconds| {
+        var tracker = testTracker(tmp.dir);
+        const options: Options = .{ .dir = tmp.dir, .stats = &stats };
+        _ = try tracker.connected(&mock, options, seconds * std.time.ns_per_s);
+    }
+    try std.testing.expectEqual(1, stats.salt_requests);
+    try std.testing.expectEqual(1, stats.heartbeats);
 }
 
 test "recovery stops at a page budget even when slices advance" {

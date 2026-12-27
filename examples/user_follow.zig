@@ -193,11 +193,14 @@ fn run(io: std.Io, env: *const Environment, options: Options, counts: *Counts) !
     std.debug.print("User authorization restored. Following updates.\n", .{});
     var stats: sdk.FollowStats = .{};
     defer std.debug.print(
-        "Heartbeats {d}, reconnect attempts {d}, salt corrections {d}, " ++
+        "Heartbeats {d}, reconnect attempts {d}, salt requests {d}, " ++
+            "schedules received {d}, salt corrections {d}, " ++
             "salt mismatches {d}, last mismatch {s}.\n",
         .{
             stats.heartbeats,
             stats.reconnect_attempts,
+            stats.salt_requests,
+            stats.salt_schedules,
             stats.salt_corrections,
             stats.salt_mismatches,
             if (stats.last_mismatch) |kind| @tagName(kind) else "none",
