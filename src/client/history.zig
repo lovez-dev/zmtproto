@@ -240,7 +240,7 @@ pub const Result = struct {
 
     pub fn decode(body: []const u8, limit: i32, channel: bool) !Result {
         if (limit < 1 or limit > 100) return error.InvalidHistoryBounds;
-        const result = try full.MessagesMessages.decode(body, .{ .max_string_bytes = 16384 });
+        const result = try full.MessagesMessages.decode(body, api.messages.response_limits);
         const page: Result = switch (result) {
             .messagesNotModified => return error.IncompleteHistoryPage,
             inline .messages, .messagesSlice, .channelMessages => |value, tag| .{

@@ -7,7 +7,7 @@ const Control = @import("files.zig").Control;
 const tl = zmt.tl;
 /// Apply the same bounds to pre-ACK delivery, journal replay and ID confirmation.
 pub const limits: zmt.api.ResponseLimits = .{
-    .max_string_bytes = 16384,
+    .max_string_bytes = zmt.api.messages.response_limits.max_string_bytes,
     .max_blob_bytes = 1024 * 1024,
     .max_vector_items = 4096,
 };

@@ -916,7 +916,7 @@ test "loopback notification failure propagates without ACK and retires synchrono
     try expectNoClientBytes(&fixture);
 }
 
-fn waitForDeadline(client: *Client, deadline: u64) !void {
+fn waitForDeadline(client: anytype, deadline: u64) !void {
     while (true) {
         const now = client.now();
         if (now >= deadline) return;
@@ -1346,6 +1346,11 @@ fn pushesDuringRestore(mode: RunMode) bool {
     };
 }
 
+// The final live and recovered messages contain 1,500 characters but need 4,500 UTF-8 bytes.
+const loopback_frame_bytes = 8192;
+const long_characters: [1500][3]u8 = @splat("文".*);
+const long_text = std.mem.asBytes(&long_characters);
+
 const stress_count = 256;
 const RecoveryFault = enum {
     disconnect,
@@ -1480,7 +1485,7 @@ const RestoredServer = struct {
                 last_ack = request.header;
                 continue;
             }
-            var result: [1024]u8 = undefined;
+            var result: [loopback_frame_bytes]u8 = undefined;
             var writer: zmt.tl.Writer = .{ .output = &result };
             if (login) {
                 try self.answerBotLogin(index, request.body, &writer);
@@ -1563,7 +1568,7 @@ const RestoredServer = struct {
             } else if (self.mode == .channel or self.mode == .reject_channel or
                 self.mode == .final_channel_difference)
             {
-                try channelAnswer(index, request.body, &writer);
+                try self.channelAnswer(index, request.body, &writer);
             } else if (self.mode == .transient_gap or self.mode == .reject_transient) {
                 if (index == 1) {
                     _ = try zmt.api.messages.GetState.decode(request.body, .{});
@@ -1573,14 +1578,14 @@ const RestoredServer = struct {
                     const query = try zmt.api.full.UpdatesGetDifference.decode(request.body, .{});
                     try std.testing.expectEqual(11, query.pts);
                     try std.testing.expectEqual(1000, query.date);
-                    try recoveryPage(&writer, 5);
+                    try self.recoveryPage(&writer, 5);
                 }
             } else if (self.mode == .reject_page or self.mode == .reject_middleware or
                 self.mode == .final_difference)
             {
                 const query = try zmt.api.full.UpdatesGetDifference.decode(request.body, .{});
                 try std.testing.expectEqual(if (index == 1) @as(i32, 10) else 11, query.pts);
-                try recoveryPage(&writer, if (index == 1) 3 else 5);
+                try self.recoveryPage(&writer, if (index == 1) 3 else 5);
             } else if (self.mode == .stress or self.mode == .cancel or
                 self.mode == .eof or self.mode == .final_frame)
             {
@@ -1649,7 +1654,7 @@ const RestoredServer = struct {
                     index += 1;
                     continue;
                 }
-                try recoveryPage(&writer, if (restore_queries) 5 else index);
+                try self.recoveryPage(&writer, if (restore_queries) 5 else index);
             } else if (self.scenario != .migration) {
                 if (index < query_index) {
                     try self.answerRead(index, request.body, &writer);
@@ -1707,7 +1712,7 @@ const RestoredServer = struct {
                 try writer.writeInt(i64, 200);
                 try writer.writeBytes("synthetic authorization");
             }
-            var body: [1056]u8 = undefined;
+            var body: [loopback_frame_bytes]u8 = undefined;
             const rpc = try zmt.mtproto.service.encode(.{ .rpc_result = .{
                 .request_message_id = request.header.message_id.value,
                 .result = try writer.written(),
@@ -1843,7 +1848,7 @@ const RestoredServer = struct {
                 try writer.writeInt(u32, 0);
                 try writer.writeInt(i32, 52);
                 try writer.writeInt(i64, 201);
-                try writer.writeString("received");
+                try writer.writeString(if (self.mode == .final_frame) long_text else "received");
                 for ([_]i32{ pts, 1, 1006 }) |v| try writer.writeInt(i32, v);
                 const push = try writer.written();
                 try sendReply(&loop, peer, deadline, id, seconds, reply_index, push, salt);
@@ -1929,11 +1934,16 @@ const RestoredServer = struct {
         try w.writeString(body);
     }
 
-    fn channelAnswer(index: usize, body: []const u8, w: *zmt.tl.Writer) !void {
+    fn channelAnswer(
+        self: *const RestoredServer,
+        index: usize,
+        body: []const u8,
+        w: *zmt.tl.Writer,
+    ) !void {
         if (index == 1) {
             const query = try zmt.api.full.UpdatesGetDifference.decode(body, .{});
             try std.testing.expectEqual(10, query.pts);
-            return recoveryPage(w, 4);
+            return self.recoveryPage(w, 4);
         }
         const query = try zmt.api.full.UpdatesGetChannelDifference.decode(body, .{});
         const peer = query.channel.inputChannel;
@@ -1948,7 +1958,8 @@ const RestoredServer = struct {
         var id = start;
         while (id < end) {
             id += 1;
-            try channelMessage(w, id, "authoritative");
+            const is_final = self.mode == .final_channel_difference and id == 22;
+            try channelMessage(w, id, if (is_final) long_text else "authoritative");
         }
         for (0..3) |_| try w.writeVectorHeader(0);
     }
@@ -2062,7 +2073,7 @@ const RestoredServer = struct {
         } }).encode(writer);
     }
 
-    fn recoveryPage(w: *zmt.tl.Writer, index: usize) !void {
+    fn recoveryPage(self: *const RestoredServer, w: *zmt.tl.Writer, index: usize) !void {
         const tags = zmt.api.constructor_ids;
         if (index == 4) {
             try w.writeInt(u32, tags.@"updates.differenceEmpty");
@@ -2083,7 +2094,13 @@ const RestoredServer = struct {
             try w.writeInt(u32, tags.peerUser);
             try w.writeInt(i64, 201);
             try w.writeInt(i32, 1001);
-            try w.writeString("recovered");
+            const use_long_text = switch (self.mode) {
+                .reject_page => message_id == 11,
+                .reject_middleware => message_id == 12,
+                .final_difference => message_id == 13,
+                else => false,
+            };
+            try w.writeString(if (use_long_text) long_text else "recovered");
         }
         for (0..4) |_| try w.writeVectorHeader(0);
         try w.writeInt(u32, tags.@"updates.state");
@@ -2191,7 +2208,7 @@ const RestoredServer = struct {
         body: []const u8,
         server_salt: u64,
     ) !void {
-        var ciphertext: [1280]u8 = undefined;
+        var ciphertext: [loopback_frame_bytes]u8 = undefined;
         const constructor = zmt.mtproto.service.Constructor;
         const seq: i32 = switch (std.mem.readInt(u32, body[0..4], .little)) {
             @backingInt(constructor.bad_server_salt), @backingInt(constructor.pong) => 0,
@@ -2208,14 +2225,15 @@ const RestoredServer = struct {
             },
             .body = body,
         }, &auth_key, .server_to_client, &@as([32]u8, @splat(0x88)), &ciphertext);
-        var frame: [1284]u8 = undefined;
-        const bytes = try zmt.transport.abridged.encodeFrame(encrypted, &frame, 4096);
+        var frame: [loopback_frame_bytes + 4]u8 = undefined;
+        const bytes = try zmt.transport.abridged.encodeFrame(encrypted, &frame, ciphertext.len);
         _ = try loop.sendAll(peer, bytes, .{ .deadline = deadline });
         _ = try completion(loop, deadline);
     }
 };
 
-const TestSession = integration.SessionWithClient(Client);
+const SessionClient = integration.ClientWithLimits(Loop, loopback_frame_bytes, 8192);
+const TestSession = integration.SessionWithClient(SessionClient);
 
 const LiveCapture = struct {
     session: *TestSession,
@@ -2438,7 +2456,7 @@ fn exerciseFinalFrame(
     mode: RunMode,
 ) !void {
     const Delay = struct {
-        client: *Client,
+        client: *SessionClient,
         until: u64,
         remaining: []const i32,
 
@@ -2448,6 +2466,7 @@ fn exerciseFinalFrame(
             try std.testing.expectEqual(self.remaining[0], value.id);
             self.remaining = self.remaining[1..];
             if (self.remaining.len != 0) return;
+            try std.testing.expectEqualStrings(long_text, value.text);
             try waitForDeadline(self.client, self.until);
             // The slow handler still owns the frame when the receive window closes.
             try std.testing.expectEqual(1, self.client.rpc.?.session.ackIds().len);
@@ -3080,7 +3099,7 @@ test "authorizeBotWithQueries does not resend a rejected import or identity requ
     try runSession(true, .login_identity_rejected);
 }
 
-fn exerciseBotLogin(client: *Client, mode: RunMode, deadline: u64) !void {
+fn exerciseBotLogin(client: *SessionClient, mode: RunMode, deadline: u64) !void {
     var storage: [256]u8 = undefined;
     var pending: integration.events.RestoreQueries = .{
         .handlers = .{},
@@ -3328,6 +3347,7 @@ const RoutedTexts = struct {
         self.checked += 1;
         if (event.text.id == 11) return .next;
         try std.testing.expectEqual(12, event.text.id);
+        try std.testing.expectEqualStrings(long_text, event.text.text);
         try std.testing.expectEqual(1, self.delivered);
         // An application error can have the same name as a retryable network error.
         return error.ConnectionClosed;
@@ -3399,7 +3419,12 @@ fn exerciseFault(session: *TestSession, mode: RunMode, deadline: u64) !void {
                 session.handlers = dispatcher.handlers();
             } else {
                 session.handlers.on_difference = struct {
-                    fn reject(_: ?*anyopaque, _: zmt.api.update_sync.Difference.Page) !void {
+                    fn reject(_: ?*anyopaque, page: zmt.api.update_sync.Difference.Page) !void {
+                        var messages = page.new_messages.iterator();
+                        const message = try messages.next() orelse return error.MissingMessage;
+                        try std.testing.expect(message == .text);
+                        try std.testing.expectEqual(11, message.text.id);
+                        try std.testing.expectEqualStrings(long_text, message.text.message);
                         return error.ConnectionClosed;
                     }
                 }.reject;

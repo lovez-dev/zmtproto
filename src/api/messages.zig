@@ -4,6 +4,10 @@ const tl = @import("../tl/root.zig");
 const api = @import("generated.zig");
 const response = @import("response_tl.zig");
 
+/// Message-bearing responses allow up to 4096 four-byte UTF-8 scalars per string.
+/// Blob sizes, vector lengths and nesting retain the general decoder bounds.
+pub const response_limits: response.Limits = .{ .max_string_bytes = 16 * 1024 };
+
 const PeerReference = struct { id: i64, access_hash: i64 };
 pub const InputPeer = union(enum) {
     self,
@@ -36,7 +40,7 @@ pub const SendMessage = struct {
     /// The generated request borrows message text. A reply always targets the same dialog.
     pub fn query(self: SendMessage, reply_to_id: ?i32) response.Error!api.full.MessagesSendMessage {
         if (self.random_id == 0 or self.message.len == 0) return error.InvalidLength;
-        if (self.message.len > 16384) return error.LengthLimit;
+        if (self.message.len > response_limits.max_string_bytes) return error.LengthLimit;
         var flags: u32 = 0;
         if (self.no_webpage) flags |= 1 << 1;
         if (self.silent) flags |= 1 << 5;

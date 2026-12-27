@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const full = @import("zmtproto").api.full;
+const message_limits = @import("zmtproto").api.messages.response_limits;
 const updates = @import("zmtproto").api.updates;
 const sync = @import("zmtproto").api.update_sync;
 const ChannelPage = @import("zmtproto").api.channel_sync.Difference.Page;
@@ -501,7 +502,10 @@ pub const RestoreQueries = struct {
         var reader: tl.Reader = .{ .input = try self.writer.written() };
         while (reader.position < reader.input.len) {
             const bytes = try reader.readBytes(reader.input.len);
-            const item: updates.Update = .{ .other = .{ .bytes = bytes, .limits = .{} } };
+            const item: updates.Update = .{ .other = .{
+                .bytes = bytes,
+                .limits = message_limits,
+            } };
             try self.handlers.emitUpdate(&item, &.{});
         }
     }
@@ -662,7 +666,38 @@ fn updateBatch(storage: []u8, items: []const full.Update) !updates.Updates {
     try writer.writeVectorHeader(0);
     try writer.writeInt(i32, 1000);
     try writer.writeInt(i32, 2);
-    return updates.Updates.decode(try writer.written(), .{});
+    return updates.Updates.decode(try writer.written(), message_limits);
+}
+
+test "bot verification preserves the live decoder string limit for staged queries" {
+    const Log = struct {
+        const chars: [1500][3]u8 = @splat("字".*);
+        const text = std.mem.asBytes(&chars);
+
+        fn receive(raw: ?*anyopaque, event: InlineQuery) !void {
+            const calls: *usize = @ptrCast(@alignCast(raw.?));
+            try std.testing.expectEqualStrings(text, event.query);
+            calls.* += 1;
+        }
+    };
+    var calls: usize = 0;
+    var storage: [5000]u8 = undefined;
+    var staging: [5000]u8 = undefined;
+    var pending: RestoreQueries = .{
+        .handlers = .{ .context = &calls, .on_inline_query = Log.receive },
+        .writer = .{ .output = &staging },
+    };
+    const batch = try updateBatch(&storage, &.{.{ .updateBotInlineQuery = .{
+        .flags = 0,
+        .query_id = 7,
+        .user_id = 3,
+        .query = Log.text,
+        .offset = "",
+    } }});
+    try pending.collect(batch);
+    @memset(&storage, 0);
+    try pending.deliver();
+    try std.testing.expectEqual(1, calls);
 }
 
 test "bot verification discards all held queries if a later batch exceeds storage" {

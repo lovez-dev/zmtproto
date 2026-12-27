@@ -619,7 +619,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                                     const limits: zmt.api.ResponseLimits = if (mode == .update_body)
                                         @import("file_media.zig").limits
                                     else
-                                        .{};
+                                        zmt.api.messages.response_limits;
                                     const value = zmt.api.updates.Updates.decode(bytes, limits) catch |err| {
                                         self.broken = true;
                                         return err;
@@ -1303,6 +1303,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             });
             rpc.session.limits.max_body_bytes = frame_bytes;
             rpc.session.incoming_options.max_decompressed_bytes = expansion_bytes;
+            rpc.session.incoming_options.response_limits = zmt.api.messages.response_limits;
             const received_at = self.now();
             if (received_at >= salt_until) return error.RpcTimeout;
             const events = rpc.receiveAuthenticatedWithStorage(

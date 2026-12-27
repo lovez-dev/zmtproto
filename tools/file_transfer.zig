@@ -484,7 +484,13 @@ fn documentMetadata(
         .count = 1,
         .scope = scope,
     }, response, deadline);
-    const page = try zmt.history.Page.decode(body, .{ .max_blob_bytes = buffer_bytes });
+    return decodeDocumentMetadata(body, options, allowed);
+}
+
+fn decodeDocumentMetadata(body: []const u8, options: Options, allowed: i64) !DocumentMetadata {
+    var limits = zmt.api.messages.response_limits;
+    limits.max_blob_bytes = buffer_bytes;
+    const page = try zmt.history.Page.decode(body, limits);
     if (page.messages.count != 1) return error.UnexpectedMessage;
     var iterator = page.messages.iterator();
     const message = (try iterator.next()) orelse return error.UnexpectedMessage;
@@ -568,6 +574,67 @@ test "file CLI rejects traversal and binds optional channel metadata to positive
         error.InvalidArguments,
         Options.parse(&.{ "download", "bot", "transfer", "7", "target", "file", "9" }),
     );
+}
+
+fn documentPage(output: []u8, peer: api.Peer, caption: []const u8) ![]const u8 {
+    var writer: zmt.tl.Writer = .{ .output = output };
+    const ids = zmt.api.constructor_ids;
+    if (peer == .peerChannel) {
+        try writer.writeInt(u32, ids.@"messages.channelMessages");
+        try writer.writeInt(u32, 0); // flags
+        try writer.writeInt(i32, 10); // pts
+        try writer.writeInt(i32, 1); // count
+    } else {
+        try writer.writeInt(u32, ids.@"messages.messages");
+    }
+    try writer.writeVectorHeader(1);
+    const Attributes = @FieldType(@FieldType(api.Document, "document"), "attributes");
+    const file: api.Document = .{ .document = .{
+        .flags = 0,
+        .id = 81,
+        .access_hash = -42,
+        .file_reference = "ref",
+        .date = 1,
+        .mime_type = "application/octet-stream",
+        .size = 1024,
+        .dc_id = 2,
+        .attributes = try Attributes.fromSlice(&.{}, .{}),
+    } };
+    const message: api.Message = .{ .message = .{
+        .flags = 1 << 9,
+        .flags2 = 0,
+        .id = 7,
+        .peer_id = peer,
+        .date = 1,
+        .message = caption,
+        .media = .{ .messageMediaDocument = .{ .flags = 1, .document = file } },
+    } };
+    try message.encode(&writer);
+    for (0..3) |_| try writer.writeVectorHeader(0); // topics, chats, users
+    return writer.written();
+}
+
+test "document downloads accept long private and channel captions up to 16 KiB" {
+    var output: [17 * 1024]u8 = undefined;
+    var options = try Options.parse(&.{ "download", "bot", "transfer", "7", "target", "file.bin" });
+    const words: [1500][3]u8 = @splat("文".*);
+    const sender: api.Peer = .{ .peerUser = .{ .user_id = 8 } };
+    const private = try documentPage(&output, sender, std.mem.asBytes(&words));
+    const document = try decodeDocumentMetadata(private, options, 8);
+    try std.testing.expectEqual(@as(i64, 81), document.id);
+    try std.testing.expectEqualStrings("ref", document.reference[0..document.reference_len]);
+    try std.testing.expectError(error.UnexpectedPeer, decodeDocumentMetadata(private, options, 9));
+
+    options.channel = .{ .id = 9, .access_hash = -8 };
+    const channel: api.Peer = .{ .peerChannel = .{ .channel_id = 9 } };
+    const caption: [16 * 1024 + 1]u8 = @splat('x');
+    const page = try documentPage(&output, channel, caption[0 .. caption.len - 1]);
+    const post = try decodeDocumentMetadata(page, options, 8);
+    try std.testing.expectEqual(@as(i64, 81), post.id);
+    try std.testing.expectEqual(@as(u64, 1024), post.size);
+
+    const oversized = try documentPage(&output, channel, &caption);
+    try std.testing.expectError(error.LengthLimit, decodeDocumentMetadata(oversized, options, 8));
 }
 
 test "transfer account fingerprint survives key rotation and separates APIs accounts and targets" {

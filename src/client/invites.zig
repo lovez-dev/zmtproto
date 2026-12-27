@@ -70,7 +70,7 @@ pub fn decodeJoin(body: []const u8) !Join {
     const tag = try reader.readInt(u32);
 
     if (tag == updates_join_ok) {
-        const updates = try api.updates.Updates.decodePrefix(&reader, .{});
+        const updates = try api.updates.Updates.decodePrefix(&reader, api.messages.response_limits);
         try reader.finish();
         return .{ .joined = updates };
     }
@@ -139,6 +139,27 @@ pub fn decodeExport(body: []const u8) !@FieldType(full.ExportedChatInvite, "chat
         .chatInviteExported => |value| value,
         else => error.UnexpectedInvite,
     };
+}
+
+test "join decoder retains multibyte text in successful updates" {
+    const words: [1500][3]u8 = @splat("文".*);
+    const text = std.mem.asBytes(&words);
+    const update: full.Updates = .{ .updateShortChatMessage = .{
+        .flags = 0,
+        .id = 7,
+        .from_id = 11,
+        .chat_id = 12,
+        .message = text,
+        .pts = 2,
+        .pts_count = 1,
+        .date = 100,
+    } };
+    var storage: [5000]u8 = undefined;
+    var writer: tl.Writer = .{ .output = &storage };
+    try writer.writeInt(u32, updates_join_ok);
+    try update.encode(&writer);
+    const joined = try decodeJoin(try writer.written());
+    try std.testing.expectEqualStrings(text, joined.joined.short_chat_message.message);
 }
 
 test "invite hashes accept supported forms and borrow the original input" {

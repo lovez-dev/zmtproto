@@ -130,7 +130,7 @@ pub const Page = struct {
 
     pub fn decode(body: []const u8, options: Options) !Page {
         try options.validate();
-        const result = try api.full.MessagesDialogs.decode(body, .{ .max_string_bytes = 16384 });
+        const result = try api.full.MessagesDialogs.decode(body, api.messages.response_limits);
         const page: Page = switch (result) {
             inline .dialogs, .dialogsSlice => |value, tag| .{
                 .dialogs = value.dialogs,

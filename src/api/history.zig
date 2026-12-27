@@ -391,7 +391,7 @@ pub fn updateMessage(value: api.full.Message, output: []u8) !updates.Message {
     var writer: tl.Writer = .{ .output = output };
     try value.encode(&writer);
     var reader: tl.Reader = .{ .input = try writer.written() };
-    const message = try updates.Message.decodePrefix(&reader, .{});
+    const message = try updates.Message.decodePrefix(&reader, messages.response_limits);
     try reader.finish();
     return message;
 }

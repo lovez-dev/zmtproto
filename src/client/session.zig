@@ -858,7 +858,7 @@ pub fn SessionWithClient(comptime Client: type) type {
             _ = try self.requireUser();
             const query: full.MessagesGetPinnedDialogs = .{ .folder_id = @backingInt(folder) };
             const body = try self.callResult(query, output, until);
-            return full.MessagesPeerDialogs.decode(body, .{ .max_string_bytes = 16384 });
+            return full.MessagesPeerDialogs.decode(body, zmt.api.messages.response_limits);
         }
 
         /// Order existing pins without forcing omitted conversations to be unpinned.

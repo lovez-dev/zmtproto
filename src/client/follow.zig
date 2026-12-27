@@ -188,7 +188,7 @@ const Tracker = struct {
     pub fn difference(self: *Tracker, bytes: []const u8) !bool {
         errdefer self.failed = true;
         const old = self.state.?;
-        const result = try sync.Difference.decode(bytes, .{});
+        const result = try sync.Difference.decode(bytes, zmt.api.messages.response_limits);
         var next = old;
         switch (result) {
             .too_long => return error.DifferenceTooLong,

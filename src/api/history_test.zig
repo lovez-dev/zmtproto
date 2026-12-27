@@ -88,6 +88,27 @@ test "history wire distinguishes real text and deleted placeholders from missing
     }
 }
 
+test "history update conversion bounds multibyte text at 16 KiB" {
+    const words: [4096][4]u8 = @splat("\u{20000}".*);
+    const text = std.mem.asBytes(&words);
+    var message: api.full.Message = .{ .message = .{
+        .flags = 0,
+        .flags2 = 0,
+        .id = 42,
+        .peer_id = .{ .peerUser = .{ .user_id = 100 } },
+        .date = 1001,
+        .message = text,
+    } };
+    var storage: [16 * 1024 + 64]u8 = undefined;
+    const update = try history.updateMessage(message, &storage);
+    try std.testing.expectEqualStrings(text, update.text.message);
+
+    for ([_][]const u8{ text ++ "x", text ++ "\u{20000}" }) |oversized| {
+        message.message.message = oversized;
+        try std.testing.expectError(error.LengthLimit, history.updateMessage(message, &storage));
+    }
+}
+
 test "history resumes page boundaries and rejects missing duplicate and unrelated IDs" {
     var state: history.State = .{};
     try state.begin(old, baseline, .{ .from_id = 40, .through_id = 44, .page_size = 2 });

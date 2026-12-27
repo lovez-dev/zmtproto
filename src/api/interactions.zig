@@ -219,7 +219,7 @@ fn run(self: anytype, client: anytype, output: []u8, deadline: u64) !Value(@Type
         try reader.finish();
         return accepted;
     }
-    return api.full.Updates.decode(bytes, .{});
+    return api.full.Updates.decode(bytes, @import("messages.zig").response_limits);
 }
 
 test {

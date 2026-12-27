@@ -100,6 +100,34 @@ test "selected sent and incoming short updates validate fields and optional enti
     try std.testing.expect(messages.Updates.decode(&.{ 0x7e, 0xaf, 0x17, 0xe3 }, .{}) catch unreachable == .too_long);
 }
 
+test "message response limits raise only the UTF-8 string bound" {
+    const expected: api.ResponseLimits = .{ .max_string_bytes = 16 * 1024 };
+    try std.testing.expectEqualDeep(expected, messages.response_limits);
+
+    const words: [1024][4]u8 = @splat("\u{20000}".*);
+    const text = std.mem.asBytes(&words);
+    var storage: [4096 + 64]u8 = undefined;
+    for ([_][]const u8{ text, text ++ "x" }) |body| {
+        var writer: tl.Writer = .{ .output = &storage };
+        try writer.writeInt(u32, api.constructor_ids.updateShortMessage);
+        try writer.writeInt(u32, 0);
+        try writer.writeInt(i32, 42);
+        try writer.writeInt(i64, 123);
+        try writer.writeString(body);
+        for ([_]i32{ 11, 1, 1001 }) |value| try writer.writeInt(i32, value);
+        const wire = try writer.written();
+
+        if (body.len == 4096) {
+            const decoded = try messages.Updates.decode(wire, .{});
+            try std.testing.expectEqualStrings(body, decoded.short_message.message);
+        } else {
+            try std.testing.expectError(error.LengthLimit, messages.Updates.decode(wire, .{}));
+        }
+        const decoded = try messages.Updates.decode(wire, messages.response_limits);
+        try std.testing.expectEqualStrings(body, decoded.short_message.message);
+    }
+}
+
 test "updates state and getState have exact wire contracts" {
     var storage: [32]u8 = undefined;
     var w: tl.Writer = .{ .output = &storage };
@@ -127,6 +155,13 @@ test "text request keeps the 16KiB bound and generated encoding is transactional
     try std.testing.expectEqualStrings(&text, decoded.message);
     try std.testing.expectEqual(@as(i64, 42), decoded.peer.inputPeerUser.user_id);
     try std.testing.expect(decoded.no_webpage and decoded.silent);
+
+    var oversized = request;
+    oversized.message = &text ++ "x";
+    const before = writer.position;
+    try std.testing.expectError(error.LengthLimit, oversized.encode(&writer));
+    try std.testing.expectEqual(before, writer.position);
+
     var short: [12]u8 = undefined;
     var limited: tl.Writer = .{ .output = &short };
     try limited.writeInt(u32, 17);

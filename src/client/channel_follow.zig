@@ -142,7 +142,7 @@ pub const Receiver = struct {
 
     pub fn difference(self: Receiver, bytes: []const u8) !bool {
         errdefer self.failed.* = true;
-        const result = try sync.Difference.decode(bytes, .{});
+        const result = try sync.Difference.decode(bytes, api.messages.response_limits);
         const pts, const final = switch (result) {
             .too_long => return error.ChannelDifferenceTooLong,
             inline else => |v| .{ v.pts, v.final },

@@ -197,7 +197,7 @@ fn requestOnce(client: anytype, comptime stage: Stage, query: anytype) ![]const 
 
 /// Extracts the sent message ID from a `messages.sendMedia` update envelope.
 fn sentMessageId(bytes: []const u8) !i32 {
-    const value = try zmt.api.updates.Updates.decode(bytes, .{});
+    const value = try zmt.api.updates.Updates.decode(bytes, zmt.api.messages.response_limits);
     return switch (value) {
         .short_sent_message => |sent| sent.id,
         .updates, .combined => |container| blk: {

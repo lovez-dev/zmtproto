@@ -67,7 +67,7 @@ pub const Topics = struct {
     }
 
     pub fn decode(self: Topics, body: []const u8) !full.MessagesForumTopics {
-        const page = try full.MessagesForumTopics.decode(body, .{ .max_string_bytes = 16384 });
+        const page = try full.MessagesForumTopics.decode(body, zmt.api.messages.response_limits);
         try checkPage(self.limit, page.topics.count, page.count);
         if (page.pts < 0) return error.InvalidPts;
         var seen: [page_size]i32 = undefined;
@@ -250,7 +250,7 @@ pub const AdminLog = struct {
     }
 
     pub fn decode(self: AdminLog, body: []const u8) !full.ChannelsAdminLogResults {
-        const page = try full.ChannelsAdminLogResults.decode(body, .{ .max_string_bytes = 16384 });
+        const page = try full.ChannelsAdminLogResults.decode(body, zmt.api.messages.response_limits);
         try checkLimit(self.limit);
         if (page.events.count > self.limit) return error.InvalidPagination;
         var previous = self.max_id;

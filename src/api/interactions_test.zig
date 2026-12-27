@@ -164,6 +164,27 @@ test "reaction add and remove execute complete reaction lists" {
     try testing.expectEqual(@as(u32, 0), removed.reaction.?.count);
 }
 
+test "interaction results retain multibyte text in updates" {
+    const words: [1500][3]u8 = @splat("文".*);
+    const update: full.Updates = .{ .updateShortMessage = .{
+        .flags = 0,
+        .id = 7,
+        .user_id = 11,
+        .message = std.mem.asBytes(&words),
+        .pts = 2,
+        .pts_count = 1,
+        .date = 100,
+    } };
+    var wire: [5000]u8 = undefined;
+    var writer: tl.Writer = .{ .output = &wire };
+    try update.encode(&writer);
+    var client: FakeClient = .{ .reply = try writer.written() };
+    var output: [5000]u8 = undefined;
+    const query: interactions.GetPollResults = .{ .peer = .self, .message_id = 2, .poll_hash = 1 };
+    const result = try query.execute(&client, &output, 400);
+    try testing.expectEqualStrings(std.mem.asBytes(&words), result.updateShortMessage.message);
+}
+
 test "callback and private inline answers execute and decode Bool" {
     var client: FakeClient = .{};
     var output: [128]u8 = undefined;
