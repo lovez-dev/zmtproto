@@ -227,6 +227,7 @@ pub fn build(b: *std.Build) void {
     offline_probe.dependOn(&run_driver_tests.step);
     offline_probe.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ctx.module("tools/probe_bot_test.zig", core) })).step);
     ctx.addTest(offline_probe, "tools/auth_key_probe.zig", mox_imports);
+    ctx.addTest(offline_probe, "examples/bot_echo/channel_probe.zig", mox_imports);
     const session_probe = ctx.addExe("session-probe", "tools/session_probe.zig", mox_imports);
     if (target.result.os.tag == .windows) {
         session_probe.root_module.linkSystemLibrary("user32", .{});

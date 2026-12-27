@@ -1,5 +1,5 @@
-//! Opt-in channel observation probe: authorizes a bot, subscribes to updates and
-//! reports channel IDs, access hashes and channel pts seen on the live service.
+//! Opt-in channel observation probe. Only aggregate counts, operation names
+//! and decoder locations may be logged. Channel references stay in memory.
 //! It never mutates channel state and exits after a bounded observation window.
 
 const std = @import("std");
@@ -9,19 +9,49 @@ const driver = @import("zmtproto_mox");
 const Client = driver.ClientWithLimits(mox.DefaultLoop, 64 * 1024, 256 * 1024);
 const timeout = 20 * std.time.ns_per_s;
 
-/// Live observation totals plus the first usable channel reference, which the
-/// probe feeds back into `updates.getChannelDifference`.
-const Obs = struct {
+/// Keep the printable summary separate from channel references and cursor values.
+const Stats = struct {
     channels: usize = 0,
-    updates: usize = 0,
-    channel_id: ?i64 = null,
-    access_hash: i64 = 0,
-    latest_pts: i32 = 0,
-    /// Live per-channel pts cursor, exercised through `checkPts`/`advancePts`.
-    cursor: zmt.api.channel_sync.Cursor = .{},
-    seeded: bool = false,
+    forbidden: usize = 0,
+    new: usize = 0,
+    edits: usize = 0,
+    deletions: usize = 0,
+    too_long: usize = 0,
+    changes: usize = 0,
     gaps: usize = 0,
     duplicates: usize = 0,
+    rejected: usize = 0,
+    decode_errors: usize = 0,
+
+    pub fn format(self: Stats, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.print(
+            "Channel observation finished: channels={d} forbidden={d} " ++
+                "new={d} edits={d} deletions={d} too_long={d} changes={d} " ++
+                "gaps={d} duplicates={d} rejected={d} decode_errors={d}.",
+            .{
+                self.channels,
+                self.forbidden,
+                self.new,
+                self.edits,
+                self.deletions,
+                self.too_long,
+                self.changes,
+                self.gaps,
+                self.duplicates,
+                self.rejected,
+                self.decode_errors,
+            },
+        );
+    }
+};
+
+/// The first usable reference is fed back into `updates.getChannelDifference`.
+const Obs = struct {
+    stats: Stats = .{},
+    channel_id: ?i64 = null,
+    access_hash: i64 = 0,
+    cursor: zmt.api.channel_sync.Cursor = .{},
+    seeded: bool = false,
 
     fn remember(self: *Obs, channel_id: i64, access_hash: i64) void {
         if (self.channel_id != null) return;
@@ -29,39 +59,49 @@ const Obs = struct {
         self.access_hash = access_hash;
     }
 
-    /// Adopt a difference page as the cursor: the server's pts is authoritative
-    /// for the history it just delivered.
+    /// A live update may have advanced the cursor while the page was in flight.
     fn adopt(self: *Obs, pts: i32) void {
+        if (pts <= self.cursor.pts) return;
         self.cursor.pts = pts;
         self.seeded = true;
-        self.latest_pts = @max(self.latest_pts, pts);
+    }
+
+    /// Simulate missed updates only in the request. Keep the live cursor intact
+    /// if the response is delayed, malformed or never arrives.
+    fn requestPts(self: *const Obs, round: usize) i32 {
+        if (round == 0) return 1;
+        if (round == 2 and self.cursor.pts > 5) return self.cursor.pts - 5;
+        return self.cursor.pts;
     }
 
     /// Validate a live channel update against the cursor. A gap re-baselines so
     /// observation continues; a real client would recover it with
     /// getChannelDifference.
-    fn track(self: *Obs, pts: i32, count: i32) void {
+    fn track(self: *Obs, item: zmt.api.updates.Update) void {
+        const cursor = item.cursor() catch {
+            self.stats.rejected += 1;
+            return;
+        };
+        if (cursor != .channel or cursor.channel.id != self.channel_id) return;
+        const pts = cursor.channel.pts;
+        const count = cursor.channel.count;
+        if (pts <= 0 or count < 0 or count > pts) {
+            self.stats.rejected += 1;
+            return;
+        }
         if (!self.seeded) {
-            self.cursor.pts = pts;
-            self.seeded = true;
-            std.debug.print("  cursor seeded at pts {d}.\n", .{pts});
+            self.adopt(pts);
             return;
         }
         const decision = zmt.api.channel_sync.advancePts(&self.cursor, pts, count) catch {
-            std.debug.print("  cursor rejected pts={d} count={d}.\n", .{ pts, count });
-            self.gaps += 1;
-            self.cursor.pts = pts;
+            self.stats.rejected += 1;
             return;
         };
         switch (decision) {
             .apply => {},
-            .duplicate => {
-                self.duplicates += 1;
-                std.debug.print("  cursor duplicate pts={d} count={d}.\n", .{ pts, count });
-            },
+            .duplicate => self.stats.duplicates += 1,
             .gap => {
-                self.gaps += 1;
-                std.debug.print("  cursor gap: expected {d}, got pts={d} count={d}; recovering.\n", .{ self.cursor.pts + count, pts, count });
+                self.stats.gaps += 1;
                 self.cursor.pts = pts;
             },
         }
@@ -71,7 +111,13 @@ const Obs = struct {
 pub fn main(init: std.process.Init) !void {
     var env = try init.minimal.environ.createMap(std.heap.page_allocator);
     defer {
-        for ([_][]const u8{ "ZMTPROTO_API_ID", "ZMTPROTO_API_HASH", "ZMTPROTO_BOT_TOKEN" }) |name| {
+        for ([_][]const u8{
+            "ZMTPROTO_API_ID",
+            "ZMTPROTO_API_HASH",
+            "ZMTPROTO_BOT_TOKEN",
+            "ZMTPROTO_ALLOWED_USER_ID",
+            "ZMTPROTO_PROBE_CHANNEL",
+        }) |name| {
             if (env.get(name)) |value| std.crypto.secureZero(u8, @constCast(value));
         }
         env.deinit();
@@ -83,7 +129,10 @@ pub fn main(init: std.process.Init) !void {
         if (std.Io.Dir.cwd().openFile(init.io, "out/bot-test.env", .{})) |file| {
             defer file.close(init.io);
             const content = try readConfig(file, init.io);
-            defer std.heap.page_allocator.free(content);
+            defer {
+                std.crypto.secureZero(u8, content);
+                std.heap.page_allocator.free(content);
+            }
             var lines = std.mem.splitScalar(u8, content, '\n');
             while (lines.next()) |raw| {
                 const line = std.mem.trim(u8, raw, " \r\t");
@@ -122,6 +171,7 @@ pub fn main(init: std.process.Init) !void {
     const state_dir = env.get("ZMTPROTO_STATE_DIR");
     const allowed: ?i64 = if (env.get("ZMTPROTO_ALLOWED_USER_ID")) |value| std.fmt.parseInt(i64, value, 10) catch null else null;
     var auth_holder: ?zmt.auth.saved.Authorization = null;
+    defer if (auth_holder) |*saved| saved.clear();
     var expected_bot_id: i64 = 0;
     if (state_dir) |path| {
         var store: @import("store.zig").Store = undefined;
@@ -132,7 +182,8 @@ pub fn main(init: std.process.Init) !void {
                 // The saved flow echo flag may differ from this run's environment.
                 snapshot = store.load(false, allowed) catch null;
             }
-            if (snapshot) |value| {
+            if (snapshot) |*value| {
+                defer value.clear();
                 if (value.authorization) |auth| {
                     auth_holder = auth;
                     expected_bot_id = value.flow.bot_id;
@@ -143,18 +194,20 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     if (auth_holder) |*saved| {
-        const saved_dc = saved.key.dc;
         try client.openSaved(saved);
         try client.verifyBot(credentials.api_id, expected_bot_id);
-        std.debug.print("Restored authorization on DC {d}; subscribing for {d}s.\n", .{ saved_dc, seconds });
+        std.debug.print("Restored bot authorization. Subscribing to updates.\n", .{});
     } else {
         try client.open(dc);
-        const bot_id = client.authorizeBot(credentials) catch |err| {
-            if (client.last_rpc_error) |code| std.debug.print("Authorization RPC error: {d}, retry_after={any}s\n", .{ code, client.retry_after_seconds });
-            if (client.migration_dc) |dc_target| std.debug.print("Authorization requires DC {d}\n", .{dc_target});
+        _ = client.authorizeBot(credentials) catch |err| {
+            if (client.retry_after_seconds != null) {
+                std.debug.print("Authorization rate limited.\n", .{});
+            } else if (client.migration_dc != null) {
+                std.debug.print("Authorization requires DC migration.\n", .{});
+            }
             return err;
         };
-        std.debug.print("Authorized on DC {d} as bot {d}; subscribing for {d}s.\n", .{ dc, bot_id, seconds });
+        std.debug.print("Bot authorized. Subscribing to updates.\n", .{});
     }
 
     // Subscribe first: getState makes this connection a legitimate updates
@@ -172,32 +225,30 @@ pub fn main(init: std.process.Init) !void {
         const separator = std.mem.indexOfScalar(u8, value, ':') orelse return error.InvalidChannelReference;
         obs.channel_id = std.fmt.parseInt(i64, value[0..separator], 10) catch return error.InvalidChannelReference;
         obs.access_hash = std.fmt.parseInt(i64, value[separator + 1 ..], 10) catch return error.InvalidChannelReference;
-        std.debug.print("Seeded channel reference {d} from the environment.\n", .{obs.channel_id.?});
+        std.debug.print("Using configured channel reference.\n", .{});
     }
     const until = loop.now() + seconds * std.time.ns_per_s;
     while (loop.now() < until) {
         if (state != null and diff_request == null) {
             diff_request = try client.request(zmt.api.update_sync.GetDifference{ .state = state.?, .pts_limit = 100 }, loop.now() + timeout);
-            std.debug.print("Requested getDifference from pts {d}, seq {d}, date {d}.\n", .{ state.?.pts, state.?.seq, state.?.date });
+            std.debug.print("Requested getDifference.\n", .{});
         }
         // Once a channel reference is known, ask for its own difference: channel
         // history never appears in the global getDifference. Three rounds: full
         // history from pts 1, an up-to-date check from the cursor, then a
         // deliberately stale cursor to force the recovery path.
-        if (channel_diff_request == null and obs.channel_id != null and channel_diff_round < 3) {
-            if (channel_diff_round == 2 and obs.seeded and obs.cursor.pts > 5) {
-                obs.cursor.pts -= 5;
-                std.debug.print("Simulated missed updates: cursor rewound to {d}.\n", .{obs.cursor.pts});
-            }
-            const from_pts: i32 = if (channel_diff_round == 0) 1 else obs.cursor.pts;
+        if (channel_diff_request == null and obs.channel_id != null and
+            channel_diff_round < 3 and (channel_diff_round == 0 or obs.seeded))
+        {
+            const from_pts = obs.requestPts(channel_diff_round);
             channel_diff_request = try client.request(zmt.api.channel_sync.GetChannelDifference{
                 .channel = .{ .channel = .{ .channel_id = obs.channel_id.?, .access_hash = obs.access_hash } },
                 .pts = from_pts,
                 .limit = 100,
                 .force = channel_diff_round != 1,
             }, loop.now() + timeout);
-            std.debug.print("Requested getChannelDifference for channel {d} from pts {d}.\n", .{ obs.channel_id.?, from_pts });
             channel_diff_round += 1;
+            std.debug.print("Requested getChannelDifference round {d}.\n", .{channel_diff_round});
         }
         const events = (try client.next(@min(until, loop.now() + 100 * std.time.ns_per_ms))) orelse continue;
         for (events) |event| {
@@ -209,29 +260,20 @@ pub fn main(init: std.process.Init) !void {
                     if (result.request_message_id == state_request) {
                         const bytes = switch (response.completed) {
                             .success => |value| value,
-                            .rpc_error => |failure| {
-                                std.debug.print("getState failed: code {d} {s}\n", .{ failure.code, failure.message });
-                                return error.StateRejected;
-                            },
+                            .rpc_error => return error.StateRejected,
                         };
                         state = try zmt.api.messages.State.decode(bytes, .{});
-                        std.debug.print("Subscribed at pts {d}, seq {d}, date {d}.\n", .{ state.?.pts, state.?.seq, state.?.date });
+                        std.debug.print("Subscribed to updates.\n", .{});
                     } else if (diff_request != null and result.request_message_id == diff_request.?) {
                         const bytes = switch (response.completed) {
                             .success => |value| value,
-                            .rpc_error => |failure| {
-                                std.debug.print("getDifference failed: code {d} {s}\n", .{ failure.code, failure.message });
-                                return error.DifferenceRejected;
-                            },
+                            .rpc_error => return error.DifferenceRejected,
                         };
                         reportDifference(bytes, &obs);
                     } else if (channel_diff_request != null and result.request_message_id == channel_diff_request.?) {
                         const bytes = switch (response.completed) {
                             .success => |value| value,
-                            .rpc_error => |failure| {
-                                std.debug.print("getChannelDifference failed: code {d} {s}\n", .{ failure.code, failure.message });
-                                return error.ChannelDifferenceRejected;
-                            },
+                            .rpc_error => return error.ChannelDifferenceRejected,
                         };
                         reportChannelDifference(bytes, &obs);
                         channel_diff_request = null;
@@ -244,7 +286,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     if (state == null) return error.StateTimeout;
-    std.debug.print("Channel observation finished: channels={d}, channel updates={d}, cursor pts={d}, gaps={d}, duplicates={d}.\n", .{ obs.channels, obs.updates, obs.cursor.pts, obs.gaps, obs.duplicates });
+    std.debug.print("{f}\n", .{obs.stats});
 }
 
 fn reportPage(page: zmt.api.update_sync.Difference.Page, obs: *Obs) void {
@@ -257,13 +299,12 @@ fn reportPage(page: zmt.api.update_sync.Difference.Page, obs: *Obs) void {
 fn reportChat(chat: zmt.api.updates.Chat, obs: *Obs) void {
     switch (chat) {
         .channel => |channel| {
-            obs.channels += 1;
-            std.debug.print("Channel {d} title=\"{s}\" access_hash={d} flags=0x{x:0>8} flags2=0x{x:0>8}.\n", .{ channel.id, channel.title, channel.access_hash, channel.flags, channel.flags2 });
+            obs.stats.channels += 1;
             if (channel.access_hash != 0) obs.remember(channel.id, channel.access_hash);
         },
         .channel_forbidden => |channel| {
-            obs.channels += 1;
-            std.debug.print("ChannelForbidden {d} title=\"{s}\" access_hash={d} flags=0x{x:0>8}.\n", .{ channel.id, channel.title, channel.access_hash, channel.flags });
+            obs.stats.channels += 1;
+            obs.stats.forbidden += 1;
             if (channel.access_hash != 0) obs.remember(channel.id, channel.access_hash);
         },
         else => {},
@@ -283,9 +324,8 @@ fn reportUpdates(value: zmt.api.updates.Updates, obs: *Obs) void {
     }
 }
 
-/// Walks a `channelDifference` body and names the first nested constructor the
-/// subset rejects. It stops at that element: a reader cannot skip a value it
-/// could not decode, so later offsets would be meaningless.
+/// Report the first field that failed to decode. Later offsets cannot be
+/// trusted once the reader encounters a value of unknown size.
 fn locateChannelDifference(bytes: []const u8) void {
     var r: zmt.tl.Reader = .{ .input = bytes };
     const tag = r.readInt(u32) catch |err| {
@@ -296,7 +336,6 @@ fn locateChannelDifference(bytes: []const u8) void {
         std.debug.print("  outer flags at byte 4: {s}\n", .{@errorName(err)});
         return;
     };
-    std.debug.print("  outer tag 0x{x:0>8} flags=0x{x:0>8} (timeout={any}).\n", .{ tag, flags, flags & 0x2 != 0 });
     switch (tag) {
         zmt.api.constructor_ids.@"updates.channelDifferenceEmpty" => { // channelDifferenceEmpty
             _ = r.readInt(i32) catch return; // pts
@@ -320,7 +359,7 @@ fn locateChannelDifference(bytes: []const u8) void {
             }
             const dialog_at = r.position;
             _ = zmt.api.channel_sync.Dialog.decodePrefix(&r, .{}) catch |err| {
-                std.debug.print("  dialog byte {d}: {s}; word 0x{x:0>8}.\n", .{ dialog_at, @errorName(err), wordAt(r.input, dialog_at) });
+                std.debug.print("  dialog byte {d}: {s}.\n", .{ dialog_at, @errorName(err) });
                 return;
             };
             if (!locateVector(zmt.api.channel_sync.Message, &r, "messages")) return;
@@ -331,7 +370,7 @@ fn locateChannelDifference(bytes: []const u8) void {
     }
 }
 
-fn locateVector(comptime T: type, r: *zmt.tl.Reader, label: []const u8) bool {
+fn locateVector(comptime T: type, r: *zmt.tl.Reader, comptime label: []const u8) bool {
     const header_at = r.position;
     const count = r.readVectorHeader(4096) catch |err| {
         std.debug.print("  {s} header byte {d}: {s}\n", .{ label, header_at, @errorName(err) });
@@ -340,51 +379,61 @@ fn locateVector(comptime T: type, r: *zmt.tl.Reader, label: []const u8) bool {
     for (0..count) |index| {
         const start = r.position;
         _ = T.decodePrefix(r, .{}) catch |err| {
-            std.debug.print("  {s} [{d}/{d}] byte {d}: {s}; word 0x{x:0>8}.\n", .{ label, index + 1, count, start, @errorName(err), wordAt(r.input, start) });
+            std.debug.print("  {s} [{d}/{d}] byte {d}: {s}.\n", .{
+                label,
+                index + 1,
+                count,
+                start,
+                @errorName(err),
+            });
             return false;
         };
     }
     return true;
 }
 
-/// Prints the response body so an unexpected nested constructor can be decoded
-/// by hand against the pinned schema instead of guessed at.
-fn dumpHex(bytes: []const u8) void {
-    std.debug.print("  body ({d} bytes):\n", .{bytes.len});
-    for (bytes, 0..) |byte, index| {
-        if (index % 16 == 0) std.debug.print("    {x:0>4}: ", .{index});
-        std.debug.print("{x:0>2} ", .{byte});
-        if (index % 16 == 15 or index + 1 == bytes.len) std.debug.print("\n", .{});
-    }
-}
-
-fn wordAt(input: []const u8, at: usize) u32 {
-    return if (at + 4 <= input.len) std.mem.readInt(u32, input[at..][0..4], .little) else 0;
-}
-
-/// Decodes `updates.getChannelDifference` and reports how much channel
-/// history the server returned; a decode failure names its raw constructor
-/// instead of aborting the observation.
+/// A failed decode must leave the observation cursor unchanged.
 fn reportChannelDifference(bytes: []const u8, obs: *Obs) void {
-    var reader: zmt.tl.Reader = .{ .input = bytes };
-    const difference = zmt.api.channel_sync.Difference.decodePrefix(&reader, .{}) catch |err| {
-        std.debug.print("getChannelDifference outside the text subset: {s}.\n", .{@errorName(err)});
+    const difference = zmt.api.channel_sync.Difference.decode(bytes, .{}) catch |err| {
+        obs.stats.decode_errors += 1;
+        std.debug.print("getChannelDifference decode failed: {s}.\n", .{@errorName(err)});
         locateChannelDifference(bytes);
-        dumpHex(bytes);
         return;
     };
     switch (difference) {
-        .empty => std.debug.print("Channel difference empty: final={any} pts={d}.\n", .{ difference.empty.final, difference.empty.pts }),
+        .empty => |page| {
+            obs.adopt(page.pts);
+            std.debug.print("Channel difference empty.\n", .{});
+        },
         .slice => |page| reportChannelPage(page, obs, "slice"),
         .complete => |page| reportChannelPage(page, obs, "complete"),
-        .too_long => |value| std.debug.print("Channel difference too long: final={any} dialog pts={any} messages={d}.\n", .{ value.final, value.dialog.pts, value.messages.count }),
+        .too_long => |value| {
+            const peer = value.dialog.peer;
+            if (peer == .channel and peer.channel == obs.channel_id) {
+                if (value.dialog.pts) |pts| obs.adopt(pts);
+            }
+            std.debug.print("Channel difference too long: messages={d}.\n", .{
+                value.messages.count,
+            });
+        },
     }
 }
 
-fn reportChannelPage(page: zmt.api.channel_sync.Difference.Page, obs: *Obs, kind: []const u8) void {
-    std.debug.print("Channel difference {s}: final={any} pts={d} new_messages={d} other_updates={d} chats={d} users={d}.\n", .{ kind, page.final, page.pts, page.new_messages.count, page.other_updates.count, page.chats.count, page.users.count });
-    var messages = page.new_messages.iterator();
-    while (messages.next() catch null) |message| std.debug.print("  channel message id={d}.\n", .{messageId(message)});
+fn reportChannelPage(
+    page: zmt.api.channel_sync.Difference.Page,
+    obs: *Obs,
+    comptime kind: []const u8,
+) void {
+    std.debug.print(
+        "Channel difference {s}: new_messages={d} other_updates={d} chats={d} users={d}.\n",
+        .{
+            kind,
+            page.new_messages.count,
+            page.other_updates.count,
+            page.chats.count,
+            page.users.count,
+        },
+    );
     var chats = page.chats.iterator();
     while (chats.next() catch null) |chat| reportChat(chat, obs);
     var items = page.other_updates.iterator();
@@ -394,11 +443,12 @@ fn reportChannelPage(page: zmt.api.channel_sync.Difference.Page, obs: *Obs, kind
 
 fn reportDifference(bytes: []const u8, obs: *Obs) void {
     const difference = zmt.api.update_sync.Difference.decode(bytes, .{}) catch |err| {
-        std.debug.print("getDifference response outside the text subset: {s}; raw tag 0x{x:0>8}.\n", .{ @errorName(err), if (bytes.len >= 4) std.mem.readInt(u32, bytes[0..4], .little) else 0 });
+        obs.stats.decode_errors += 1;
+        std.debug.print("getDifference decode failed: {s}.\n", .{@errorName(err)});
         return;
     };
     switch (difference) {
-        .empty => std.debug.print("Difference empty: date={d}, seq={d}.\n", .{ difference.empty.date, difference.empty.seq }),
+        .empty => std.debug.print("Difference empty.\n", .{}),
         .slice => |page| {
             std.debug.print("Difference slice received.\n", .{});
             reportPage(page, obs);
@@ -413,43 +463,25 @@ fn reportDifference(bytes: []const u8, obs: *Obs) void {
 
 fn reportChannelUpdate(item: zmt.api.updates.Update, obs: *Obs) void {
     switch (item) {
-        .new_channel_message => |value| {
-            obs.updates += 1;
-            obs.track(value.pts, value.pts_count);
-            std.debug.print("new_channel_message pts={d} pts_count={d} message_id={d}.\n", .{ value.pts, value.pts_count, messageId(value.message) });
+        .new_channel_message => {
+            obs.stats.new += 1;
+            obs.track(item);
         },
-        .edit_channel_message => |value| {
-            obs.updates += 1;
-            obs.track(value.pts, value.pts_count);
-            std.debug.print("edit_channel_message pts={d} pts_count={d} message_id={d}.\n", .{ value.pts, value.pts_count, messageId(value.message) });
+        .edit_channel_message => {
+            obs.stats.edits += 1;
+            obs.track(item);
         },
-        .delete_channel_messages => |value| {
-            obs.updates += 1;
-            obs.track(value.pts, value.pts_count);
-            std.debug.print("delete_channel_messages channel={d} pts={d} pts_count={d}.\n", .{ value.channel_id, value.pts, value.pts_count });
+        .delete_channel_messages => {
+            obs.stats.deletions += 1;
+            obs.track(item);
         },
-        .channel_too_long => |value| {
-            obs.updates += 1;
-            std.debug.print("channel_too_long channel={d} pts={any}.\n", .{ value.channel_id, value.pts });
-        },
-        .channel => |value| {
-            obs.updates += 1;
-            std.debug.print("updateChannel channel={d}.\n", .{value.channel_id});
-        },
+        .channel_too_long => obs.stats.too_long += 1,
+        .channel => obs.stats.changes += 1,
         else => {},
     }
 }
 
-fn messageId(message: zmt.api.updates.Message) i32 {
-    return switch (message) {
-        .empty => |value| value.id,
-        .text => |value| value.id,
-        .media => |value| value.id,
-        .service => |value| value.id,
-    };
-}
-
-fn fatal(phase: []const u8, err: anyerror) noreturn {
+fn fatal(comptime phase: []const u8, err: anyerror) noreturn {
     std.debug.print("Fatal cleanup error ({s}): {s}\n", .{ phase, @errorName(err) });
     std.process.exit(1);
 }
@@ -457,4 +489,79 @@ fn fatal(phase: []const u8, err: anyerror) noreturn {
 fn readConfig(file: std.Io.File, io: std.Io) ![]u8 {
     var reader = file.reader(io, &.{});
     return reader.interface.allocRemaining(std.heap.page_allocator, .limited(4096));
+}
+
+test "channel probe keeps references and cursor values out of the summary" {
+    var obs: Obs = .{};
+    reportChat(.{ .channel_forbidden = .{
+        .flags = 0,
+        .id = 123456,
+        .access_hash = 654321,
+        .title = "Private channel",
+        .until_date = null,
+    } }, &obs);
+    const message: zmt.api.updates.Message = .{ .empty = .{
+        .id = 98765,
+        .peer = .{ .channel = 123456 },
+    } };
+    const update: zmt.api.updates.Update = .{ .new_channel_message = .{
+        .message = message,
+        .pts = 54321,
+        .pts_count = 1,
+    } };
+    reportChannelUpdate(update, &obs);
+    reportChannelUpdate(update, &obs);
+    reportChannelUpdate(.{ .edit_channel_message = .{
+        .message = message,
+        .pts = 54325,
+        .pts_count = 1,
+    } }, &obs);
+    try std.testing.expectEqual(@as(?i64, 123456), obs.channel_id);
+    try std.testing.expectEqual(654321, obs.access_hash);
+    try std.testing.expectEqual(54325, obs.cursor.pts);
+
+    var buffer: [256]u8 = undefined;
+    const summary = try std.fmt.bufPrint(&buffer, "{f}", .{obs.stats});
+    try std.testing.expectEqualStrings(
+        "Channel observation finished: channels=1 forbidden=1 " ++
+            "new=2 edits=1 deletions=0 too_long=0 changes=0 " ++
+            "gaps=1 duplicates=1 rejected=0 decode_errors=0.",
+        summary,
+    );
+}
+
+test "channel probe counts malformed differences without advancing its cursor" {
+    var obs: Obs = .{};
+    obs.adopt(12345);
+    try std.testing.expectEqual(1, obs.requestPts(0));
+    try std.testing.expectEqual(12345, obs.requestPts(1));
+    try std.testing.expectEqual(12340, obs.requestPts(2));
+    reportChannelDifference("synthetic private payload", &obs);
+    reportDifference("synthetic private payload", &obs);
+    try std.testing.expectEqual(12345, obs.cursor.pts);
+    try std.testing.expectEqual(2, obs.stats.decode_errors);
+}
+
+test "only complete responses and updates for the selected channel advance the probe" {
+    var obs: Obs = .{};
+    obs.remember(101, 202);
+    var bytes: [16]u8 = @splat(0);
+    var writer: zmt.tl.Writer = .{ .output = &bytes };
+    try writer.writeInt(u32, zmt.api.constructor_ids.@"updates.channelDifferenceEmpty");
+    try writer.writeInt(u32, 1);
+    try writer.writeInt(i32, 42);
+    reportChannelDifference(&bytes, &obs);
+    try std.testing.expect(!obs.seeded);
+    try std.testing.expectEqual(1, obs.stats.decode_errors);
+    reportChannelDifference(try writer.written(), &obs);
+    try std.testing.expect(obs.seeded);
+    try std.testing.expectEqual(42, obs.cursor.pts);
+    reportChannelUpdate(.{ .new_channel_message = .{
+        .message = .{ .empty = .{ .id = 1, .peer = .{ .channel = 303 } } },
+        .pts = 97,
+        .pts_count = 1,
+    } }, &obs);
+    obs.adopt(41);
+    try std.testing.expectEqual(42, obs.cursor.pts);
+    try std.testing.expectEqual(0, obs.stats.gaps);
 }
