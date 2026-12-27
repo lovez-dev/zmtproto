@@ -970,6 +970,30 @@ pub fn SessionWithClient(comptime Client: type) type {
             return receipt.ids()[0];
         }
 
+        pub fn sendVoice(
+            self: *Self,
+            options: media.Options,
+            item: media.Item,
+            until: u64,
+        ) !i32 {
+            const account = try self.ready();
+            if (item.kind != .voice) return error.InvalidMedia;
+            const receipt = try self.sendItems(account, options, &.{item}, until);
+            return receipt.ids()[0];
+        }
+
+        pub fn sendVideo(
+            self: *Self,
+            options: media.Options,
+            item: media.Item,
+            until: u64,
+        ) !i32 {
+            const account = try self.ready();
+            if (item.kind != .video) return error.InvalidMedia;
+            const receipt = try self.sendItems(account, options, &.{item}, until);
+            return receipt.ids()[0];
+        }
+
         /// All items share one send journal. IDs in the receipt follow input order.
         pub fn sendAlbum(
             self: *Self,

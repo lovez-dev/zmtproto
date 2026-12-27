@@ -101,10 +101,19 @@ pub fn resolveMedia(
     try options.control.check(router);
     var attributes: [upload.max_document_attributes]api.DocumentAttribute = undefined;
     defer std.crypto.secureZero(u8, output);
+    const input = try media.toTl(&attributes);
+    // uploadMedia may omit the caller's spoiler flag in its resolved reference.
+    const spoiler = switch (input) {
+        .inputMediaUploadedPhoto => |photo| photo.spoiler,
+        .inputMediaUploadedDocument => |document| document.spoiler,
+        .inputMediaPhoto => |photo| photo.spoiler,
+        .inputMediaDocument => |document| document.spoiler,
+        else => false,
+    };
     const body = try router.call(options.dc, api.MessagesUploadMedia{
         .flags = 0,
         .peer = options.peer,
-        .media = try media.toTl(&attributes),
+        .media = input,
     }, output, options.control.deadline);
     const result = try api.MessageMedia.decode(body, limits);
     var owned: ResolvedMedia = undefined;
@@ -117,7 +126,7 @@ pub fn resolveMedia(
                 .id = photo.photo.id,
                 .access_hash = photo.photo.access_hash,
                 .reference_len = photo.photo.file_reference.len,
-                .spoiler = value.spoiler,
+                .spoiler = spoiler or value.spoiler,
             };
             break :blk photo.photo.file_reference;
         },
@@ -129,7 +138,7 @@ pub fn resolveMedia(
                 .id = document.document.id,
                 .access_hash = document.document.access_hash,
                 .reference_len = document.document.file_reference.len,
-                .spoiler = value.spoiler,
+                .spoiler = spoiler or value.spoiler,
             };
             break :blk document.document.file_reference;
         },

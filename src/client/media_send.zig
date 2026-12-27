@@ -24,6 +24,8 @@ pub const Item = struct {
             mime_type: []const u8 = "application/octet-stream",
             force_file: bool = true,
         },
+        voice: upload.Voice,
+        video: upload.Video,
     },
 };
 
@@ -58,7 +60,15 @@ fn validateItems(io: std.Io, options: Options, items: []const Item) !void {
         try upload.state.basename(item.name);
         try peers.validateText(item.name);
         if (item.caption.len != 0) try peers.validateText(item.caption);
-        if (item.kind == .document) try validateMime(item.kind.document.mime_type);
+        switch (item.kind) {
+            .photo => {},
+            .document => |document| try validateMime(document.mime_type),
+            .voice => |voice| {
+                if (items.len != 1) return error.InvalidMedia;
+                try voice.validate();
+            },
+            .video => |video| try video.validate(),
+        }
 
         const stat = try item.file.stat(io);
         if (stat.kind != .file) return error.InvalidSource;
@@ -66,19 +76,66 @@ fn validateItems(io: std.Io, options: Options, items: []const Item) !void {
     }
 }
 
-fn mediaOf(uploaded: *const files.Uploaded, item: Item) files.Media {
+fn mediaOf(file: upload.InputFile, item: Item) files.Media {
     return switch (item.kind) {
         .photo => |photo| .{ .photo = .{
-            .file = uploaded.inputFile(item.name),
+            .file = file,
             .spoiler = photo.spoiler,
         } },
         .document => |document| .{ .document = .{
-            .file = uploaded.inputFile(item.name),
+            .file = file,
             .mime_type = document.mime_type,
             .file_name = item.name,
             .force_file = document.force_file,
         } },
+        .voice => |voice| .{ .document = .{
+            .file = file,
+            .mime_type = upload.Voice.mime_type,
+            .file_name = item.name,
+            .playback = .{ .voice = voice },
+        } },
+        .video => |video| .{ .document = .{
+            .file = file,
+            .mime_type = upload.Video.mime_type,
+            .file_name = item.name,
+            .playback = .{ .video = video },
+        } },
     };
+}
+
+// The send journal does not exist until all parts are uploaded. Bind every
+// checkpoint to the entire playback request, including later album items.
+// Keep the original session fingerprint for existing photo/document transfers.
+fn uploadSession(binding: [32]u8, items: []const Item, silent: bool, scratch: []u8) ![32]u8 {
+    for (items) |item| {
+        if (item.kind == .voice or item.kind == .video) break;
+    } else return binding;
+
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update("zmtproto playback upload v1");
+    hash.update(&binding);
+    hash.update(&.{ @intFromBool(silent), @intCast(items.len) });
+    for (items) |item| {
+        // Use the same TL encoder as the send with fixed placeholders for the
+        // file ID, part count and checksum supplied later by uploadFile.
+        const media = mediaOf(.{ .small = .{
+            .id = 1,
+            .parts = 1,
+            .name = item.name,
+            .md5_checksum = "",
+        } }, item);
+        var writer: zmt.tl.Writer = .{ .output = scratch };
+        switch (media) {
+            .photo => |photo| try (try photo.toTl()).encode(&writer),
+            .document => |document| try document.encode(&writer),
+            .existing => unreachable,
+        }
+        try writer.writeString(item.caption);
+        hash.update(try writer.written());
+    }
+    var result: [32]u8 = undefined;
+    hash.final(&result);
+    return result;
 }
 
 /// Uploads all borrowed files and submits one media message or a 2..10 item
@@ -107,6 +164,7 @@ pub fn send(
         std.crypto.secureZero(u8, response);
         allocator.free(response);
     }
+    const upload_session = try uploadSession(binding, items, options.silent, response);
     var lanes = [_]files.Lane{.{
         .part = response[0..options.part_size],
         .response = response[options.part_size..][0..256],
@@ -132,13 +190,13 @@ pub fn send(
 
         uploaded[index] = try files.uploadFile(router, io, item.file, &lanes, .{
             .dc = dc,
-            .session = binding,
+            .session = upload_session,
             .part_size = options.part_size,
             .control = control,
             .store = &upload_store,
         });
         media_items[index] = .{
-            .media = mediaOf(&uploaded[index], item),
+            .media = mediaOf(uploaded[index].inputFile(item.name), item),
             .caption = item.caption,
             .random_id = uploaded[index].state.random_id,
             .upload_dc = uploaded[index].state.dc,
@@ -211,6 +269,116 @@ test "media send validates the whole album before any upload or durable state" {
 
     try testing.expectEqual(0, router.part_calls);
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "send.lock", .{}));
+}
+
+test "resolving a video reference preserves a requested spoiler absent from the response" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var store = try files.Store.init(testing.io, tmp.dir, "send.state", "send.lock");
+    defer store.deinit();
+    var router: Fake = .{};
+    var output: [4096]u8 = undefined;
+    var resolved = try files.resolveMedia(&router, .{ .document = .{
+        .file = .{ .big = .{ .id = -5, .parts = 24, .name = "clip.mp4" } },
+        .mime_type = upload.Video.mime_type,
+        .file_name = "clip.mp4",
+        .playback = .{ .video = .{ .width = 320, .height = 240, .duration = 1, .spoiler = true } },
+    } }, &output, .{
+        .dc = 2,
+        .peer = .{ .inputPeerSelf = .{} },
+        .session = @splat(1),
+        .control = .{ .deadline = 100 },
+        .journal = &store,
+    });
+    defer resolved.clear();
+    const reference = resolved.inputMedia().inputMediaDocument;
+    try testing.expect(reference.spoiler);
+    try testing.expectEqual(4, reference.flags);
+}
+
+test "voice and video reject invalid metadata and voice albums before the first upload" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const file = try source(tmp.dir, testing.io, "payload");
+    defer file.close(testing.io);
+    var router: Fake = .{};
+    var voice: Item = .{
+        .file = file,
+        .name = "note.ogg",
+        .kind = .{ .voice = .{ .duration = 0 } },
+    };
+    try testing.expectError(error.InvalidLength, testSend(&router, tmp.dir, &.{voice}));
+    voice.kind.voice.duration = 1;
+    try testing.expectError(error.InvalidMedia, testSend(&router, tmp.dir, &.{ voice, voice }));
+    var video: Item = .{
+        .file = file,
+        .name = "clip.mp4",
+        .kind = .{ .video = .{ .duration = 1.5, .width = 0, .height = 240 } },
+    };
+    try testing.expectError(error.InvalidLength, testSend(&router, tmp.dir, &.{video}));
+    video.kind.video.width = 320;
+    video.kind.video.duration = std.math.nan(f64);
+    try testing.expectError(error.InvalidLength, testSend(&router, tmp.dir, &.{video}));
+    try testing.expectEqual(0, router.part_calls);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "send.lock", .{}));
+}
+
+test "voice resume binds waveform, duration and media kind before uploading more parts" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const payload: *const [1025]u8 = &@splat('x');
+    const file = try source(tmp.dir, testing.io, payload);
+    defer file.close(testing.io);
+    const note: Item = .{
+        .file = file,
+        .name = "note.ogg",
+        .kind = .{ .voice = .{ .duration = 4, .waveform = "\x01" } },
+    };
+    var router: Fake = .{ .content = payload, .fail_part = 1 };
+    try testing.expectError(error.Disconnected, testSend(&router, tmp.dir, &.{note}));
+    const attempts = router.part_calls;
+    router.fail_part = null;
+    var changed = note;
+    changed.kind.voice.waveform = "\x02";
+    try testing.expectError(error.ResumeMismatch, testSend(&router, tmp.dir, &.{changed}));
+    changed = note;
+    changed.kind.voice.duration += 1;
+    try testing.expectError(error.ResumeMismatch, testSend(&router, tmp.dir, &.{changed}));
+    changed.kind = .{ .document = .{ .mime_type = upload.Voice.mime_type, .force_file = false } };
+    try testing.expectError(error.ResumeMismatch, testSend(&router, tmp.dir, &.{changed}));
+    try testing.expectEqual(attempts, router.part_calls);
+    try testing.expectEqual(0, router.send_calls);
+
+    router.fail_send = true;
+    try testing.expectError(error.SendUncertain, testSend(&router, tmp.dir, &.{note}));
+    try testing.expectError(error.SendUncertain, testSend(&router, tmp.dir, &.{note}));
+    try testing.expectEqual(1, router.part_counts[0]);
+    try testing.expectEqual(1, router.part_counts[1]);
+    try testing.expectEqual(1, router.send_calls);
+}
+
+test "video metadata in later album items is bound from the first upload checkpoint" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const file = try source(tmp.dir, testing.io, "payload");
+    defer file.close(testing.io);
+    const photo: Item = .{ .file = file, .name = "photo.jpg", .kind = .{ .photo = .{} } };
+    const clip: Item = .{
+        .file = file,
+        .name = "clip.mp4",
+        .kind = .{ .video = .{ .duration = 1.5, .width = 320, .height = 240 } },
+    };
+    var router: Fake = .{ .content = "payload", .fail_part = 0 };
+    try testing.expectError(error.Disconnected, testSend(&router, tmp.dir, &.{ photo, clip }));
+    var changed = clip;
+    changed.kind.video.duration = 1.75;
+    try testing.expectError(error.ResumeMismatch, testSend(&router, tmp.dir, &.{ photo, changed }));
+    changed = clip;
+    changed.kind.video.spoiler = true;
+    try testing.expectError(error.ResumeMismatch, testSend(&router, tmp.dir, &.{ photo, changed }));
+    try testing.expectError(error.ResumeMismatch, testSend(&router, tmp.dir, &.{photo}));
+    try testing.expectEqual(1, router.part_calls);
+    try testing.expectEqual(0, router.album_calls);
 }
 
 test "a missing confirmation stays unknown across resume without another send" {

@@ -11,7 +11,7 @@ const Sample = struct {
     name: []const u8,
     bytes: []const u8,
     caption: []const u8,
-    document: bool = false,
+    kind: @FieldType(integration.media.Item, "kind") = .{ .photo = .{} },
 
     fn open(self: Sample, dir: std.Io.Dir) !integration.media.Item {
         const file = try dir.createFile(testing.io, self.name, .{ .read = true });
@@ -22,21 +22,44 @@ const Sample = struct {
             .file = file,
             .name = self.name,
             .caption = self.caption,
-            .kind = if (self.document) .{ .document = .{} } else .{ .photo = .{} },
+            .kind = self.kind,
         };
     }
 
     fn checkUpload(self: Sample, media: full.InputMedia) !void {
-        const input = if (self.document) blk: {
+        const input = if (self.kind != .photo) blk: {
             try testing.expect(media == .inputMediaUploadedDocument);
             const doc = media.inputMediaUploadedDocument;
-            try testing.expect(doc.force_file and doc.thumb == null);
-            try testing.expectEqualStrings("application/octet-stream", doc.mime_type);
+            try testing.expect(doc.thumb == null);
+            try testing.expectEqual(self.kind == .document, doc.force_file);
             var attributes = doc.attributes.iterator();
             const attribute = try attributes.next() orelse return error.MissingFileName;
             try testing.expect(attribute == .documentAttributeFilename);
             const name = attribute.documentAttributeFilename.file_name;
             try testing.expectEqualStrings(self.name, name);
+            switch (self.kind) {
+                .photo => unreachable,
+                .document => {
+                    try testing.expectEqualStrings("application/octet-stream", doc.mime_type);
+                },
+                .voice => {
+                    try testing.expectEqualStrings("audio/ogg", doc.mime_type);
+                    try testing.expectEqual(0, doc.flags);
+                    const audio = (try attributes.next()).?.documentAttributeAudio;
+                    try testing.expect(audio.voice and audio.duration == 7);
+                    try testing.expectEqual(1028, audio.flags);
+                    try testing.expectEqualSlices(u8, &.{ 0x1f, 0x03 }, audio.waveform.?);
+                },
+                .video => {
+                    try testing.expectEqualStrings("video/mp4", doc.mime_type);
+                    try testing.expectEqual(40, doc.flags);
+                    try testing.expect(doc.spoiler and doc.nosound_video);
+                    const clip = (try attributes.next()).?.documentAttributeVideo;
+                    try testing.expectEqual(10, clip.flags);
+                    try testing.expect(clip.supports_streaming and clip.nosound);
+                    try testing.expect(clip.duration == 2.75 and clip.w == 640 and clip.h == 360);
+                },
+            }
             try testing.expect(try attributes.next() == null);
             break :blk doc.file;
         } else blk: {
@@ -58,7 +81,26 @@ const document: Sample = .{
     .name = "test.bin",
     .bytes = "file\x00data",
     .caption = "document",
-    .document = true,
+    .kind = .{ .document = .{} },
+};
+const voice: Sample = .{
+    .name = "voice.ogg",
+    .bytes = "ogg bytes",
+    .caption = "voice",
+    .kind = .{ .voice = .{ .duration = 7, .waveform = &.{ 0x1f, 0x03 } } },
+};
+const video: Sample = .{
+    .name = "video.mp4",
+    .bytes = "mp4 bytes",
+    .caption = "video",
+    .kind = .{ .video = .{
+        .duration = 2.75,
+        .width = 640,
+        .height = 360,
+        .supports_streaming = true,
+        .no_sound = true,
+        .spoiler = true,
+    } },
 };
 const album = [_]Sample{
     .{ .name = "first.jpg", .bytes = "first", .caption = "one" },
@@ -76,6 +118,10 @@ const steps = [_]Step{
     .{ .resolve = 0 },
     .{ .resolve = 1 },
     .multi,
+    .{ .part = voice },
+    .{ .single = voice },
+    .{ .part = video },
+    .{ .single = video },
 };
 pub const count: usize = steps.len;
 
@@ -94,8 +140,13 @@ pub fn answer(index: usize, body: []const u8, writer: *Writer) !void {
             try testing.expect(query.random_id != 0);
             try testing.expectEqualStrings(sample.caption, query.message);
             try sample.checkUpload(query.media);
-            const id: i32 = if (sample.document) 57 else 56;
-            const pts: i32 = if (sample.document) 18 else 17;
+            const id: i32 = switch (sample.kind) {
+                .photo => 56,
+                .document => 57,
+                .voice => 60,
+                .video => 61,
+            };
+            const pts = id - 39;
             try writer.writeInt(u32, tags.updateShortSentMessage);
             for ([_]i32{ 2, id, pts, 1, 1005 }) |value| try writer.writeInt(i32, value);
         },
@@ -154,6 +205,17 @@ fn answerAlbum(body: []const u8, writer: *Writer) !void {
     try writer.writeInt(i32, 4);
 }
 
+const PlaybackCapture = struct {
+    count: usize = 0,
+
+    fn update(raw: ?*anyopaque, value: zmt.api.updates.Updates) !void {
+        const self: *PlaybackCapture = @ptrCast(@alignCast(raw.?));
+        try testing.expect(value == .short_sent_message and value.short_sent_message.out);
+        try testing.expectEqual(@as(i32, @intCast(60 + self.count)), value.short_sent_message.id);
+        self.count += 1;
+    }
+};
+
 pub fn exercise(session: anytype, deadline: u64) !void {
     var sources = testing.tmpDir(.{});
     defer sources.cleanup();
@@ -196,4 +258,37 @@ pub fn exercise(session: anytype, deadline: u64) !void {
         .state_dir = album_state.dir,
     }, &items, deadline);
     try testing.expectEqualSlices(i32, &.{ 58, 59 }, receipt.ids());
+
+    var capture: PlaybackCapture = .{};
+    const handlers = session.handlers;
+    defer session.handlers = handlers;
+    session.handlers = .{ .context = &capture, .on_updates = PlaybackCapture.update };
+    var voice_state = testing.tmpDir(.{ .iterate = true });
+    defer voice_state.cleanup();
+    var video_state = testing.tmpDir(.{ .iterate = true });
+    defer video_state.cleanup();
+    const note = try voice.open(sources.dir);
+    defer note.file.close(testing.io);
+    const clip = try video.open(sources.dir);
+    defer clip.file.close(testing.io);
+    const note_options: integration.media.Options = .{
+        .peer = .self,
+        .state_dir = voice_state.dir,
+    };
+    const clip_options: integration.media.Options = .{
+        .peer = .self,
+        .state_dir = video_state.dir,
+    };
+    try testing.expectError(error.InvalidMedia, session.sendVoice(note_options, clip, deadline));
+    try testing.expectError(error.InvalidMedia, session.sendVideo(clip_options, note, deadline));
+    try testing.expectEqual(60, try session.sendVoice(note_options, note, deadline));
+    try testing.expectEqual(61, try session.sendVideo(clip_options, clip, deadline));
+    try testing.expectEqual(61, try session.sendVideo(clip_options, clip, deadline));
+    var changed = clip;
+    changed.kind.video.duration = 3;
+    try testing.expectError(
+        error.ResumeMismatch,
+        session.sendVideo(clip_options, changed, deadline),
+    );
+    try testing.expectEqual(2, capture.count);
 }

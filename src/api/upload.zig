@@ -195,6 +195,78 @@ pub const Sticker = struct {
     }
 };
 
+/// Ogg Opus voice note. Duration is in whole seconds. The caller packs up to
+/// 100 five-bit amplitude samples into the optional Telegram waveform.
+pub const Voice = struct {
+    pub const mime_type = "audio/ogg";
+    pub const max_waveform_bytes = (100 * 5 + 7) / 8;
+
+    duration: i32,
+    waveform: ?[]const u8 = null,
+
+    pub fn validate(self: Voice) Error!void {
+        if (self.duration <= 0) return error.InvalidLength;
+        if (self.waveform) |bytes| {
+            if (bytes.len == 0) return error.InvalidLength;
+            if (bytes.len > max_waveform_bytes) return error.LengthLimit;
+        }
+    }
+};
+
+/// Caller-prepared MP4. The SDK neither parses the stream nor moves its index.
+pub const Video = struct {
+    pub const mime_type = "video/mp4";
+
+    duration: f64,
+    width: i32,
+    height: i32,
+    supports_streaming: bool = false,
+    no_sound: bool = false,
+    spoiler: bool = false,
+
+    pub fn validate(self: Video) Error!void {
+        if (!(self.duration > 0 and self.duration <= std.math.maxInt(i32)))
+            return error.InvalidLength;
+        if (self.width <= 0 or self.height <= 0) return error.InvalidLength;
+        // MP4 visual sample entries use unsigned 16-bit pixel dimensions.
+        if (self.width > std.math.maxInt(u16) or self.height > std.math.maxInt(u16))
+            return error.LengthLimit;
+    }
+};
+
+pub const Playback = union(enum) {
+    voice: Voice,
+    video: Video,
+
+    fn attribute(self: Playback, mime: []const u8) Error!api.full.DocumentAttribute {
+        switch (self) {
+            .voice => |voice| {
+                if (!std.mem.eql(u8, mime, Voice.mime_type)) return error.InvalidLength;
+                try voice.validate();
+                return .{ .documentAttributeAudio = .{
+                    .flags = 1024 | @as(u32, if (voice.waveform != null) 4 else 0),
+                    .voice = true,
+                    .duration = voice.duration,
+                    .waveform = voice.waveform,
+                } };
+            },
+            .video => |video| {
+                if (!std.mem.eql(u8, mime, Video.mime_type)) return error.InvalidLength;
+                try video.validate();
+                return .{ .documentAttributeVideo = .{
+                    .flags = @as(u32, if (video.supports_streaming) 2 else 0) |
+                        @as(u32, if (video.no_sound) 8 else 0),
+                    .supports_streaming = video.supports_streaming,
+                    .nosound = video.no_sound,
+                    .duration = video.duration,
+                    .w = video.width,
+                    .h = video.height,
+                } };
+            },
+        }
+    }
+};
+
 pub const max_document_attributes: usize = 4;
 
 /// `inputMediaUploadedDocument` restricted to the attributes this subset emits.
@@ -209,6 +281,8 @@ pub const UploadedDocument = struct {
     /// Adds typed sticker attributes. Dimensions are required: TGS needs 512x512;
     /// WebP/WebM need positive sides up to 512, with at least one equal to 512.
     sticker: ?Sticker = null,
+    /// A voice note or video carries its own metadata instead of image dimensions.
+    playback: ?Playback = null,
 
     /// Borrows the supplied attribute storage until the returned value is encoded.
     /// Ordinary documents need at most two slots, static stickers three, motion four.
@@ -239,9 +313,21 @@ pub const UploadedDocument = struct {
                 return error.InvalidLength;
             }
         }
+        var no_sound = false;
+        var spoiler = false;
+        const playback_attribute = if (self.playback) |playback| blk: {
+            if (self.force_file or self.sticker != null or self.width != null)
+                return error.InvalidLength;
+            if (playback == .video) {
+                no_sound = playback.video.no_sound;
+                spoiler = playback.video.spoiler;
+            }
+            break :blk try playback.attribute(self.mime_type);
+        } else null;
         const motion = if (self.sticker) |sticker| sticker.format != .static_webp else false;
         const needed: usize = 1 + @as(usize, @intFromBool(self.width != null)) +
-            @as(usize, @intFromBool(self.sticker != null)) + @as(usize, @intFromBool(motion));
+            @as(usize, @intFromBool(self.sticker != null)) + @as(usize, @intFromBool(motion)) +
+            @as(usize, @intFromBool(playback_attribute != null));
         if (storage.len < needed) return error.NoSpace;
         var count: usize = 0;
         if (self.width) |width| {
@@ -275,9 +361,17 @@ pub const UploadedDocument = struct {
                 },
             }
         }
+        if (playback_attribute) |attribute| {
+            storage[count] = attribute;
+            count += 1;
+        }
         return .{ .inputMediaUploadedDocument = .{
             .flags = @as(u32, if (self.force_file) 16 else 0) |
-                @as(u32, if (self.thumb != null) 4 else 0),
+                @as(u32, if (self.thumb != null) 4 else 0) |
+                @as(u32, if (no_sound) 8 else 0) |
+                @as(u32, if (spoiler) 32 else 0),
+            .nosound_video = no_sound,
+            .spoiler = spoiler,
             .force_file = self.force_file,
             .file = try self.file.toTl(),
             .thumb = if (self.thumb) |thumb| try thumb.toTl() else null,
@@ -463,6 +557,55 @@ test "media sends use generated document attributes and retain silent captions" 
     try std.testing.expectEqual(@as(i32, 16), size.h);
     try std.testing.expectEqualStrings("sample.txt", (try iterator.next()).?.documentAttributeFilename.file_name);
     try std.testing.expect((try iterator.next()) == null);
+}
+
+test "voice and video metadata validate before touching document attribute storage" {
+    var document: UploadedDocument = .{
+        .file = .{ .small = .{ .id = 7, .parts = 1, .name = "voice.ogg", .md5_checksum = "" } },
+        .mime_type = Voice.mime_type,
+        .file_name = "voice.ogg",
+        .playback = .{ .voice = .{ .duration = 1 } },
+    };
+    var attrs: [2]api.full.DocumentAttribute = @splat(.{
+        .documentAttributeFilename = .{ .file_name = "untouched" },
+    });
+    try std.testing.expectError(error.NoSpace, document.toTl(attrs[0..1]));
+    document.force_file = true;
+    try std.testing.expectError(error.InvalidLength, document.toTl(&attrs));
+    document.force_file = false;
+    document.width = 1;
+    document.height = 1;
+    try std.testing.expectError(error.InvalidLength, document.toTl(&attrs));
+    document.width = null;
+    document.height = null;
+    document.playback.?.voice.waveform = "";
+    try std.testing.expectError(error.InvalidLength, document.toTl(&attrs));
+    document.playback.?.voice.waveform = &@as([Voice.max_waveform_bytes + 1]u8, @splat(0));
+    try std.testing.expectError(error.LengthLimit, document.toTl(&attrs));
+    for (attrs) |attr| {
+        try std.testing.expectEqualStrings("untouched", attr.documentAttributeFilename.file_name);
+    }
+    document.playback.?.voice.waveform = null;
+    _ = try document.toTl(&attrs);
+    try std.testing.expectEqual(1024, attrs[1].documentAttributeAudio.flags);
+    try std.testing.expect(attrs[1].documentAttributeAudio.waveform == null);
+    document.playback.?.voice.waveform = &@as([Voice.max_waveform_bytes]u8, @splat(0));
+    _ = try document.toTl(&attrs);
+    try std.testing.expectEqual(1028, attrs[1].documentAttributeAudio.flags);
+
+    document.playback = .{ .video = .{ .duration = 0.5, .width = 320, .height = 240 } };
+    try std.testing.expectError(error.InvalidLength, document.toTl(&attrs));
+    document.mime_type = Video.mime_type;
+    const media = (try document.toTl(&attrs)).inputMediaUploadedDocument;
+    try std.testing.expectEqual(0, media.flags);
+    try std.testing.expectEqual(0, attrs[1].documentAttributeVideo.flags);
+    for ([_]f64{ -1, 0, std.math.inf(f64), std.math.nan(f64), 2147483648 }) |duration| {
+        document.playback.?.video.duration = duration;
+        try std.testing.expectError(error.InvalidLength, document.toTl(&attrs));
+    }
+    document.playback.?.video.duration = 1;
+    document.playback.?.video.height = 65536;
+    try std.testing.expectError(error.LengthLimit, document.toTl(&attrs));
 }
 
 test "file-part encoding permits binary payloads above the default response limit" {
