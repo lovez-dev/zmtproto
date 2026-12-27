@@ -97,21 +97,27 @@ pub const State = struct {
                 });
             },
             .history => {
-                const page = try history.Page.decode(bytes, .{});
+                const page = try history.Page.decode(bytes, zmt.api.messages.response_limits);
                 if (try history.apply(candidate, io, page)) result = .resynchronize;
             },
             .qts_difference => {
                 if (!std.meta.eql(item.history_checkpoint.?, candidate.history))
                     return error.HistoryCursorChanged;
-                const page = try zmt.api.update_sync.Difference.decode(bytes, .{});
+                const page = try zmt.api.update_sync.Difference.decode(
+                    bytes,
+                    zmt.api.messages.response_limits,
+                );
                 if (try history.qtsDifference(candidate, io, page)) result = .resynchronize;
             },
             .channel => {
-                const page = try zmt.api.channel_sync.Difference.decode(bytes, .{});
+                const page = try zmt.api.channel_sync.Difference.decode(
+                    bytes,
+                    zmt.api.messages.response_limits,
+                );
                 _ = try candidate.channelDifference(io, item.channel_id, page);
             },
             .channel_history => {
-                const page = try history.Page.decode(bytes, .{});
+                const page = try history.Page.decode(bytes, zmt.api.messages.response_limits);
                 _ = try candidate.channelHistory(io, item.channel_id, page);
             },
         }
@@ -147,6 +153,62 @@ fn stateBytes(output: []u8, qts: i32) ![]const u8 {
     try writer.writeInt(u32, 0xa56c2a3e);
     for ([_]i32{ 20, qts, 30, 4, 0 }) |value| try writer.writeInt(i32, value);
     return writer.written();
+}
+
+test "history and channel difference services copy long UTF-8 text before buffer reuse" {
+    const ids = zmt.api.constructor_ids;
+    const chars: [1500][3]u8 = @splat("文".*);
+    const text = std.mem.asBytes(&chars);
+    for ([_]Kind{ .history, .channel }) |kind| {
+        var candidate = try testSnapshot();
+        defer candidate.clear();
+        candidate.flow.echo = true;
+        var bytes: [5000]u8 = undefined;
+        var writer: zmt.tl.Writer = .{ .output = &bytes };
+        if (kind == .history) {
+            const old = candidate.updates.?;
+            var baseline = old;
+            baseline.pts += 1;
+            try candidate.history.begin(old, baseline, .{ .from_id = 42, .through_id = 42 });
+            try writer.writeInt(u32, ids.@"messages.messages");
+        } else {
+            try candidate.configurePeers(.{ .channels = &.{.{ .id = 7, .access_hash = 99 }} });
+            try writer.writeInt(u32, ids.@"updates.channelDifference");
+            try writer.writeInt(u32, 1);
+            try writer.writeInt(i32, 12);
+        }
+        try writer.writeVectorHeader(1);
+        const message: zmt.api.full.Message = .{ .message = .{
+            .flags = 0,
+            .flags2 = 0,
+            .id = 42,
+            .peer_id = if (kind == .history)
+                .{ .peerUser = .{ .user_id = 100 } }
+            else
+                .{ .peerChannel = .{ .channel_id = 7 } },
+            .date = 1001,
+            .message = text,
+        } };
+        try message.encode(&writer);
+        for (0..3) |_| try writer.writeVectorHeader(0);
+
+        var state: State = .{};
+        var client: TestClient = .{};
+        try std.testing.expect(try state.schedule(&client, &candidate, 100));
+        try std.testing.expectEqual(kind, state.pending.?.kind);
+        const result = try state.complete(
+            &candidate,
+            std.testing.io,
+            64,
+            try writer.written(),
+            .{},
+        );
+        const expected: Completion = if (kind == .history) .resynchronize else .applied;
+        try std.testing.expectEqual(expected, result);
+        @memset(&bytes, 0);
+        try std.testing.expectEqual(@as(usize, 1), candidate.flow.len);
+        try std.testing.expectEqualStrings(text, candidate.flow.queue[0].text[0..candidate.flow.queue[0].len]);
+    }
 }
 
 test "services checkpoint a history baseline before issuing bounded message reads" {

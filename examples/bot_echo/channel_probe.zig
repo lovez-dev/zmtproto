@@ -5,6 +5,7 @@
 const std = @import("std");
 const mox = @import("mox_io");
 const zmt = @import("zmtproto");
+const message_limits = zmt.api.messages.response_limits;
 const driver = @import("zmtproto_mox");
 const Client = driver.ClientWithLimits(mox.DefaultLoop, 64 * 1024, 256 * 1024);
 const timeout = 20 * std.time.ns_per_s;
@@ -384,7 +385,7 @@ fn locateChannelDifference(bytes: []const u8) void {
                 if (!locateVector(zmt.api.full.ForumTopic, &r, "topics")) return;
             }
             const dialog_at = r.position;
-            _ = zmt.api.channel_sync.Dialog.decodePrefix(&r, .{}) catch |err| {
+            _ = zmt.api.channel_sync.Dialog.decodePrefix(&r, message_limits) catch |err| {
                 std.debug.print("  dialog byte {d}: {s}.\n", .{ dialog_at, @errorName(err) });
                 return;
             };
@@ -404,7 +405,7 @@ fn locateVector(comptime T: type, r: *zmt.tl.Reader, comptime label: []const u8)
     };
     for (0..count) |index| {
         const start = r.position;
-        _ = T.decodePrefix(r, .{}) catch |err| {
+        _ = T.decodePrefix(r, message_limits) catch |err| {
             std.debug.print("  {s} [{d}/{d}] byte {d}: {s}.\n", .{
                 label,
                 index + 1,
@@ -420,7 +421,7 @@ fn locateVector(comptime T: type, r: *zmt.tl.Reader, comptime label: []const u8)
 
 /// A failed decode must leave the observation cursor unchanged.
 fn reportChannelDifference(bytes: []const u8, obs: *Obs) void {
-    const difference = zmt.api.channel_sync.Difference.decode(bytes, .{}) catch |err| {
+    const difference = zmt.api.channel_sync.Difference.decode(bytes, message_limits) catch |err| {
         obs.stats.decode_errors += 1;
         std.debug.print("getChannelDifference decode failed: {s}.\n", .{@errorName(err)});
         locateChannelDifference(bytes);
@@ -468,7 +469,7 @@ fn reportChannelPage(
 }
 
 fn reportDifference(bytes: []const u8, obs: *Obs) void {
-    const difference = zmt.api.update_sync.Difference.decode(bytes, .{}) catch |err| {
+    const difference = zmt.api.update_sync.Difference.decode(bytes, message_limits) catch |err| {
         obs.stats.decode_errors += 1;
         std.debug.print("getDifference decode failed: {s}.\n", .{@errorName(err)});
         return;

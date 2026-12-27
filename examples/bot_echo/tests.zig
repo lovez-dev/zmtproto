@@ -1,4 +1,5 @@
 test {
+    _ = @import("flow.zig");
     _ = @import("store.zig");
     _ = @import("recovery.zig");
     _ = @import("actions.zig");

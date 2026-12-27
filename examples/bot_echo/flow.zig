@@ -6,8 +6,9 @@ const randomInt = @import("io.zig").randomInt;
 const zmt = @import("zmtproto");
 const api = zmt.api;
 const updates = api.updates;
-const max_text_bytes = 4096;
+const max_text_bytes = api.messages.response_limits.max_string_bytes;
 const queue_capacity = 8;
+pub const queue_bytes = queue_capacity * max_text_bytes;
 const seen_capacity = 128;
 pub const PeerKind = enum(u8) { private, group, channel };
 pub const PeerKey = struct { kind: PeerKind = .private, id: i64 = 0 };
@@ -378,7 +379,7 @@ pub const Flow = struct {
                 return error.SendRejected;
             },
         };
-        const value = try updates.Updates.decode(body, .{});
+        const value = try updates.Updates.decode(body, api.messages.response_limits);
         var message_id: ?i32 = null;
         switch (value) {
             .short_sent_message => |sent_message| if (sent_message.out and sent_message.id > 0) {
@@ -610,7 +611,7 @@ test "echo refuses invalid or oversized text and never echoes edits or outgoing 
     try flow.ingest(std.testing.io, group);
     try std.testing.expectEqual(@as(usize, 0), flow.len);
     try std.testing.expectError(error.InvalidText, flow.ingest(std.testing.io, shortMessage(3, 100, &.{ 0xc0, 0x80 })));
-    var large: [4097]u8 = @splat('a');
+    var large: [max_text_bytes + 1]u8 = @splat('a');
     try std.testing.expectError(error.TextTooLong, flow.ingest(std.testing.io, shortMessage(4, 100, &large)));
     try std.testing.expectEqual(@as(usize, 0), flow.len);
 }

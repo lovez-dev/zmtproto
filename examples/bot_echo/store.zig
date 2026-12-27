@@ -8,7 +8,8 @@ const zmt = @import("zmtproto");
 const Snapshot = @import("recovery.zig").Snapshot;
 const Flow = @import("flow.zig").Flow;
 const Aead = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
-const capacity = 64 * 1024;
+// Keep the existing headroom for cursors, authorization and per-reply metadata.
+const capacity = @import("flow.zig").queue_bytes + 32 * 1024;
 const header = "ZMTBOT01";
 
 pub const Store = struct {
@@ -160,7 +161,7 @@ fn validateSnapshot(value: *const Snapshot) !void {
     for (value.channels.entries[0..value.channels.len]) |entry| {
         if (!flow.permits(.{ .kind = .channel, .id = entry.id })) return error.InvalidCheckpoint;
     }
-    for (flow.queue[0..flow.len], 0..) |reply, index| {
+    for (flow.queue[0..flow.len], 0..) |*reply, index| {
         const peer_id = if (reply.target.id == 0 and reply.target.kind == .private)
             reply.user_id
         else
@@ -172,7 +173,7 @@ fn validateSnapshot(value: *const Snapshot) !void {
         {
             return error.InvalidCheckpoint;
         }
-        for (flow.queue[0..index]) |other| {
+        for (flow.queue[0..index]) |*other| {
             if (other.random_id == reply.random_id) return error.InvalidCheckpoint;
         }
     }
@@ -248,7 +249,7 @@ pub fn encode(value: *const Snapshot, output: []u8) ![]const u8 {
         try w.writeInt(i32, entry.rescan_pts);
         try w.writeInt(i32, entry.rescan_offset);
     }
-    for (flow.queue[0..flow.len]) |reply| {
+    for (flow.queue[0..flow.len]) |*reply| {
         try writePeer(&w, reply.target, reply.user_id);
     }
     for (flow.seen_peers[0..flow.seen_len]) |peer| {
@@ -304,7 +305,7 @@ pub fn decode(bytes: []const u8) !Snapshot {
         const id = try r.readInt(i32);
         const user_id = try r.readInt(i64);
         const random_id = try r.readInt(i64);
-        const text = try r.readBytes(4096);
+        const text = try r.readBytes(zmt.api.messages.response_limits.max_string_bytes);
         if (id <= 0 or (version == 1 and user_id != allowed) or random_id == 0 or
             text.len == 0 or !std.unicode.utf8ValidateSlice(text))
         {
@@ -366,6 +367,143 @@ pub fn decode(bytes: []const u8) !Snapshot {
     try validateSnapshot(&value);
     try r.finish();
     return value;
+}
+
+test "a full difference page of maximum UTF-8 replies can restart and drain" {
+    const fixture = @import("recovery.zig").MediaFixture;
+    const allocator = std.testing.allocator;
+    const path = try std.fmt.allocPrint(allocator, "out/recovery-tests/{x}", .{
+        try randomInt(u64, std.testing.io),
+    });
+    defer allocator.free(path);
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, path) catch {};
+    const credentials: zmt.auth.bot.Credentials = .{
+        .api_id = 42,
+        .api_hash = "abcdef0123456789abcdef0123456789",
+        .bot_token = "123:unit-test-token",
+    };
+    const store = try allocator.create(Store);
+    defer allocator.destroy(store);
+    var current: Snapshot = .{
+        .flow = try Flow.init(true, 100, 200),
+        .updates = .{ .pts = 10, .qts = 0, .date = 1000, .seq = 2, .unread_count = 0 },
+    };
+    defer current.clear();
+    const chars: [4096][4]u8 = @splat("\u{20000}".*);
+    const text = std.mem.asBytes(&chars);
+    var items: [8]fixture.Item = undefined;
+    for (&items, 0..) |*item, i| {
+        item.* = .{ .id = @intCast(42 + i), .kind = .text, .text = text };
+    }
+    const buffer = try allocator.alloc(u8, items.len * text.len + 1024);
+    defer allocator.free(buffer);
+    const page = try fixture.difference(buffer, &items, false, 18, 3);
+    try std.testing.expect(try current.difference(
+        std.testing.io,
+        try zmt.api.update_sync.Difference.decode(page, zmt.api.messages.response_limits),
+    ));
+    try std.testing.expectEqual(items.len, current.flow.len);
+    var ids: [items.len]i64 = undefined;
+    for (&ids, 0..) |*id, i| id.* = current.flow.queue[i].random_id;
+    {
+        try store.init(std.testing.io, path, credentials);
+        defer store.deinit();
+        try store.save(&current);
+    }
+    current.clear();
+    @memset(buffer, 0);
+    try store.init(std.testing.io, path, credentials);
+    defer store.deinit();
+    current = (try store.load(true, 100)).?;
+    try std.testing.expectEqual(18, current.updates.?.pts);
+    for (ids, 0..) |id, i| {
+        const reply = (try current.flow.next()).?;
+        try std.testing.expectEqual(id, reply.random_id);
+        try std.testing.expectEqualStrings(text, reply.message);
+        const request_id = 4 * (i + 1);
+        try current.flow.sent(request_id);
+        var writer: zmt.tl.Writer = .{ .output = buffer };
+        try writer.writeInt(u32, zmt.api.constructor_ids.updateShortSentMessage);
+        try writer.writeInt(u32, 2);
+        for ([_]i32{ @intCast(100 + i), @intCast(19 + i), 1, 1001 }) |field| {
+            try writer.writeInt(i32, field);
+        }
+        _ = try current.flow.complete(request_id, .{ .success = try writer.written() });
+    }
+    try std.testing.expect((try current.flow.next()) == null);
+    try std.testing.expectEqual(ids.len, current.flow.confirmed);
+    try store.save(&current);
+    current.clear();
+    current = (try store.load(true, 100)).?;
+    try std.testing.expectEqual(0, current.flow.len);
+    try std.testing.expectEqual(18, current.updates.?.pts);
+}
+
+test "long UTF-8 echoes survive push, difference, checkpoint and full send confirmation" {
+    const fixture = @import("recovery.zig").MediaFixture;
+    const limits = zmt.api.messages.response_limits;
+    const chars: [1500][3]u8 = @splat("文".*);
+    const text = std.mem.asBytes(&chars);
+    var current: Snapshot = .{
+        .flow = try Flow.init(true, 100, 200),
+        .updates = .{ .pts = 10, .qts = 0, .date = 1000, .seq = 2, .unread_count = 0 },
+    };
+    defer current.clear();
+    var bytes: [capacity]u8 = undefined;
+    const push = try fixture.envelope(&bytes, &.{
+        .{ .id = 42, .kind = .text, .text = text },
+    }, 11, 3);
+    try std.testing.expect(try current.ingest(
+        std.testing.io,
+        try zmt.api.updates.Updates.decode(push, limits),
+    ));
+    const page = try fixture.difference(&bytes, &.{
+        .{ .id = 43, .kind = .text, .text = text },
+    }, false, 12, 4);
+    try std.testing.expect(try current.difference(
+        std.testing.io,
+        try zmt.api.update_sync.Difference.decode(page, limits),
+    ));
+
+    var restored = try decode(try encode(&current, &bytes));
+    defer restored.clear();
+    current.clear();
+    @memset(&bytes, 0);
+    const query = (try restored.flow.next()).?;
+    var writer: zmt.tl.Writer = .{ .output = &bytes };
+    try query.encode(&writer);
+    const sent = try zmt.api.full.MessagesSendMessage.decode(try writer.written(), limits);
+    try std.testing.expectEqualStrings(text, sent.message);
+    try restored.flow.sent(4);
+
+    // Pair a random-ID mapping with the outgoing message in the same envelope.
+    writer = .{ .output = &bytes };
+    try writer.writeInt(u32, zmt.api.constructor_ids.updates);
+    try writer.writeVectorHeader(2);
+    try writer.writeInt(u32, zmt.api.constructor_ids.updateMessageID);
+    try writer.writeInt(i32, 99);
+    try writer.writeInt(i64, query.random_id);
+    try writer.writeInt(u32, zmt.api.constructor_ids.updateNewMessage);
+    const outgoing: zmt.api.full.Message = .{ .message = .{
+        .flags = 2,
+        .flags2 = 0,
+        .out = true,
+        .id = 99,
+        .peer_id = .{ .peerUser = .{ .user_id = 100 } },
+        .date = 1001,
+        .message = text,
+    } };
+    try outgoing.encode(&writer);
+    try writer.writeInt(i32, 13);
+    try writer.writeInt(i32, 1);
+    try writer.writeVectorHeader(0);
+    try writer.writeVectorHeader(0);
+    try writer.writeInt(i32, 1001);
+    try writer.writeInt(i32, 5);
+    const id = try restored.flow.complete(4, .{ .success = try writer.written() });
+    try std.testing.expectEqual(@as(i32, 99), id);
+    try std.testing.expectEqual(@as(usize, 1), restored.flow.len);
+    try std.testing.expectEqualStrings(text, (try restored.flow.next()).?.message);
 }
 
 test "checkpoint roundtrip preserves queue IDs and restores an attempted send as unknown" {

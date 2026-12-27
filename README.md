@@ -126,6 +126,12 @@ Generated `encode` uses a depth budget of 64. Use `encodeWithLimits(writer, limi
 
 `api.messages.SendMessage` encodes a text-only `messages.sendMessage` request with a selected user, chat, channel, or self peer. Set a nonzero `random_id` once per logical message and retain it if deliberately retrying. The local byte bound is 16384; Telegram also applies its own text and permission limits. Optional `silent` and `no_webpage` flags are supported. No automatic retry or recipient lookup is performed.
 
+The SDK uses `api.messages.response_limits` for message strings in live updates,
+history, send results and account or channel differences. Each string can occupy
+up to 16 KiB, enough for 4,096 four-byte UTF-8 characters. Pass these limits when
+decoding the same data manually. The default low-level `api.ResponseLimits{}`
+allows 4 KiB per string. Both settings keep the same blob, vector and depth limits.
+
 `api.updates.Updates.decode` supports all seven Updates envelopes and validates every nested update, user and chat before returning borrowed views. Common updates retain their existing named variants; all other known layer-238 updates are available as validated `Update.other` views. `try update.cursor()` separates global pts, independent qts and per-channel pts. Unknown constructors and flags still fail atomically.
 
 `Message.media` accepts every pinned `MessageMedia` constructor, including photo, document, webpage, location, contact, poll, dice, game, invoice and story payloads. Absent media and `messageMediaEmpty` remain `.text`. Captions, rich reply/quote data, attached markup/reactions and the remaining pinned message metadata are validated borrowed values subject to configured limits. Call `.value()` before reusing the receive buffer.
@@ -1048,7 +1054,13 @@ no usable delay. Only decimal flood waits from 1 to 86,400 seconds populate
 `retry_after_seconds`. Preserve the original Zig error and treat ambiguous
 mutations as requiring reconciliation. A category alone never permits replay.
 
-The default optional client permits 1 MiB plus 16 KiB frames and the same bounded decompression storage, enough for a full 1 MiB file response including TL overhead. Smaller `ClientWithLimits` instances remain available. The Bot has eight reply slots, a 4096-byte text bound and a 128-entry recent `(peer, message-ID)` window. Its action queue has eight entries and a 512-byte inline-query bound. Input data is copied before receive storage is reused; overflow fails explicitly.
+The default optional client permits 1 MiB plus 16 KiB frames and the same bounded decompression storage, enough for a full 1 MiB file response including TL overhead. Smaller `ClientWithLimits` instances remain available.
+
+The Bot queues up to eight replies of 16 KiB each. A full page of maximum-size
+replies fits in one encrypted checkpoint. The Bot tracks
+128 recent `(peer, message-ID)` pairs. Its separate action queue has eight entries
+and a 512-byte inline-query limit. The Bot copies input before reusing receive
+storage and reports overflow without truncating text.
 
 Each logical reply receives one nonzero random ID. The queue retains it through send completion and confirmation. Before submitting the send, an intent is durably saved; only a correlated short-sent result or matching random-ID mapping confirms delivery. If the process dies after intent publication, even before actual submission, restart conservatively restores an unknown outcome. A matching mapping found in later updates/differences can resolve it; such a mapping is not guaranteed to be returned. RPC rejection is stored separately. A network error, deadline or ambiguous response never triggers an automatic resend.
 

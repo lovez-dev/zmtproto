@@ -305,7 +305,10 @@ const Runtime = struct {
                             if (sync_initial) {
                                 try stageInitialState(self.candidate, bytes, self.reset_requested);
                             } else {
-                                const difference = try zmt.api.update_sync.Difference.decode(bytes, .{});
+                                const difference = try zmt.api.update_sync.Difference.decode(
+                                    bytes,
+                                    zmt.api.messages.response_limits,
+                                );
                                 if (difference == .too_long) {
                                     try auxiliary.beginHistory(self.historyBounds());
                                     done = false;
@@ -373,7 +376,10 @@ const Runtime = struct {
                             try self.commit();
                             // Outgoing RPC results also carry pts/seq. Persist a
                             // confirmation even when its update state has a gap.
-                            const value = try zmt.api.updates.Updates.decode(outcome.success, .{});
+                            const value = try zmt.api.updates.Updates.decode(
+                                outcome.success,
+                                zmt.api.messages.response_limits,
+                            );
                             self.candidate.* = self.current.*;
                             if (needs_sync or auxiliary.recovering(self.current) or
                                 !try self.candidate.ingest(client.io, value))
