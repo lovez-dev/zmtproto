@@ -105,6 +105,29 @@ pub fn validate(peer: InputPeer) !void {
     }
 }
 
+/// Access hashes can change. Use the account ID when available to recognize
+/// Saved Messages addressed both as inputPeerSelf and as an explicit user.
+pub fn identityKey(peer: InputPeer, own_id: ?i64) !u128 {
+    try validate(peer);
+    const id: i64 = switch (peer) {
+        .self => own_id orelse 0,
+        .chat => |id| id,
+        .user, .channel => |ref| ref.id,
+    };
+    if (id < 0) return error.InvalidPeer;
+    const kind = if (peer == .self) @backingInt(InputPeer.user) else @backingInt(peer);
+    return (@as(u128, kind) << 64) | @as(u64, @intCast(id));
+}
+
+/// Sort scratch keys only. The user's requested pin order stays intact.
+pub fn hasDuplicateKeys(keys: []u128) bool {
+    std.mem.sortUnstable(u128, keys, {}, std.sort.asc(u128));
+    for (keys, 0..) |key, i| {
+        if (i > 0 and keys[i - 1] == key) return true;
+    }
+    return false;
+}
+
 /// A topic can belong to a supergroup or a bot with threaded mode enabled.
 /// Telegram checks the actual forum capability for the selected peer.
 pub fn validateTopic(peer: InputPeer, top_msg_id: i32) !void {

@@ -1,6 +1,7 @@
 //! Synchronous, allocation-free views of decoded Telegram updates.
 
 const std = @import("std");
+const full = @import("zmtproto").api.full;
 const updates = @import("zmtproto").api.updates;
 const sync = @import("zmtproto").api.update_sync;
 const ChannelPage = @import("zmtproto").api.channel_sync.Difference.Page;
@@ -152,6 +153,27 @@ pub const Read = struct {
     }
 };
 
+/// A borrowed draft snapshot. A draftMessageEmpty clears the previous draft.
+pub const Draft = struct {
+    peer: updates.Peer,
+    top_msg_id: ?i32,
+    saved_peer_id: ?updates.Peer,
+    draft: full.DraftMessage,
+
+    pub fn fromUpdate(item: *const updates.Update) !?Draft {
+        if (item.* != .other) return null;
+        var reader: @import("zmtproto").tl.Reader = .{ .input = item.other.bytes };
+        if (try reader.readInt(u32) != ids.updateDraftMessage) return null;
+        const value = (try item.other.value()).updateDraftMessage;
+        return .{
+            .peer = updates.Peer.fromTl(value.peer),
+            .top_msg_id = value.top_msg_id,
+            .saved_peer_id = if (value.saved_peer_id) |peer| updates.Peer.fromTl(peer) else null,
+            .draft = value.draft,
+        };
+    }
+};
+
 pub const Handlers = struct {
     context: ?*anyopaque = null,
     on_updates: ?*const fn (?*anyopaque, updates.Updates) anyerror!void = null,
@@ -165,6 +187,13 @@ pub const Handlers = struct {
     on_reaction: ?*const fn (?*anyopaque, Reaction) anyerror!void = null,
     /// Read boundaries can repeat across push and recovery. No implicit read RPC.
     on_read: ?*const fn (?*anyopaque, Read) anyerror!void = null,
+    /// Draft snapshots can repeat across pushes, recovery and getAllDrafts.
+    on_draft: ?*const fn (?*anyopaque, Draft) anyerror!void = null,
+
+    fn hasTypedHandlers(self: Handlers) bool {
+        return self.on_text != null or self.on_reaction != null or
+            self.on_read != null or self.on_draft != null;
+    }
 
     /// Deliver the original envelope once, then typed events in wire order. The first
     /// error stops dispatch. All slices borrow the input; copy them before retaining them.
@@ -189,7 +218,7 @@ pub const Handlers = struct {
         watched: []const i64,
     ) !void {
         if (self.on_updates) |callback| try callback(self.context, value);
-        if (self.on_text == null and self.on_reaction == null and self.on_read == null) return;
+        if (!self.hasTypedHandlers()) return;
         switch (value) {
             .short_message, .short_chat_message => |short| {
                 const on_text = self.on_text orelse return;
@@ -248,6 +277,9 @@ pub const Handlers = struct {
         if (self.on_read) |callback| {
             if (try Read.fromUpdate(item)) |event| return callback(self.context, event);
         }
+        if (self.on_draft) |callback| {
+            if (try Draft.fromUpdate(item)) |event| return callback(self.context, event);
+        }
         if (self.on_reaction) |callback| {
             if (Reaction.fromUpdate(item)) |event| return callback(self.context, event);
         }
@@ -262,7 +294,7 @@ pub const Handlers = struct {
     }
 
     fn pageEvents(self: Handlers, page: anytype, watched: []const i64) !void {
-        if (self.on_text == null and self.on_reaction == null and self.on_read == null) return;
+        if (!self.hasTypedHandlers()) return;
         if (self.on_text != null) {
             var messages = page.new_messages.iterator();
             while (try messages.next()) |*message| {
@@ -492,6 +524,81 @@ test "dispatch stops at the first rejected envelope or text" {
     try std.testing.expectEqual(3, record.texts[1].id);
 }
 
+fn updateBatch(storage: []u8, items: []const full.Update) !updates.Updates {
+    var writer: @import("zmtproto").tl.Writer = .{ .output = storage };
+    try writer.writeInt(u32, ids.updates);
+    try writer.writeVectorHeader(items.len);
+    for (items) |item| try item.encode(&writer);
+    try writer.writeVectorHeader(0);
+    try writer.writeVectorHeader(0);
+    try writer.writeInt(i32, 1000);
+    try writer.writeInt(i32, 2);
+    return updates.Updates.decode(try writer.written(), .{});
+}
+
+test "draft-only listeners receive topic and saved-peer snapshots and clears in order" {
+    const Log = struct {
+        items: [3]Draft = undefined,
+        count: usize = 0,
+
+        fn receive(raw: ?*anyopaque, value: Draft) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.count == self.items.len) return error.UnexpectedDraft;
+            self.items[self.count] = value;
+            self.count += 1;
+        }
+    };
+    const channel: full.Peer = .{ .peerChannel = .{ .channel_id = 77 } };
+    const items = [_]full.Update{
+        .{ .updateDraftMessage = .{
+            .flags = 1,
+            .peer = channel,
+            .top_msg_id = 31,
+            .draft = .{ .draftMessage = .{ .flags = 0, .message = "topic", .date = 15 } },
+        } },
+        .{ .updateReadFeaturedStickers = .{} },
+        .{ .updateDraftMessage = .{
+            .flags = 1,
+            .peer = channel,
+            .top_msg_id = 31,
+            .draft = .{ .draftMessageEmpty = .{ .flags = 1, .date = 16 } },
+        } },
+        .{ .updateDraftMessage = .{
+            .flags = 2,
+            .peer = .{ .peerUser = .{ .user_id = 42 } },
+            .saved_peer_id = .{ .peerChat = .{ .chat_id = 43 } },
+            .draft = .{ .draftMessage = .{ .flags = 0, .message = "saved", .date = 17 } },
+        } },
+    };
+    var storage: [256]u8 = undefined;
+    const value = try updateBatch(&storage, &items);
+    var log: Log = .{};
+    const handlers: Handlers = .{ .context = &log, .on_draft = Log.receive };
+    try handlers.dispatchEnvelope(value, null, &.{77});
+    try std.testing.expectEqual(3, log.count);
+    for (log.items[0..2]) |event| {
+        try std.testing.expectEqual(77, event.peer.channel);
+        try std.testing.expectEqual(31, event.top_msg_id.?);
+        try std.testing.expect(event.saved_peer_id == null);
+    }
+    try std.testing.expectEqualStrings("topic", log.items[0].draft.draftMessage.message);
+    try std.testing.expectEqual(16, log.items[1].draft.draftMessageEmpty.date.?);
+    try std.testing.expectEqual(42, log.items[2].peer.user);
+    try std.testing.expect(log.items[2].top_msg_id == null);
+    try std.testing.expectEqual(43, log.items[2].saved_peer_id.?.chat);
+    try std.testing.expectEqualStrings("saved", log.items[2].draft.draftMessage.message);
+
+    log.count = 0;
+    try handlers.dispatchLive(value, .{
+        .pts = 10,
+        .qts = 0,
+        .seq = 2,
+        .date = 1000,
+        .unread_count = 0,
+    });
+    try std.testing.expectEqual(0, log.count);
+}
+
 test "read-only listeners receive inbox, outbox and topic boundaries in order" {
     const zmt = @import("zmtproto");
     const Log = struct {
@@ -550,15 +657,7 @@ test "read-only listeners receive inbox, outbox and topic boundaries in order" {
         .{ .updateReadFeaturedStickers = .{} },
     };
     var storage: [512]u8 = undefined;
-    var writer: zmt.tl.Writer = .{ .output = &storage };
-    try writer.writeInt(u32, ids.updates);
-    try writer.writeVectorHeader(items.len);
-    for (items) |item| try item.encode(&writer);
-    try writer.writeVectorHeader(0);
-    try writer.writeVectorHeader(0);
-    try writer.writeInt(i32, 1000);
-    try writer.writeInt(i32, 2);
-    const value = try updates.Updates.decode(try writer.written(), .{});
+    const value = try updateBatch(&storage, &items);
     var log: Log = .{};
     const handlers: Handlers = .{ .context = &log, .on_read = Log.receive };
     try handlers.dispatchEnvelope(value, null, &.{77});
@@ -630,7 +729,6 @@ test "watched channel reactions retain wire order and use account qts independen
             }
         }
     };
-    const full = @import("zmtproto").api.full;
     var storage: [512]u8 = undefined;
     var batch = (try mixedUpdates(&storage, ids.updates)).updates;
     var originals = batch.updates.iterator();

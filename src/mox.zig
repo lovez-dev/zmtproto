@@ -14,6 +14,8 @@ pub const Router = router.Router;
 pub const events = @import("client/events.zig");
 pub const peers = @import("client/peers.zig");
 pub const dialogs = @import("client/dialogs.zig");
+pub const filters = @import("client/filters.zig");
+pub const drafts = @import("client/drafts.zig");
 pub const read_state = @import("client/read_state.zig");
 pub const notifications = @import("client/notifications.zig");
 pub const history = @import("client/history.zig");
@@ -49,6 +51,8 @@ test {
     _ = events;
     _ = peers;
     _ = dialogs;
+    _ = filters;
+    _ = drafts;
     _ = read_state;
     _ = notifications;
     _ = history;

@@ -350,6 +350,72 @@ if (page.next) |older| {
 
 `getDialogs(.{ .limit = 25 }, output, until)` returns dialogs, top messages and peer tables. On the first page Telegram may include pinned entries in addition to the requested limit. Set `.exclude_pinned = true` for a strict row limit; continuation requests do so automatically. For another page, set `options.offset` to the non-null result of `try page.nextOffset()` and keep the folder selection unchanged. Both list methods accept limits from 1 to 100 and never commit update cursors. History continuation moves toward older messages using an exclusive message ID; it does not reconstruct deleted content.
 
+#### Archive, pins and chat folders
+
+These methods and the draft methods below require a user account. Bot calls
+fail locally with `UserAccountRequired`. Each call sends at most one RPC.
+Check returned Booleans, including `false`, and reconcile uncertain writes
+before retrying. Query results and their nested vectors borrow `output`.
+
+- `archiveDialogs(peers, true, until)` moves 1–100 distinct conversations to
+  the archive. Pass `false` to move them back. The returned updates go through
+  `on_updates`. Use `getDialogs` with `.folder_id = 1` to list archived chats.
+- `toggleDialogPin(peer, pinned, until)` pins or unpins a conversation in its
+  current list. Use `pinMessage` for a message inside a conversation.
+- `getPinnedDialogs(.archive, output, until)` returns the pinned list, messages,
+  peer tables and state. Select `.main` for the main list. The returned state
+  does not move the local update cursor.
+- `reorderPinnedDialogs(.main, peers, until)` accepts 1–100 distinct peers in
+  the desired order. It leaves `force` off so omitted pins stay pinned.
+
+Custom chat folders are filters over conversations. Call
+`getDialogFilters(output, until)` and iterate `result.filters.iterator()`.
+For an ordinary folder, `try zmtproto_mox.filters.customId(item)` extracts the
+ID and rejects the default tab and shared chat lists. Check the type before
+changing an existing folder. A numeric ID alone cannot identify a shared list.
+
+```zig
+// Choose an unused ID from 2 through 255 after listing the account's folders.
+const accepted = try session.updateDialogFilter(.{
+    .id = unused_id,
+    .title = "Groups",
+    .groups = true,
+    .exclude_archived = true,
+}, until);
+if (!accepted) return error.FolderNotSaved;
+```
+
+`updateDialogFilter` replaces the whole definition, including any omitted
+settings. The builder supports a plain title of 1–12 Unicode code points,
+chat categories, exclusion flags and disjoint peer lists. Pinned and included
+peers share a limit of 200. Up to 200 other peers can be excluded. Telegram
+may enforce lower account limits. Use `reorderDialogFilters(ids, until)`
+to set the tab order (0 represents All Chats) and `deleteDialogFilter(id, until)`
+to remove an ordinary filter.
+
+#### Text drafts
+
+```zig
+const saved = try session.saveDraft(.{
+    .peer = supergroup,
+    .top_msg_id = topic_id,
+    .message = "Review tomorrow",
+    .no_webpage = true,
+}, until);
+if (!saved) return error.DraftNotSaved;
+try session.getAllDrafts(until);
+```
+
+Omit `top_msg_id` for a dialog draft. Set `reply_to_msg_id` independently
+to draft a reply. Empty text is rejected. Use `clearDraft(peer, topic_id, until)`
+to remove one topic draft or pass `null` for the dialog draft.
+
+Register `on_draft(context, event)` before calling `getAllDrafts`. The method
+dispatches the updates envelope first and then each draft in wire order.
+The same handler receives pushes and recovered updates. Key snapshots by
+`peer`, `top_msg_id` and `saved_peer_id`. A `.draftMessageEmpty` clears that
+entry. Copy any needed data before the callback returns. Snapshots may repeat.
+
 #### Read boundaries, unread markers and notifications
 
 These seven methods require a user account. Bot calls fail locally with

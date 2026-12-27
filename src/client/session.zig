@@ -6,6 +6,8 @@ const driver = @import("mox.zig");
 const events = @import("events.zig");
 const peers = @import("peers.zig");
 const dialogs = @import("dialogs.zig");
+const filters = @import("filters.zig");
+const drafts = @import("drafts.zig");
 const read_state = @import("read_state.zig");
 const notifications = @import("notifications.zig");
 const history = @import("history.zig");
@@ -501,6 +503,93 @@ pub fn SessionWithClient(comptime Client: type) type {
             _ = try self.requireUser();
             const body = try self.callResult(try options.request(), output, until);
             return dialogs.Page.decode(body, options);
+        }
+
+        /// Move 1..100 distinct chats to the archive or back to the main list.
+        pub fn archiveDialogs(
+            self: *Self,
+            targets: []const InputPeer,
+            archived: bool,
+            until: u64,
+        ) !void {
+            const own_id = try self.requireUser();
+            var storage: [dialogs.max_batch]full.InputFolderPeer = undefined;
+            const query = try dialogs.archiveRequest(targets, archived, own_id, &storage);
+            _ = try self.updateResult(query, until);
+        }
+
+        /// Pin or unpin a conversation in its current list.
+        pub fn toggleDialogPin(self: *Self, peer: InputPeer, pinned: bool, until: u64) !bool {
+            _ = try self.requireUser();
+            return self.boolResult(try dialogs.pinRequest(peer, pinned), until);
+        }
+
+        /// All vectors borrow output. The returned state does not advance follow().
+        pub fn getPinnedDialogs(
+            self: *Self,
+            folder: dialogs.Folder,
+            output: []u8,
+            until: u64,
+        ) !full.MessagesPeerDialogs {
+            _ = try self.requireUser();
+            const query: full.MessagesGetPinnedDialogs = .{ .folder_id = @backingInt(folder) };
+            const body = try self.callResult(query, output, until);
+            return full.MessagesPeerDialogs.decode(body, .{ .max_string_bytes = 16384 });
+        }
+
+        /// Order existing pins without forcing omitted conversations to be unpinned.
+        pub fn reorderPinnedDialogs(
+            self: *Self,
+            folder: dialogs.Folder,
+            ordered: []const InputPeer,
+            until: u64,
+        ) !bool {
+            const own_id = try self.requireUser();
+            var storage: [dialogs.max_batch]full.InputDialogPeer = undefined;
+            const query = try dialogs.orderRequest(folder, ordered, own_id, &storage);
+            return self.boolResult(query, until);
+        }
+
+        /// Includes ordinary, default and shared folders. Keep output unchanged.
+        pub fn getDialogFilters(self: *Self, output: []u8, until: u64) !full.MessagesDialogFilters {
+            _ = try self.requireUser();
+            const query: full.MessagesGetDialogFilters = .{};
+            return filters.decode(try self.callResult(query, output, until));
+        }
+
+        /// Create or fully replace an ordinary folder. No implicit fetch or merge.
+        pub fn updateDialogFilter(self: *Self, filter: filters.Filter, until: u64) !bool {
+            const query: filters.Update = .{ .filter = filter, .own_id = try self.requireUser() };
+            return self.boolResult(query, until);
+        }
+
+        /// Pass the ID of an ordinary folder obtained with filters.customId.
+        pub fn deleteDialogFilter(self: *Self, id: i32, until: u64) !bool {
+            _ = try self.requireUser();
+            return self.boolResult(try filters.deleteRequest(id), until);
+        }
+
+        /// Submit the desired folder order in a single request.
+        pub fn reorderDialogFilters(self: *Self, ids: []const i32, until: u64) !bool {
+            _ = try self.requireUser();
+            return self.boolResult(filters.Order{ .ids = ids }, until);
+        }
+
+        /// Save a nonempty text draft. Clearing requires a separate explicit call.
+        pub fn saveDraft(self: *Self, draft: drafts.Save, until: u64) !bool {
+            _ = try self.requireUser();
+            return self.boolResult(try draft.request(), until);
+        }
+
+        pub fn clearDraft(self: *Self, peer: InputPeer, top_msg_id: ?i32, until: u64) !bool {
+            _ = try self.requireUser();
+            return self.boolResult(try drafts.clearRequest(peer, top_msg_id), until);
+        }
+
+        /// Deliver the returned drafts through on_updates and on_draft before ACK.
+        pub fn getAllDrafts(self: *Self, until: u64) !void {
+            _ = try self.requireUser();
+            _ = try self.updateResult(full.MessagesGetAllDrafts{}, until);
         }
 
         /// Mark incoming messages through a positive, inclusive message ID as read.

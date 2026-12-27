@@ -1,8 +1,63 @@
-//! Bounded messages.getDialogs requests and borrowed dialog pages.
+//! Dialog pages, archive membership and per-folder pin order.
 
 const std = @import("std");
 const api = @import("zmtproto").api;
 const peers = @import("peers.zig");
+const InputPeer = api.messages.InputPeer;
+const full = api.full;
+
+/// Telegram's two built-in dialog lists. Custom chat filters have separate IDs.
+pub const Folder = enum(i32) { main = 0, archive = 1 };
+pub const max_batch = 100;
+
+pub fn pinRequest(peer: InputPeer, pinned: bool) !full.MessagesToggleDialogPin {
+    try peers.validate(peer);
+    return .{
+        .flags = @intFromBool(pinned),
+        .pinned = pinned,
+        .peer = .{ .inputDialogPeer = .{ .peer = peer.toTl() } },
+    };
+}
+
+/// The request vector borrows storage through encoding.
+pub fn archiveRequest(
+    targets: []const InputPeer,
+    archived: bool,
+    own_id: i64,
+    storage: *[max_batch]full.InputFolderPeer,
+) !full.FoldersEditPeerFolders {
+    try validateBatch(targets, own_id);
+    for (targets, 0..) |peer, i| {
+        storage[i] = .{ .peer = peer.toTl(), .folder_id = @intFromBool(archived) };
+    }
+    const entries = storage[0..targets.len];
+    return .{ .folder_peers = try full.Vector(full.InputFolderPeer).fromSlice(entries, .{}) };
+}
+
+/// Leave force disabled to preserve server-side pins omitted by the caller.
+pub fn orderRequest(
+    folder: Folder,
+    ordered: []const InputPeer,
+    own_id: i64,
+    storage: *[max_batch]full.InputDialogPeer,
+) !full.MessagesReorderPinnedDialogs {
+    try validateBatch(ordered, own_id);
+    for (ordered, 0..) |peer, i| {
+        storage[i] = .{ .inputDialogPeer = .{ .peer = peer.toTl() } };
+    }
+    return .{
+        .flags = 0,
+        .folder_id = @backingInt(folder),
+        .order = try full.Vector(full.InputDialogPeer).fromSlice(storage[0..ordered.len], .{}),
+    };
+}
+
+fn validateBatch(targets: []const InputPeer, own_id: i64) !void {
+    if (targets.len == 0 or targets.len > max_batch) return error.InvalidDialogCount;
+    var keys: [max_batch]u128 = undefined;
+    for (targets, 0..) |peer, i| keys[i] = try peers.identityKey(peer, own_id);
+    if (peers.hasDuplicateKeys(keys[0..targets.len])) return error.DuplicateDialog;
+}
 
 /// A value-owned cursor. Keep the same folder when requesting the next page.
 pub const Offset = struct {
@@ -152,6 +207,39 @@ pub const Page = struct {
 
 const Writer = @import("zmtproto").tl.Writer;
 const testing = std.testing;
+
+test "archive and pin order validate peer identity before writing a request" {
+    const saved: InputPeer = .{ .user = .{ .id = 8, .access_hash = 12 } };
+    const first: InputPeer = .{ .user = .{ .id = 9, .access_hash = 21 } };
+    const changed: InputPeer = .{ .user = .{ .id = 9, .access_hash = 22 } };
+    var moves: [max_batch]full.InputFolderPeer = undefined;
+    var pins: [max_batch]full.InputDialogPeer = undefined;
+    const too_many: [max_batch + 1]InputPeer = @splat(.self);
+    try testing.expectError(error.InvalidDialogCount, archiveRequest(&.{}, true, 8, &moves));
+    try testing.expectError(error.InvalidDialogCount, orderRequest(.main, &too_many, 8, &pins));
+    try testing.expectError(
+        error.DuplicateDialog,
+        archiveRequest(&.{ first, changed }, true, 8, &moves),
+    );
+    try testing.expectError(
+        error.DuplicateDialog,
+        orderRequest(.archive, &.{ saved, .self }, 8, &pins),
+    );
+    try testing.expectError(error.InvalidPeer, pinRequest(.{ .chat = 0 }, true));
+    const order = [_]InputPeer{ first, .{ .chat = 9 }, .self };
+    const reorder = try orderRequest(.archive, &order, 8, &pins);
+    try testing.expect(!reorder.force);
+    try testing.expectEqual(1, reorder.folder_id);
+    var iter = reorder.order.iterator();
+    for (order) |peer| {
+        const item = (try iter.next()).?;
+        try testing.expectEqualDeep(peer.toTl(), item.inputDialogPeer.peer);
+    }
+    const main = try archiveRequest(&order, false, 8, &moves);
+    var entries = main.folder_peers.iterator();
+    while (try entries.next()) |entry| try testing.expectEqual(0, entry.folder_id);
+    try testing.expectEqual(0, (try pinRequest(.self, false)).flags);
+}
 
 test "dialog requests bind the folder flag, empty initial peer and unpinned continuations" {
     const first = try (Options{}).request();

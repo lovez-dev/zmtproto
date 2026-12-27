@@ -6,6 +6,7 @@ const sync = api.channel_sync;
 const disk = @import("channel_store.zig");
 const Handlers = @import("events.zig").Handlers;
 const Read = @import("events.zig").Read;
+const Draft = @import("events.zig").Draft;
 const Account = @import("cursor_store.zig").Binding;
 const peers = @import("peers.zig");
 
@@ -188,6 +189,10 @@ fn checkPage(page: sync.Difference.Page, id: i64, previous_pts: i32) !void {
             .channel_too_long => return error.ChannelDifferenceTooLong,
             .new_message, .edit_message => return error.UnexpectedChannel,
             .channel => |v| if (v.channel_id != id) return error.UnexpectedChannel,
+            .other => if (try Draft.fromUpdate(&item)) |draft| {
+                if (draft.peer != .channel or draft.peer.channel != id)
+                    return error.UnexpectedChannel;
+            },
             // Reaction updates do not carry channel pts, so the cursor check
             // below cannot establish which channel the message belongs to.
             inline .message_reactions, .bot_message_reaction, .bot_message_reactions => |v| {
@@ -235,6 +240,72 @@ fn empty(bytes: []u8, pts: i32, final: bool) ![]const u8 {
     try w.writeInt(u32, @intFromBool(final));
     try w.writeInt(i32, pts);
     return w.written();
+}
+
+test "channel draft callbacks require a matching channel, progress and a successful handler" {
+    const Capture = struct {
+        calls: usize = 0,
+
+        fn receive(raw: ?*anyopaque, draft: Draft) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            try std.testing.expectEqual(77, draft.peer.channel);
+            try std.testing.expect(draft.draft == .draftMessageEmpty);
+            if (self.calls == 1) return error.DraftRejected;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var entry: Entry = .{ .pts = 20 };
+    var failed = false;
+    var capture: Capture = .{};
+    const receiver: Receiver = .{
+        .entry = &entry,
+        .target = 21,
+        .binding = .{ .account = test_account, .channel_id = 77 },
+        .store = .{ .io = std.testing.io, .dir = tmp.dir },
+        .handlers = .{ .context = &capture, .on_draft = Capture.receive },
+        .failed = &failed,
+    };
+    try receiver.store.save(receiver.binding, entry.pts);
+
+    var bytes: [96]u8 = undefined;
+    for ([_]api.full.Peer{
+        .{ .peerUser = .{ .user_id = 77 } },
+        .{ .peerChannel = .{ .channel_id = 78 } },
+        .{ .peerChannel = .{ .channel_id = 77 } },
+    }) |peer| {
+        var w: @import("zmtproto").tl.Writer = .{ .output = &bytes };
+        try w.writeInt(u32, api.constructor_ids.@"updates.channelDifference");
+        try w.writeInt(u32, 1);
+        try w.writeInt(i32, 21);
+        try w.writeVectorHeader(0);
+        try w.writeVectorHeader(1);
+        try (api.full.Update{ .updateDraftMessage = .{
+            .flags = 0,
+            .peer = peer,
+            .draft = .{ .draftMessageEmpty = .{ .flags = 0 } },
+        } }).encode(&w);
+        try w.writeVectorHeader(0);
+        try w.writeVectorHeader(0);
+        const body = try w.written();
+        failed = false;
+        if (peer != .peerChannel or peer.peerChannel.channel_id != 77) {
+            try std.testing.expectError(error.UnexpectedChannel, receiver.difference(body));
+            try std.testing.expectEqual(0, capture.calls);
+            continue;
+        }
+
+        try std.testing.expectError(error.DraftRejected, receiver.difference(body));
+        try std.testing.expect(failed and entry.pts == 20);
+        try std.testing.expectEqual(20, (try receiver.store.load(receiver.binding)).?);
+        failed = false;
+        try std.testing.expect(try receiver.difference(body));
+        try std.testing.expect(!failed and entry.pts == 21);
+        try std.testing.expectEqual(21, (try receiver.store.load(receiver.binding)).?);
+        try std.testing.expectError(error.StalledChannelDifference, receiver.difference(body));
+        try std.testing.expectEqual(2, capture.calls);
+    }
 }
 
 test "channel read callbacks reject foreign topics and commit only after success" {

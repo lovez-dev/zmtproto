@@ -9,6 +9,7 @@ const transfers = @import("media_fixture.zig");
 const social = @import("social_fixture.zig");
 const interactions = @import("interaction_fixture.zig");
 const dialog_state = @import("dialog_state_fixture.zig");
+const organization = @import("organization_fixture.zig");
 const Loop = mox.DefaultLoop;
 const Client = integration.ClientWithLimits(Loop, 4096, 8192);
 const auth_key: [256]u8 = @splat(0x5a);
@@ -1331,7 +1332,8 @@ const RestoredServer = struct {
         const download_index = media_index + transfers.count;
         const social_index = download_index + 1;
         const dialog_index = social_index + social.count(self.scenario == .bot);
-        const interaction_index = dialog_index + dialog_state.count(self.scenario == .bot);
+        const organization_index = dialog_index + dialog_state.count(self.scenario == .bot);
+        const interaction_index = organization_index + organization.count(self.scenario == .bot);
         // Recovery: verify, lose a difference request, re-verify, then return
         // sliced history, a gap, authoritative catch-up and a final live frame.
         const steps = if (self.scenario == .migration)
@@ -1534,8 +1536,10 @@ const RestoredServer = struct {
                     } }).encode(&writer);
                 } else if (index < dialog_index) {
                     try social.answer(index - social_index, request.body, &writer);
-                } else if (index < interaction_index) {
+                } else if (index < organization_index) {
                     try dialog_state.answer(index - dialog_index, request.body, &writer);
+                } else if (index < interaction_index) {
+                    try organization.answer(index - organization_index, request.body, &writer);
                 } else {
                     const step = index - interaction_index;
                     if (try interactions.answer(step, request.body, &writer) == .withhold) {
@@ -1843,6 +1847,7 @@ const LiveCapture = struct {
     texts: usize = 0,
     batch_updates: ?usize = null,
     reactions: usize = 0,
+    drafts: usize = 0,
 
     fn update(raw: ?*anyopaque, value: zmt.api.updates.Updates) !void {
         const self: *LiveCapture = @ptrCast(@alignCast(raw.?));
@@ -1885,6 +1890,17 @@ const LiveCapture = struct {
             self.session.unpinMessage(.self, 19, 0),
         );
         self.reactions += 1;
+    }
+
+    fn draft(raw: ?*anyopaque, value: integration.events.Draft) !void {
+        const self: *LiveCapture = @ptrCast(@alignCast(raw.?));
+        try std.testing.expectEqual(3, self.batch_updates.?);
+        try std.testing.expectEqual(301, value.peer.channel);
+        try std.testing.expectEqual(33, value.top_msg_id.?);
+        try std.testing.expect(value.saved_peer_id == null);
+        try std.testing.expectEqualStrings("hello", value.draft.draftMessage.message);
+        try std.testing.expectError(error.NotificationReentry, self.session.getAllDrafts(0));
+        self.drafts += 1;
     }
 
     fn text(raw: ?*anyopaque, value: integration.events.Text) !void {
@@ -2314,6 +2330,7 @@ fn runScenario(bot: bool, mode: RunMode, fault: RecoveryFault) !void {
         .on_updates = LiveCapture.update,
         .on_text = LiveCapture.text,
         .on_reaction = LiveCapture.reaction,
+        .on_draft = LiveCapture.draft,
     });
     defer session.close() catch @panic("session cleanup failed");
     session.client.endpoint = mox.types.Address.loopback(server.port.load(.acquire));
@@ -2405,6 +2422,11 @@ fn runScenario(bot: bool, mode: RunMode, fault: RecoveryFault) !void {
     try dialog_state.exercise(&session, bot, deadline);
     try std.testing.expectEqual(0, capture.batch_updates.?);
     try std.testing.expectEqual(0, session.client.rpc.?.pendingCount());
+    try organization.exercise(&session, bot, deadline);
+    try std.testing.expectEqual(@as(usize, if (bot) 0 else 3), capture.batch_updates.?);
+    try std.testing.expectEqual(@as(usize, if (bot) 0 else 1), capture.drafts);
+    try std.testing.expectEqual(0, session.client.rpc.?.pendingCount());
+    capture.batch_updates = 0;
     try interactions.exercise(&session, bot, deadline);
     try std.testing.expectEqual(@as(usize, if (bot) 4 else 5), capture.batch_updates.?);
     try std.testing.expectEqual(@as(usize, if (bot) 2 else 3), capture.reactions);
