@@ -1297,6 +1297,7 @@ const RunMode = enum {
 const stress_count = 256;
 const RecoveryFault = enum { disconnect, unknown_salt, corrected_salt, ack_salt, exhausted };
 const RestoredServer = struct {
+    tunnel: ?integration.proxy.Kind = null,
     scenario: enum { migration, user, bot } = .migration,
     mode: RunMode = .business,
     fault: RecoveryFault = .disconnect,
@@ -1323,7 +1324,7 @@ const RestoredServer = struct {
         const listener = try loop.listen(mox.types.Address.loopback(0), 1);
         self.port.store((try loop.localAddress(listener)).port, .release);
         const deadline = loop.now() + 30 * std.time.ns_per_s;
-        var peer = try acceptClient(&loop, listener, deadline);
+        var peer = try self.acceptClient(&loop, listener, deadline);
         var first_session: ?u64 = null;
         var reply_index: usize = 0;
         var restored_session: ?u64 = null;
@@ -1497,7 +1498,7 @@ const RestoredServer = struct {
                     }
                     try loop.close(peer, .cancel, 0);
                     _ = try completion(&loop, deadline);
-                    peer = try acceptClient(&loop, listener, deadline);
+                    peer = try self.acceptClient(&loop, listener, deadline);
                     first_session = restored_session;
                     restored_session = null;
                     reply_index = 0;
@@ -1646,9 +1647,49 @@ const RestoredServer = struct {
         }
     }
 
-    fn acceptClient(loop: *Loop, listener: mox.types.Handle, deadline: u64) !mox.types.Handle {
+    fn exchange(
+        loop: *Loop,
+        peer: mox.types.Handle,
+        deadline: u64,
+        expected: []const u8,
+        reply: []const u8,
+    ) !void {
+        var buf: [160]u8 = undefined;
+        const request = buf[0..expected.len];
+        _ = try loop.recvExact(peer, request, .{ .deadline = deadline });
+        _ = try completion(loop, deadline);
+        try std.testing.expectEqualSlices(u8, expected, request);
+        _ = try loop.sendAll(peer, reply, .{ .deadline = deadline });
+        _ = try completion(loop, deadline);
+    }
+
+    fn acceptClient(
+        self: *RestoredServer,
+        loop: *Loop,
+        listener: mox.types.Handle,
+        deadline: u64,
+    ) !mox.types.Handle {
         _ = try loop.accept(listener, .{ .deadline = deadline });
         const peer = (try completion(loop, deadline)).accepted orelse return error.AcceptMissing;
+        if (self.tunnel) |kind| switch (kind) {
+            .socks5 => {
+                try exchange(loop, peer, deadline, &.{ 5, 1, 0 }, &.{ 5, 0 });
+                try exchange(
+                    loop,
+                    peer,
+                    deadline,
+                    &.{ 5, 1, 0, 1, 127, 0, 0, 1, 1, 187 },
+                    &.{ 5, 0, 0, 1, 127, 0, 0, 1, 1, 188 },
+                );
+            },
+            .http_connect => try exchange(
+                loop,
+                peer,
+                deadline,
+                "CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n\r\n",
+                "HTTP/1.1 200 Connection Established\r\n\r\n",
+            ),
+        };
         var marker: [1]u8 = undefined;
         _ = try loop.recvExact(peer, &marker, .{ .deadline = deadline });
         _ = try completion(loop, deadline);
@@ -1938,6 +1979,19 @@ test "session blocks account operations before login and supports reuse after ca
     defer std.testing.allocator.destroy(session);
     try session.init(std.testing.io, &loop, &stop, .{});
     defer session.close() catch @panic("session cleanup failed");
+    const network = integration.Network{
+        .tunnel = .{ .kind = .socks5, .address = .loopback(1080) },
+        .prefer_ipv6 = true,
+    };
+    try session.setNetwork(network);
+    try std.testing.expectError(error.InvalidProxyAddress, session.setNetwork(.{
+        .tunnel = .{ .kind = .socks5, .address = .loopback(0) },
+    }));
+    try std.testing.expectEqualDeep(network, session.client.network);
+    const backend = integration.router.MoxBackend;
+    const aux = try backend.create(std.testing.allocator, &session.client, &stop);
+    defer backend.destroy(std.testing.allocator, aux) catch @panic("media cleanup failed");
+    try std.testing.expectEqualDeep(network, aux.client.network);
     const deadline = session.now() + 10 * std.time.ns_per_s;
     try std.testing.expectError(error.ConnectionNotReady, session.heartbeat());
     try std.testing.expectError(error.ConnectionNotReady, session.getContacts(&.{}, deadline));
@@ -1963,6 +2017,9 @@ test "session blocks account operations before login and supports reuse after ca
     }, deadline));
     try std.testing.expect(session.identity() == null);
     try session.close();
+    try std.testing.expectEqualDeep(network, session.client.network);
+    try session.setNetwork(.{});
+    try std.testing.expect(session.client.network.tunnel == null);
     try std.testing.expectError(error.Canceled, session.connectUser(2, .{
         .init = .{
             .api_id = 123,
@@ -1994,6 +2051,11 @@ test "restored Bot shares group operations but blocks user-only RPCs before tran
 test "follow restores account identity and repairs gaps without duplicate global texts" {
     try runSession(false, .recovery);
     try runSession(true, .recovery);
+}
+
+test "follow negotiates the configured proxy before each encrypted connection" {
+    try runVia(false, .recovery, .disconnect, .socks5);
+    try runVia(true, .recovery, .disconnect, .http_connect);
 }
 
 test "follow rejects unknown salts and resumes only from verified salt corrections" {
@@ -2304,7 +2366,12 @@ fn runSession(bot: bool, mode: RunMode) !void {
 }
 
 fn runScenario(bot: bool, mode: RunMode, fault: RecoveryFault) !void {
+    return runVia(bot, mode, fault, null);
+}
+
+fn runVia(bot: bool, mode: RunMode, fault: RecoveryFault, tunnel: ?integration.proxy.Kind) !void {
     var server: RestoredServer = .{
+        .tunnel = tunnel,
         .scenario = if (bot) .bot else .user,
         .mode = mode,
         .fault = fault,
@@ -2337,7 +2404,19 @@ fn runScenario(bot: bool, mode: RunMode, fault: RecoveryFault) !void {
         .on_draft = LiveCapture.draft,
     });
     defer session.close() catch @panic("session cleanup failed");
-    session.client.endpoint = mox.types.Address.loopback(server.port.load(.acquire));
+    const address = mox.types.Address.loopback(server.port.load(.acquire));
+    if (tunnel) |kind| {
+        try session.setNetwork(.{
+            .tunnel = .{ .kind = kind, .address = address },
+            .prefer_ipv6 = kind == .http_connect,
+        });
+        session.client.endpoint = switch (kind) {
+            .socks5 => .loopback(443),
+            .http_connect => .ipv6(@bitCast(std.mem.nativeToBig(u128, 1)), 443, 0),
+        };
+    } else {
+        session.client.endpoint = address;
+    }
     const time = try integration.wallTime(std.testing.io);
     var saved: zmt.auth.user_store.Snapshot = .{
         .api_id = 123,
@@ -2376,6 +2455,7 @@ fn runScenario(bot: bool, mode: RunMode, fault: RecoveryFault) !void {
         try std.testing.expectEqual(saved.user_id, copy.user_id);
         try std.testing.expectError(error.UnexpectedAccountIdentity, session.botSnapshot());
     }
+    try std.testing.expectError(error.InvalidSessionState, session.setNetwork(.{}));
     if (mode != .business) {
         if (mode == .recovery) {
             try exerciseFollow(&session, bot, metadata, fault, deadline);

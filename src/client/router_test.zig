@@ -28,6 +28,7 @@ const Scenario = struct {
 };
 const Fake = struct {
     pub const Driver = struct {
+        network: driver.Network = .{},
         scenario: *Scenario,
         io: std.Io = std.testing.io,
         key: ?zmt.auth.handshake.AuthKey,
@@ -356,6 +357,11 @@ test "exact Config and CdnConfig refresh copies endpoint roles and RSA trust ato
     try std.testing.expectEqual(@as(u16, 443), pool.select(2, .control).?.address.port);
     try std.testing.expectEqual(@as(u16, 444), pool.select(2, .media).?.address.port);
     try std.testing.expectEqual(@as(u16, 445), pool.select(203, .cdn).?.address.port);
+    source.network.prefer_ipv6 = true;
+    try std.testing.expectEqual(@as(u16, 446), pool.select(2, .control).?.address.port);
+    try std.testing.expectEqual(@as(u16, 446), pool.select(2, .media).?.address.port);
+    try std.testing.expectEqual(@as(u16, 445), pool.select(203, .cdn).?.address.port);
+    source.network.prefer_ipv6 = false;
     try std.testing.expectEqual(@as(usize, 1), pool.cdn_keys.count);
     try std.testing.expectEqualDeep(zmt.auth.production_key.key, pool.cdn_keys.entries[0].key);
     scenario.bad_cdn_config = true;

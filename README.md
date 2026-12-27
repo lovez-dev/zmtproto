@@ -200,6 +200,29 @@ For an existing user, replace `connectBot` with `connectUser(dc, start, until)` 
 
 `sendText` requires one nonzero random ID per logical send. Persist the intent before sending if restart recovery matters. An uncorrelated result, timeout or callback failure can leave delivery uncertain; the session never retries a send. Use `session.client.retry_after_seconds` and `session.client.migration` for server-directed waits and redirects.
 
+#### Proxy connections and IPv6
+
+Call `setNetwork` after initialization and before login or restore. The default is
+direct IPv4. This example uses an unauthenticated local SOCKS5 proxy. Use
+`.http_connect` for an HTTP CONNECT proxy, or omit `tunnel` for direct connections.
+
+```zig
+try session.setNetwork(.{
+    .tunnel = .{ .kind = .socks5, .address = .loopback(1080) },
+    .prefer_ipv6 = true,
+});
+```
+
+The proxy address and the destination can use different IP families. Use numeric
+addresses. IPv6 preference selects the IPv6 bootstrap address and prefers IPv6
+among eligible media and CDN endpoints. A proxy failure never falls back to a
+direct connection. Negotiation uses the original connection deadline and stop flag.
+Proxy authentication, HTTPS proxies and MTProxy are unsupported.
+
+The settings survive reconnects and `close()` on the same session. To clear them,
+call `session.setNetwork(.{})` while idle. Configure each new session separately.
+For a raw driver set `client.network` before opening the connection.
+
 #### Following global and channel updates across disconnects
 
 After verifying the account, use `session.follow` instead of driving `startUpdates`, `poll` and heartbeats yourself. It blocks on the owning thread. A finite frame budget is useful for returning to queued application work. For users, pass the same non-secret connection metadata used for login; omit `user_init` for Bots.

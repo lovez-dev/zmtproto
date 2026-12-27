@@ -262,12 +262,22 @@ pub fn RouterWithBackend(comptime Backend: type, comptime capacity: usize) type 
         }
 
         pub fn select(self: *const Self, dc: i32, role: Role) ?Endpoint {
+            const prefer_ipv6 = @hasField(Client, "network") and self.control.network.prefer_ipv6;
+            const family: mox.types.Address.Family = if (prefer_ipv6) .ipv6 else .ipv4;
             var fallback: ?Endpoint = null;
+            var best: u8 = 0;
             for (self.endpoints[0..self.endpoint_count]) |endpoint| {
                 if (endpoint.dc != dc or endpoint.cdn != (role == .cdn)) continue;
                 if (role == .control and endpoint.media_only) continue;
-                if (role == .media and endpoint.media_only) return endpoint;
-                if (fallback == null or (fallback.?.address.family == .ipv6 and endpoint.address.family == .ipv4)) {
+                // Prefer a dedicated media endpoint within the chosen family.
+                // Preserve the default preference for dedicated IPv4 media.
+                const dedicated = role == .media and endpoint.media_only;
+                const match = endpoint.address.family == family;
+                var score: u8 = 0;
+                if (dedicated) score += if (prefer_ipv6) @as(u8, 1) else 2;
+                if (match) score += if (prefer_ipv6) @as(u8, 2) else 1;
+                if (fallback == null or score > best) {
+                    best = score;
                     fallback = endpoint;
                 }
             }
@@ -484,6 +494,7 @@ pub fn MoxBackendFor(comptime Client: type) type {
             });
             errdefer owned.loop.deinit() catch {};
             try owned.client.init(source.io, &owned.loop, stop);
+            owned.client.network = source.network;
             return owned;
         }
 

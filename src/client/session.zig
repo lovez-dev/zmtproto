@@ -125,6 +125,15 @@ pub fn SessionWithClient(comptime Client: type) type {
             return self.client.now();
         }
 
+        /// Configure before connecting. Preserved across follow and close.
+        /// Pass .{} while idle to restore direct connections.
+        pub fn setNetwork(self: *Self, network: driver.Network) !void {
+            if (self.client.notification_active) return error.NotificationReentry;
+            if (self.phase != .idle) return error.InvalidSessionState;
+            try network.validate();
+            self.client.network = network;
+        }
+
         pub fn identity(self: *const Self) ?Identity {
             const account = self.account orelse return null;
             if (self.phase != .ready or self.client.broken or

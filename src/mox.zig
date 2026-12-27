@@ -5,6 +5,8 @@ pub const Connection = driver.Connection;
 pub const Kind = driver.Kind;
 pub const Error = driver.Error;
 pub const Client = driver.Client;
+pub const Network = driver.Network;
+pub const proxy = @import("client/proxy.zig");
 pub const ClientWithLimits = driver.ClientWithLimits;
 pub const wallTime = driver.wallTime;
 pub const router = @import("client/router.zig");
@@ -49,6 +51,7 @@ pub const Identity = session.Identity;
 pub const newRandomId = session.newRandomId;
 
 test {
+    _ = proxy;
     _ = router;
     _ = files;
     _ = key_rotation;

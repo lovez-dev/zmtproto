@@ -5,6 +5,7 @@ const std = @import("std");
 const mox = @import("mox_io");
 const zmt = @import("zmtproto");
 const tcp = @import("../transport/mox_tcp.zig");
+const proxy = @import("proxy.zig");
 const invites = @import("invites.zig");
 
 /// A join can require approval or a separate web flow. The SDK never opens a
@@ -26,6 +27,40 @@ pub const Client = ClientWithLimits(mox.DefaultLoop, file_frame_bytes, file_fram
 const ConnectionRole = enum { control, media, cdn };
 const operation_timeout = 15 * std.time.ns_per_s;
 const poll_interval = 100 * std.time.ns_per_ms;
+
+/// Applies to the control connection and every auxiliary DC connection.
+pub const Network = struct {
+    tunnel: ?proxy.Config = null,
+    prefer_ipv6: bool = false,
+
+    pub fn validate(self: Network) !void {
+        if (self.tunnel) |config| try config.validate();
+    }
+
+    fn bootstrap(self: Network, dc: i32) !mox.types.Address {
+        if (dc < 1 or dc > 5) return error.InvalidDc;
+        const index: usize = @intCast(dc - 1);
+        if (self.prefer_ipv6) {
+            const hosts = [_][]const u8{
+                "2001:b28:f23d:f001::a",
+                "2001:67c:4e8:f002::a",
+                "2001:b28:f23d:f003::a",
+                "2001:67c:4e8:f004::a",
+                "2001:b28:f23f:f005::a",
+            };
+            const ip = try std.Io.net.IpAddress.parse(hosts[index], 443);
+            return .ipv6(ip.ip6.bytes, 443, 0);
+        }
+        const hosts = [_][4]u8{
+            .{ 149, 154, 175, 53 },
+            .{ 149, 154, 167, 51 },
+            .{ 149, 154, 175, 100 },
+            .{ 149, 154, 167, 91 },
+            .{ 91, 108, 56, 130 },
+        };
+        return .ipv4(hosts[index], 443);
+    }
+};
 
 /// Outer frame type only. Never retain the rejected payload, salt or identifiers.
 pub const SaltFrame = enum {
@@ -56,6 +91,21 @@ fn randomInt(comptime T: type, io: std.Io) std.Io.RandomSecureError!T {
     const value = std.mem.readInt(@Int(.unsigned, byte_count * 8), &bytes, .little);
     const truncated: @Int(.unsigned, bits) = @truncate(value);
     return @bitCast(truncated);
+}
+
+test "network bootstrap covers both families for all production DCs" {
+    const ipv6 = Network{ .prefer_ipv6 = true };
+    const default = Network{};
+    for (1..6) |index| {
+        const dc: i32 = @intCast(index);
+        try std.testing.expectEqual(.ipv4, (try default.bootstrap(dc)).family);
+        const address = try ipv6.bootstrap(dc);
+        try std.testing.expectEqual(.ipv6, address.family);
+        try std.testing.expectEqual(443, address.port);
+        try std.testing.expectEqual(index, address.bytes[7]);
+    }
+    try std.testing.expectError(error.InvalidDc, ipv6.bootstrap(6));
+    try std.testing.expectError(error.InvalidDc, default.bootstrap(0));
 }
 
 pub fn wallTime(io: std.Io) !zmt.mtproto.message_id.Time {
@@ -103,6 +153,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         role: Role = .control,
         media_only: bool = false,
         endpoint: ?mox.types.Address = null,
+        network: Network = .{},
         /// Additional cancellation source for a router borrowing this client.
         call_stop: ?*const std.atomic.Value(bool) = null,
         /// Optional authenticated CDN keys. Keep this slice alive through open.
@@ -471,7 +522,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         }
 
         /// Reset an initialized, closed client while retaining its notification
-        /// handler/context. Initial allocation still requires init first.
+        /// handler/context and network policy. Initial allocation requires init.
         pub fn reinitialize(self: *Self) !void {
             if (self.notification_active or self.handle != null or self.pending != null or
                 self.read_id != null) return error.ConnectionStillOpen;
@@ -480,7 +531,9 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             const stop = self.stop;
             const handler = self.on_notification;
             const context = self.notification_context;
+            const network = self.network;
             try self.init(io, loop, stop);
+            self.network = network;
             self.on_notification = handler;
             self.notification_context = context;
         }
@@ -522,8 +575,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             }
         }
 
-        fn wait(self: *Self, until: u64) !void {
-            const expected = self.pending orelse return error.OperationNotPending;
+        fn waitCompletion(self: *Self, until: u64) !usize {
             while (self.terminal == null) {
                 if (self.stopped()) return error.Canceled;
                 if (self.loop.now() >= until) return error.OperationTimeout;
@@ -532,7 +584,12 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             const completion = self.terminal.?;
             self.terminal = null;
             if (completion.status != .ok) return error.OperationFailed;
-            if (completion.bytes != expected.bytes) return error.ByteCountMismatch;
+            return completion.bytes;
+        }
+
+        fn wait(self: *Self, until: u64) !void {
+            const expected = self.pending orelse return error.OperationNotPending;
+            if (try self.waitCompletion(until) != expected.bytes) return error.ByteCountMismatch;
         }
 
         // A timed-out send may still borrow tx until close drains it. Check before
@@ -595,21 +652,48 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             }
         }
 
+        // A timeout can outlive the negotiation stack. Only lend the loop the
+        // client's stable buffers, which close drains before it clears them.
+        const Tunnel = struct {
+            client: *Self,
+
+            fn check(self: Tunnel, until: u64) !void {
+                if (self.client.stopped()) return error.Canceled;
+                if (self.client.now() >= until) return error.OperationTimeout;
+            }
+
+            pub fn proxySend(self: Tunnel, bytes: []const u8, until: u64) !void {
+                try self.check(until);
+                const c = self.client;
+                if (bytes.len > c.tx.len) return error.NoSpace;
+                const buffer = c.tx[0..bytes.len];
+                @memcpy(buffer, bytes);
+                const id = try c.loop.sendAll(c.handle.?, buffer, .{ .deadline = until });
+                c.pending = .{ .id = id, .kind = .send, .bytes = buffer.len };
+                try c.wait(until);
+            }
+
+            pub fn proxyRead(self: Tunnel, output: []u8, until: u64) !usize {
+                try self.check(until);
+                const c = self.client;
+                const buffer = c.rx[0..@min(output.len, c.rx.len)];
+                const id = try c.loop.recv(c.handle.?, buffer, .{ .deadline = until });
+                c.pending = .{ .id = id, .kind = .recv, .bytes = 0 };
+                const n = try c.waitCompletion(until);
+                if (n == 0) return error.ConnectionClosed;
+                if (n > buffer.len) return error.ByteCountMismatch;
+                @memcpy(output[0..n], buffer[0..n]);
+                return n;
+            }
+        };
+
         fn connect(self: *Self, dc: i32) !void {
             if (self.handle != null) return error.ConnectionNotReady;
             if (dc <= 0) return error.InvalidDc;
             if (self.stopped()) return error.Canceled;
-            const address = self.endpoint orelse blk: {
-                const ip: [4]u8 = switch (dc) {
-                    1 => .{ 149, 154, 175, 53 },
-                    2 => .{ 149, 154, 167, 51 },
-                    3 => .{ 149, 154, 175, 100 },
-                    4 => .{ 149, 154, 167, 91 },
-                    5 => .{ 91, 108, 56, 130 },
-                    else => return error.InvalidDc,
-                };
-                break :blk mox.types.Address.ipv4(ip, 443);
-            };
+            try self.network.validate();
+            const target = self.endpoint orelse try self.network.bootstrap(dc);
+            const address = if (self.network.tunnel) |tunnel| tunnel.address else target;
             const until = self.deadline();
             if (self.now() >= until) return error.OperationTimeout;
             self.stream = try zmt.transport.receive.Stream.init(.abridged, &self.rx, frame_bytes);
@@ -624,6 +708,11 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             const id = try self.loop.connect(self.handle.?, address, .{ .deadline = until });
             self.pending = .{ .id = id, .kind = .connect, .bytes = 0 };
             try self.wait(until);
+            if (self.network.tunnel) |config| {
+                const tunnel = Tunnel{ .client = self };
+                try proxy.negotiate(tunnel, config, target, until);
+                try tunnel.check(until);
+            }
             self.tx[0] = 0xef;
             const marker = try self.loop.sendAll(self.handle.?, self.tx[0..1], .{ .deadline = until });
             self.pending = .{ .id = marker, .kind = .send, .bytes = 1 };
