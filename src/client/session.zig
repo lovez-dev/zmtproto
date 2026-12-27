@@ -8,6 +8,8 @@ const bot = @import("bot.zig");
 const rich = @import("rich_text.zig");
 const polls = @import("polls.zig");
 const peers = @import("peers.zig");
+const accounts = @import("account.zig");
+const community = @import("community.zig");
 const dialogs = @import("dialogs.zig");
 const filters = @import("filters.zig");
 const drafts = @import("drafts.zig");
@@ -306,6 +308,136 @@ pub fn SessionWithClient(comptime Client: type) type {
             };
         }
 
+        fn profileResult(
+            self: *Self,
+            query: anytype,
+            own_id: i64,
+            output: []u8,
+            until: u64,
+        ) !peers.Profile {
+            const body = try self.callResult(query, output, until);
+            return accounts.decodeProfile(body, own_id) catch |err| {
+                if (err == error.UnexpectedAccountIdentity) self.phase = .closing;
+                return err;
+            };
+        }
+
+        /// Only supplied fields change. The returned profile borrows output.
+        pub fn updateProfile(
+            self: *Self,
+            options: accounts.ProfileUpdate,
+            output: []u8,
+            until: u64,
+        ) !peers.Profile {
+            const own_id = try self.requireUser();
+            return self.profileResult(try options.request(), own_id, output, until);
+        }
+
+        pub fn checkUsername(self: *Self, name: []const u8, until: u64) !bool {
+            _ = try self.requireUser();
+            return self.boolResult(try accounts.checkRequest(name), until);
+        }
+
+        /// An empty name removes the basic username. Availability is server-controlled.
+        pub fn updateUsername(
+            self: *Self,
+            name: []const u8,
+            output: []u8,
+            until: u64,
+        ) !peers.Profile {
+            const own_id = try self.requireUser();
+            return self.profileResult(try accounts.usernameRequest(name), own_id, output, until);
+        }
+
+        /// Set a new avatar from an already uploaded file, with no local file I/O.
+        pub fn uploadProfilePhoto(
+            self: *Self,
+            file: full.InputFile,
+            output: []u8,
+            until: u64,
+        ) !full.PhotosPhoto {
+            _ = try self.requireUser();
+            const query = try accounts.uploadRequest(file);
+            return accounts.decodePhoto(try self.callResult(query, output, until));
+        }
+
+        /// Upload a caller-owned JPEG and set it as the avatar. The final change
+        /// has no idempotency key, so never retry it on an ambiguous response.
+        pub fn uploadProfilePhotoFile(
+            self: *Self,
+            source: std.Io.File,
+            output: []u8,
+            until: u64,
+        ) !full.PhotosPhoto {
+            const own_id = try self.requireUser();
+            const control: files.Control = .{ .deadline = until, .cancel = self.client.stop };
+            const account = Identity{ .user = own_id };
+            const router = try self.transferRouter(account, control);
+            defer self.finishTransfer(router);
+            const size = zmt.api.upload.max_part_bytes;
+            const scratch = try router.allocator.alloc(u8, size + 256);
+            defer router.allocator.free(scratch);
+            var lanes = [_]files.Lane{.{ .part = scratch[0..size], .response = scratch[size..] }};
+            var uploaded = try files.uploadFile(router, self.client.io, source, &lanes, .{
+                .dc = self.client.key.?.dc,
+                .session = transferBinding(self.api_id, account, .self),
+                .control = control,
+            });
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&uploaded));
+            try control.check(router);
+            const file = try uploaded.inputFile("avatar.jpg").toTl();
+            return self.uploadProfilePhoto(file, output, until);
+        }
+
+        /// Select a previous profile photo using its current reference.
+        pub fn setProfilePhoto(
+            self: *Self,
+            photo: full.InputPhoto,
+            output: []u8,
+            until: u64,
+        ) !full.PhotosPhoto {
+            _ = try self.requireUser();
+            const query = try accounts.photoRequest(photo);
+            return accounts.decodePhoto(try self.callResult(query, output, until));
+        }
+
+        pub fn getPrivacy(
+            self: *Self,
+            key: full.InputPrivacyKey,
+            output: []u8,
+            until: u64,
+        ) !full.AccountPrivacyRules {
+            _ = try self.requireUser();
+            const query = full.AccountGetPrivacy{ .key = key };
+            return accounts.decodePrivacy(try self.callResult(query, output, until));
+        }
+
+        /// Replaces all rules for this key in the supplied order.
+        pub fn setPrivacy(
+            self: *Self,
+            key: full.InputPrivacyKey,
+            rules: []const full.InputPrivacyRule,
+            output: []u8,
+            until: u64,
+        ) !full.AccountPrivacyRules {
+            const own_id = try self.requireUser();
+            const query = try accounts.privacyRequest(key, rules, own_id);
+            return accounts.decodePrivacy(try self.callResult(query, output, until));
+        }
+
+        /// The returned list borrows output, which may contain private device details.
+        pub fn getDevices(self: *Self, output: []u8, until: u64) !full.AccountAuthorizations {
+            _ = try self.requireUser();
+            const body = try self.callResult(full.AccountGetAuthorizations{}, output, until);
+            return accounts.decodeDevices(body);
+        }
+
+        /// Supply the hash of one non-current authorization from getDevices.
+        pub fn revokeDevice(self: *Self, hash: i64, until: u64) !bool {
+            _ = try self.requireUser();
+            return self.boolResult(try accounts.revokeRequest(hash), until);
+        }
+
         /// Resolve the sender ID of a private Bot update, including short updates
         /// without a users table. Only the lookup uses Telegram's Bot zero hash.
         pub fn resolveBotSender(self: *Self, id: i64, until: u64) !InputPeer {
@@ -540,6 +672,86 @@ pub fn SessionWithClient(comptime Client: type) type {
             const account = try self.ready();
             const query = try options.request(account.id(), try self.serverSeconds());
             _ = try self.updateResult(query, until);
+        }
+
+        /// Read one topic page. Returned vectors borrow output.
+        pub fn getForumTopics(
+            self: *Self,
+            options: community.Topics,
+            output: []u8,
+            until: u64,
+        ) !full.MessagesForumTopics {
+            _ = try self.requireUser();
+            const query = try options.request();
+            return options.decode(try self.callResult(query, output, until));
+        }
+
+        /// Require a topic ID correlated with the caller's random ID.
+        pub fn createForumTopic(self: *Self, options: community.CreateTopic, until: u64) !i32 {
+            _ = try self.ready();
+            const updates = try self.updateResult(try options.request(), until);
+            // Short text receipts do not carry a random ID or identify a topic.
+            if (updates == .short_sent_message) return error.SendOutcomeUnknown;
+            return confirmedId(updates, options.random_id);
+        }
+
+        pub fn editForumTopic(self: *Self, options: community.EditTopic, until: u64) !void {
+            _ = try self.ready();
+            _ = try self.updateResult(try options.request(), until);
+        }
+
+        /// Delete a non-General topic and its history. Return the server's offset
+        /// to the caller without automatically repeating a destructive request.
+        pub fn deleteForumTopic(
+            self: *Self,
+            peer: InputPeer,
+            topic_id: i32,
+            until: u64,
+        ) !full.MessagesAffectedHistory {
+            _ = try self.ready();
+            const query = try community.deleteTopicRequest(peer, topic_id);
+            var result: [16]u8 = undefined;
+            const body = try self.callResult(query, &result, until);
+            return @import("receipts.zig").affectedHistory(body);
+        }
+
+        /// Pending applicants only. Keep output alive while reading the page.
+        pub fn getJoinRequests(
+            self: *Self,
+            options: community.JoinRequests,
+            output: []u8,
+            until: u64,
+        ) !full.MessagesChatInviteImporters {
+            _ = try self.requireUser();
+            const query = try options.request();
+            return options.decode(try self.callResult(query, output, until));
+        }
+
+        pub fn decideJoinRequest(self: *Self, decision: community.JoinDecision, until: u64) !void {
+            const identity_value = try self.ready();
+            _ = try self.updateResult(try decision.request(identity_value.id()), until);
+        }
+
+        /// Newest events first. Returned events and side tables borrow output.
+        pub fn getAdminLog(
+            self: *Self,
+            options: community.AdminLog,
+            output: []u8,
+            until: u64,
+        ) !full.ChannelsAdminLogResults {
+            _ = try self.requireUser();
+            const query = try options.request();
+            return options.decode(try self.callResult(query, output, until));
+        }
+
+        /// Replace group restrictions for ordinary members. True forbids an action.
+        pub fn setDefaultPermissions(
+            self: *Self,
+            options: community.DefaultPermissions,
+            until: u64,
+        ) !void {
+            _ = try self.ready();
+            _ = try self.updateResult(try options.request(), until);
         }
 
         /// User-only, one page per call. Keep output unchanged while using its vectors.

@@ -11,11 +11,17 @@ const interactions = @import("interaction_fixture.zig");
 const dialog_state = @import("dialog_state_fixture.zig");
 const organization = @import("organization_fixture.zig");
 const rich = @import("rich_fixture.zig");
+const accounts = @import("account_fixture.zig");
+const community = @import("community_fixture.zig");
 const Loop = mox.DefaultLoop;
 const Client = integration.ClientWithLimits(Loop, 4096, 8192);
 const auth_key: [256]u8 = @splat(0x5a);
 const salt: u64 = 7;
 const session_id: u64 = 9;
+
+test {
+    _ = @import("proxy_fixture.zig");
+}
 
 fn finish(loop: *Loop) !void {
     try loop.shutdown();
@@ -1337,12 +1343,15 @@ const RestoredServer = struct {
         const organization_index = dialog_index + dialog_state.count(self.scenario == .bot);
         const interaction_index = organization_index + organization.count(self.scenario == .bot);
         const rich_index = interaction_index + interactions.count(self.scenario == .bot);
+        const bot = self.scenario == .bot;
+        const account_index = rich_index + rich.count(bot);
+        const community_index = account_index + accounts.count(bot);
         // Recovery: verify, lose a difference request, re-verify, then return
         // sliced history, a gap, authoritative catch-up and a final live frame.
         const steps = if (self.scenario == .migration)
             2
         else switch (self.mode) {
-            .business => rich_index + rich.count(self.scenario == .bot),
+            .business => community_index + community.count(bot),
             .recovery => 6,
             .channel => 5,
             .reject_channel => 3,
@@ -1549,8 +1558,12 @@ const RestoredServer = struct {
                         index += 1;
                         continue;
                     }
+                } else if (index < account_index) {
+                    try rich.answer(index - rich_index, request.body, &writer, bot);
+                } else if (index < community_index) {
+                    try accounts.answer(index - account_index, request.body, &writer, bot);
                 } else {
-                    try rich.answer(index - rich_index, request.body, &writer, self.scenario == .bot);
+                    try community.answer(index - community_index, request.body, &writer, bot);
                 }
             } else {
                 const query = try zmt.api.full.AuthExportAuthorization.decode(request.body, .{});
@@ -1891,6 +1904,7 @@ const LiveCapture = struct {
     envelopes: usize = 0,
     texts: usize = 0,
     batch_updates: ?usize = null,
+    expect_topic_short: bool = false,
     reactions: usize = 0,
     drafts: usize = 0,
 
@@ -1904,6 +1918,12 @@ const LiveCapture = struct {
             .ids = &.{53},
         }, 0));
         if (self.batch_updates) |*count| {
+            if (self.expect_topic_short) {
+                try std.testing.expect(value == .short_sent_message);
+                try std.testing.expectEqual(124, value.short_sent_message.id);
+                self.expect_topic_short = false;
+                return;
+            }
             try std.testing.expect(value == .updates);
             try std.testing.expectError(
                 error.NotificationReentry,
@@ -2515,6 +2535,13 @@ fn runVia(bot: bool, mode: RunMode, fault: RecoveryFault, tunnel: ?integration.p
     try std.testing.expectEqual(@as(usize, if (bot) 4 else 5), capture.batch_updates.?);
     try std.testing.expectEqual(@as(usize, if (bot) 2 else 3), capture.reactions);
     try rich.exercise(&session, bot, deadline);
+    capture.batch_updates = 0;
+    try accounts.exercise(&session, bot, deadline);
+    try std.testing.expectEqual(0, capture.batch_updates.?);
+    capture.expect_topic_short = true;
+    try community.exercise(&session, bot, deadline);
+    try std.testing.expect(!capture.expect_topic_short);
+    try std.testing.expectEqual(5, capture.batch_updates.?);
     try std.testing.expectEqual(0, session.client.rpc.?.pendingCount());
     capture.batch_updates = null;
     try std.testing.expectEqual(@as(?usize, 1), try session.poll(deadline));

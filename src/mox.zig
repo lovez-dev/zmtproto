@@ -19,6 +19,8 @@ pub const formatting = @import("client/formatting.zig");
 pub const rich_text = @import("client/rich_text.zig");
 pub const polls = @import("client/polls.zig");
 pub const peers = @import("client/peers.zig");
+pub const account = @import("client/account.zig");
+pub const community = @import("client/community.zig");
 pub const dialogs = @import("client/dialogs.zig");
 pub const filters = @import("client/filters.zig");
 pub const drafts = @import("client/drafts.zig");
@@ -61,6 +63,8 @@ test {
     _ = rich_text;
     _ = polls;
     _ = peers;
+    _ = account;
+    _ = community;
     _ = dialogs;
     _ = filters;
     _ = drafts;

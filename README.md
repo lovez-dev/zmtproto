@@ -459,6 +459,39 @@ if (page.next) |older| {
 
 `getDialogs(.{ .limit = 25 }, output, until)` returns dialogs, top messages and peer tables. On the first page Telegram may include pinned entries in addition to the requested limit. Set `.exclude_pinned = true` for a strict row limit; continuation requests do so automatically. For another page, set `options.offset` to the non-null result of `try page.nextOffset()` and keep the folder selection unchanged. Both list methods accept limits from 1 to 100 and never commit update cursors. History continuation moves toward older messages using an exclusive message ID; it does not reconstruct deleted content.
 
+#### Account settings and devices
+
+These methods require a user session. Bot calls fail locally with
+`UserAccountRequired`. Results borrow `output`. Consume or copy fields before
+reusing the buffer. Keep device details, authorization hashes and privacy
+exceptions out of logs.
+
+- `updateProfile(.{ .about = bio }, output, until)` changes only the supplied
+  fields. An empty bio or last name clears it. The first name cannot be blank.
+- `checkUsername(name, until)` checks availability. It does not reserve the
+  name. Use `updateUsername(name, output, until)` to apply it. An empty string
+  removes the basic username.
+- `uploadProfilePhotoFile(source, output, until)` uploads a caller-owned JPEG
+  and sets the avatar under one deadline. Keep the file open and unchanged.
+  The SDK does not transcode images. For an already uploaded `InputFile`, use
+  `uploadProfilePhoto`. Use `setProfilePhoto` with a previous `InputPhoto`.
+- `getPrivacy(key, output, until)` reads one privacy setting. `setPrivacy(key,
+  rules, output, until)` replaces its entire ordered rule list. Put exceptions
+  before any final allow-all or deny-all rule.
+- `getDevices(output, until)` lists authorizations. To sign out one other
+  device, pass its nonzero hash to `revokeDevice(hash, until)` after checking
+  that `current` is false. The method returns Telegram's boolean result.
+
+```zig
+const key = zmtproto.api.full.InputPrivacyKey{ .inputPrivacyKeyAbout = .{} };
+const policy = try session.getPrivacy(key, output, deadline);
+var rules = policy.rules.iterator();
+while (try rules.next()) |rule| try inspectRule(rule);
+```
+
+Treat a timeout or an undersized result buffer after a write as an unknown
+outcome. Check the remote state before considering another attempt.
+
 #### Archive, pins and chat folders
 
 These methods and the draft methods below require a user account. Bot calls
@@ -665,6 +698,42 @@ if (page.next_offset) |next| try saveOffset(next);
 `checkInvite` inspects a private invite without joining. `joinInvite` accepts a raw hash or an HTTPS `t.me/+…` or `t.me/joinchat/…` link. Only `.joined` confirms membership. `.requested` means approval is pending; `.web_view` returns identifiers but does not launch a web flow. Treat invite links and contact data as private. `exportInvite` creates a new link; do not automatically retry it or other mutations after an ambiguous failure.
 
 Administrative writes replace rights rather than merging them. Inspect current rights before granting or removing them. For restrictions, choose `.clear`, `.mute` or `.ban` explicitly. A temporary `.until` is an absolute Unix timestamp in seconds, not the monotonic nanosecond RPC deadline. Permanent restrictions require `.forever`. `leaveChat` removes only the current account; it does not revoke basic-group history.
+
+#### Forum topics and group administration
+
+User sessions can request one page of 1–100 entries at a time. Each result
+borrows the caller's output buffer, including the user and chat tables.
+
+| Method | Pagination and filters |
+| --- | --- |
+| `getForumTopics` | Supply the peer and optional query, closed state or icon. Keep the filters when advancing `offset_date`, `offset_id` and `offset_topic`. |
+| `getJoinRequests` | Pending applicants only. Filter by query or invite link. Continue with the last date and user peer in `offset`. |
+| `getAdminLog` | Newest events first. Use the last event ID as the exclusive `max_id` for the next page. |
+
+```zig
+const page = try session.getForumTopics(.{
+    .peer = forum,
+    .closed = false,
+    .limit = 25,
+}, output, deadline);
+var topics = page.topics.iterator();
+while (try topics.next()) |topic| {
+    if (topic == .forumTopic) try inspectTopic(topic.forumTopic);
+}
+```
+
+Bots and users with sufficient permissions can manage the group. Keep a
+distinct nonzero `random_id` for each `createForumTopic` operation. The method
+returns the topic ID from a matching message mapping. Reconcile an unknown
+outcome before retrying. `editForumTopic` changes only supplied fields. Only
+General (ID 1) can be hidden. `deleteForumTopic` deletes a non-General topic
+and its history and returns the server's remaining offset without repeating
+the deletion.
+
+`decideJoinRequest` takes one group peer, an applicant peer and an explicit
+`approved` boolean. `setDefaultPermissions` replaces **all** default member
+restrictions. Each true field in `banned` blocks an action. Passing an empty
+`banned` set clears all default restrictions.
 
 #### Session media transfers
 
