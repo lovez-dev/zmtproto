@@ -290,6 +290,20 @@ pub const Handlers = struct {
         return self.dispatchGlobal(page, &.{});
     }
 
+    /// Difference pages cannot replay Bot queries. Only expose those typed
+    /// callbacks while ordered updates and the raw envelope are deferred.
+    pub fn dispatchQueries(self: Handlers, value: updates.Updates, previous: sync.State) !void {
+        if (self.on_callback == null and self.on_inline_query == null) return;
+        if (value != .updates and value != .combined) return;
+        if (try sync.beginEnvelope(previous, value) == .duplicate) return;
+        const queries: Handlers = .{
+            .context = self.context,
+            .on_callback = self.on_callback,
+            .on_inline_query = self.on_inline_query,
+        };
+        try queries.dispatch(value);
+    }
+
     pub fn dispatchGlobal(self: Handlers, page: sync.Difference.Page, watched: []const i64) !void {
         if (self.on_difference) |callback| try callback(self.context, page);
         try self.pageEvents(page, watched);

@@ -148,6 +148,7 @@ const Tracker = struct {
                 if (decision == .apply) try self.handlers.dispatchEnvelope(value, previous, watched);
                 return;
             }
+            try self.handlers.dispatchQueries(value, previous);
             self.target.pts = @max(self.target.pts, target.pts);
             self.target.qts = @max(self.target.qts, target.qts);
             self.target.seq = @max(self.target.seq, target.seq);
@@ -801,6 +802,109 @@ test "pts and qts gaps inside a repeated seq recover the whole batch before deli
         try std.testing.expectEqual(qts, tracker.target.qts);
         try std.testing.expectEqual(0, delivery.envelopes);
         try std.testing.expectEqual(0, delivery.texts);
+        try std.testing.expectEqualDeep(initial_state, tracker.state.?);
+        try std.testing.expect(try tracker.store.load(tracker.binding) == null);
+    }
+}
+
+test "gaps deliver only live Bot queries in wire order and respect committed seq" {
+    const full = zmt.api.full;
+    const Capture = struct {
+        ids: [3]i64 = undefined,
+        count: usize = 0,
+
+        fn record(raw: ?*anyopaque, id: i64) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.count >= self.ids.len) return error.DuplicateQuery;
+            self.ids[self.count] = id;
+            self.count += 1;
+        }
+
+        fn button(raw: ?*anyopaque, event: events.Callback) !void {
+            try record(raw, event.query_id);
+        }
+
+        fn query(raw: ?*anyopaque, event: events.InlineQuery) !void {
+            try record(raw, event.query_id);
+        }
+
+        fn unexpected(_: ?*anyopaque, _: Updates) !void {
+            return error.UnexpectedRawEnvelope;
+        }
+
+        fn vote(_: ?*anyopaque, _: events.Poll) !void {
+            return error.UnexpectedVote;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]i32{ 0, 2, 3, 5 }) |seq| {
+        var tracker = testTracker(tmp.dir);
+        var capture: Capture = .{};
+        tracker.handlers = .{
+            .context = &capture,
+            .on_updates = Capture.unexpected,
+            .on_callback = Capture.button,
+            .on_inline_query = Capture.query,
+            .on_poll = Capture.vote,
+        };
+        // Force a qts gap except in the seq-only gap case.
+        const items = [_]full.Update{
+            .{ .updateBotCallbackQuery = .{
+                .flags = 1,
+                .query_id = 9,
+                .user_id = 7,
+                .peer = .{ .peerUser = .{ .user_id = 7 } },
+                .msg_id = 10,
+                .chat_instance = 11,
+                .data = "a",
+            } },
+            .{ .updateMessagePollVote = .{
+                .poll_id = 5,
+                .peer = .{ .peerUser = .{ .user_id = 7 } },
+                .options = try full.Vector([]const u8).fromSlice(&.{"b"}, .{}),
+                .positions = try full.Vector(i32).fromSlice(&.{0}, .{}),
+                .qts = if (seq == 5) 2 else 4,
+            } },
+            .{ .updateBotInlineQuery = .{
+                .flags = 0,
+                .query_id = 8,
+                .user_id = 7,
+                .query = "find",
+                .offset = "",
+            } },
+            .{ .updateInlineBotCallbackQuery = .{
+                .flags = 1,
+                .query_id = 6,
+                .user_id = 7,
+                .msg_id = .{ .inputBotInlineMessageID = .{
+                    .dc_id = 2,
+                    .id = 50,
+                    .access_hash = 12,
+                } },
+                .chat_instance = 11,
+                .data = "b",
+            } },
+        };
+        var bytes: [512]u8 = undefined;
+        var writer: zmt.tl.Writer = .{ .output = &bytes };
+        const combined = seq == 5;
+        const tags = zmt.api.constructor_ids;
+        try writer.writeInt(u32, if (combined) tags.updatesCombined else tags.updates);
+        try writer.writeVectorHeader(items.len);
+        for (items) |item| try item.encode(&writer);
+        try writer.writeVectorHeader(0);
+        try writer.writeVectorHeader(0);
+        try writer.writeInt(i32, 1001);
+        if (combined) try writer.writeInt(i32, seq - 1);
+        try writer.writeInt(i32, seq);
+        try Tracker.notification(&tracker, try Updates.decode(try writer.written(), .{}));
+        if (seq == initial_state.seq) {
+            try std.testing.expectEqual(0, capture.count);
+        } else {
+            try std.testing.expectEqualSlices(i64, &.{ 9, 8, 6 }, capture.ids[0..capture.count]);
+        }
+        try std.testing.expect(tracker.recovering and tracker.dirty);
         try std.testing.expectEqualDeep(initial_state, tracker.state.?);
         try std.testing.expect(try tracker.store.load(tracker.binding) == null);
     }

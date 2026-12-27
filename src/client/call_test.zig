@@ -1299,6 +1299,8 @@ const RunMode = enum {
     eof,
     reject_page,
     reject_middleware,
+    transient_gap,
+    reject_transient,
     final_frame,
 };
 const stress_count = 256;
@@ -1356,6 +1358,8 @@ const RestoredServer = struct {
             .recovery => 6,
             .channel => 5,
             .reject_channel, .reject_middleware => 3,
+            .transient_gap => 3,
+            .reject_transient => 2,
             .stress => stress_count + 1,
             .stale_salt, .repeated_salt => 1,
             .cancel, .eof, .reject_page, .final_frame => 2,
@@ -1449,6 +1453,17 @@ const RestoredServer = struct {
                 }
             } else if (self.mode == .channel or self.mode == .reject_channel) {
                 try channelAnswer(index, request.body, &writer);
+            } else if (self.mode == .transient_gap or self.mode == .reject_transient) {
+                if (index == 1) {
+                    _ = try zmt.api.messages.GetState.decode(request.body, .{});
+                    try writer.writeInt(u32, zmt.api.constructor_ids.@"updates.state");
+                    for ([_]i32{ 11, 0, 1000, 2, 0 }) |v| try writer.writeInt(i32, v);
+                } else {
+                    const query = try zmt.api.full.UpdatesGetDifference.decode(request.body, .{});
+                    try std.testing.expectEqual(11, query.pts);
+                    try std.testing.expectEqual(1000, query.date);
+                    try recoveryPage(&writer, 5);
+                }
             } else if (self.mode == .reject_page or self.mode == .reject_middleware) {
                 const query = try zmt.api.full.UpdatesGetDifference.decode(request.body, .{});
                 try std.testing.expectEqual(if (index == 1) @as(i32, 10) else 11, query.pts);
@@ -1587,10 +1602,21 @@ const RestoredServer = struct {
             }
             try sendReply(&loop, peer, deadline, id, seconds, reply_index, rpc, expected_salt);
             if (self.mode == .stress or self.mode == .final_frame or
+                self.mode == .transient_gap or self.mode == .reject_transient or
                 (self.mode == .reject_middleware and index == 1) or
                 (self.mode != .business and self.mode != .recovery and index == 0))
                 expected_ack = (@as(u64, now.unix_seconds) << 32) | (1 + 4 * reply_index);
             reply_index += 1;
+            if ((self.mode == .transient_gap or self.mode == .reject_transient) and index == 1) {
+                writer.position = 0;
+                try botGap(&writer, self.mode == .reject_transient);
+                const push = try writer.written();
+                try sendReply(&loop, peer, deadline, id, seconds, reply_index, push, salt);
+                // For a rejected query, drain only the baseline ACK and expect EOF.
+                if (self.mode == .transient_gap)
+                    push_ack = (@as(u64, seconds) << 32) | (1 + 4 * reply_index);
+                reply_index += 1;
+            }
             if (self.mode == .channel and index == 3) {
                 // A replay and then a gap: neither text may be emitted from the hint.
                 for ([_]i32{ 22, 24 }) |pts| {
@@ -1747,6 +1773,49 @@ const RestoredServer = struct {
         }
         for (0..3) |_| try w.writeVectorHeader(0);
     }
+
+    fn botGap(writer: *zmt.tl.Writer, skip_seq: bool) !void {
+        const full = zmt.api.full;
+        // Start from pts=11, seq=2 and skip one step in exactly one counter.
+        const items = [_]full.Update{
+            .{ .updateBotCallbackQuery = .{
+                .flags = 1,
+                .query_id = 501,
+                .user_id = 201,
+                .peer = .{ .peerUser = .{ .user_id = 201 } },
+                .msg_id = 11,
+                .chat_instance = 701,
+                .data = "button",
+            } },
+            .{ .updateNewMessage = .{
+                .message = .{ .message = .{
+                    .flags = 0,
+                    .flags2 = 0,
+                    .id = 13,
+                    .peer_id = .{ .peerUser = .{ .user_id = 201 } },
+                    .date = 1001,
+                    .message = "hint",
+                } },
+                .pts = if (skip_seq) 12 else 13,
+                .pts_count = 1,
+            } },
+            .{ .updateBotInlineQuery = .{
+                .flags = 0,
+                .query_id = 502,
+                .user_id = 201,
+                .query = "lookup",
+                .offset = "",
+            } },
+        };
+        try (full.Updates{ .updates = .{
+            .updates = try full.Vector(full.Update).fromSlice(&items, .{}),
+            .users = try full.Vector(full.User).fromSlice(&.{}, .{}),
+            .chats = try full.Vector(full.Chat).fromSlice(&.{}, .{}),
+            .date = 1001,
+            .seq = if (skip_seq) 4 else 3,
+        } }).encode(writer);
+    }
+
     fn recoveryPage(w: *zmt.tl.Writer, index: usize) !void {
         const tags = zmt.api.constructor_ids;
         if (index == 4) {
@@ -2494,6 +2563,8 @@ fn runVia(bot: bool, mode: RunMode, fault: RecoveryFault, tunnel: ?integration.p
     if (mode != .business) {
         if (mode == .recovery) {
             try exerciseFollow(&session, bot, metadata, fault, deadline);
+        } else if (mode == .transient_gap or mode == .reject_transient) {
+            try exerciseBotGap(&session, mode == .reject_transient, deadline);
         } else if (mode == .final_frame) {
             try exerciseFinalFrame(&session, metadata);
         } else if (mode == .channel or mode == .reject_channel) {
@@ -2650,6 +2721,83 @@ test "rejected difference page breaks the connection before ACK or automatic rec
 
 test "follow routes the first page and stops before ACK or reconnect on middleware failure" {
     try runSession(true, .reject_middleware);
+}
+
+test "follow delivers transient bot queries across a pts gap and recovers texts by difference" {
+    try runSession(true, .transient_gap);
+}
+
+test "follow stops on transient bot query failure across a seq gap without ACK or reconnect" {
+    try runSession(true, .reject_transient);
+}
+
+fn exerciseBotGap(session: *TestSession, reject: bool, deadline: u64) !void {
+    const Capture = struct {
+        reject: bool,
+        queries: usize = 0,
+        next_text: i32 = 12,
+
+        fn button(raw: ?*anyopaque, value: integration.events.Callback) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try std.testing.expectEqual(0, self.queries);
+            try std.testing.expectEqual(501, value.query_id);
+            try std.testing.expectEqualStrings("button", value.data.?);
+            self.queries += 1;
+        }
+
+        fn lookup(raw: ?*anyopaque, value: integration.events.InlineQuery) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try std.testing.expectEqual(1, self.queries);
+            try std.testing.expectEqual(502, value.query_id);
+            try std.testing.expectEqualStrings("lookup", value.query);
+            self.queries += 1;
+            if (self.reject) return error.ConnectionClosed;
+        }
+
+        fn text(raw: ?*anyopaque, value: integration.events.Text) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try std.testing.expectEqual(2, self.queries);
+            try std.testing.expectEqual(self.next_text, value.id);
+            try std.testing.expectEqualStrings("recovered", value.text);
+            self.next_text += 1;
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store: integration.cursor_store.Store = .{ .io = std.testing.io, .dir = tmp.dir };
+    const previous = session.handlers;
+    defer session.handlers = previous;
+    var capture: Capture = .{ .reject = reject };
+    session.handlers = .{
+        .context = &capture,
+        .on_callback = Capture.button,
+        .on_inline_query = Capture.lookup,
+        .on_text = Capture.text,
+    };
+
+    var stats: integration.FollowStats = .{};
+    const result = session.follow(.{ .dir = tmp.dir, .stats = &stats, .max_frames = 1 }, deadline);
+    const saved = (try store.load(.{ .api_id = 123, .account_id = 200, .bot = true })).?;
+    if (reject) {
+        try std.testing.expectError(error.ConnectionClosed, result);
+        try std.testing.expect(session.client.broken);
+        try std.testing.expectEqual(12, capture.next_text);
+        try std.testing.expectEqualDeep(zmt.api.messages.State{
+            .pts = 11,
+            .qts = 0,
+            .date = 1000,
+            .seq = 2,
+            .unread_count = 0,
+        }, saved);
+    } else {
+        try std.testing.expectEqualDeep(try result, saved);
+        try std.testing.expectEqual(13, saved.pts);
+        try std.testing.expectEqual(4, saved.seq);
+        try std.testing.expectEqual(14, capture.next_text);
+    }
+    try std.testing.expectEqual(2, capture.queries);
+    try std.testing.expectEqual(0, stats.reconnect_attempts);
 }
 
 const RoutedTexts = struct {
