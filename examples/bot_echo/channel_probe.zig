@@ -108,6 +108,87 @@ const Obs = struct {
     }
 };
 
+const Store = @import("store.zig").Store;
+const Channel = @import("flow.zig").Channel;
+
+/// Validate explicit process configuration before opening the store or connection.
+const Config = struct {
+    credentials: zmt.auth.bot.Credentials,
+    bot_id: i64,
+    seconds: u64,
+    dc: i32,
+    state_dir: ?[]const u8,
+    allowed_user_id: ?i64,
+    channel: ?Channel,
+
+    fn fromEnvironment(env: *const std.process.Environ.Map) !Config {
+        const credentials = try zmt.auth.bot.Credentials.fromEnvironment(env);
+        const token = credentials.bot_token;
+        const colon = std.mem.indexOfScalar(u8, token, ':') orelse return error.InvalidBotToken;
+        const bot_id = parseDecimal(token[0..colon]) orelse return error.InvalidBotToken;
+        if (bot_id <= 0) return error.InvalidBotToken;
+
+        const seconds = std.fmt.parseInt(u64, env.get("ZMTPROTO_PROBE_SECONDS") orelse "30", 10) catch
+            return error.InvalidDuration;
+        if (seconds == 0 or seconds > 300) return error.InvalidDuration;
+        const dc = std.fmt.parseInt(i32, env.get("ZMTPROTO_DC") orelse "5", 10) catch
+            return error.InvalidDc;
+        if (dc < 1 or dc > 5) return error.InvalidDc;
+
+        const state_dir = env.get("ZMTPROTO_STATE_DIR");
+        if (state_dir) |path| if (path.len == 0) return error.InvalidStateDirectory;
+        const allowed = if (env.get("ZMTPROTO_ALLOWED_USER_ID")) |value|
+            parseDecimal(value) orelse return error.InvalidAllowedUser
+        else
+            null;
+        if (allowed) |id| if (id <= 0 or id == bot_id) return error.InvalidAllowedUser;
+        return .{
+            .credentials = credentials,
+            .bot_id = bot_id,
+            .seconds = seconds,
+            .dc = dc,
+            .state_dir = state_dir,
+            .allowed_user_id = allowed,
+            .channel = if (env.get("ZMTPROTO_PROBE_CHANNEL")) |value|
+                try parseChannel(value)
+            else
+                null,
+        };
+    }
+
+    fn parseDecimal(value: []const u8) ?i64 {
+        if (value.len == 0) return null;
+        const digits = if (value[0] == '-') value[1..] else value;
+        for (digits) |byte| if (!std.ascii.isDigit(byte)) return null;
+        return std.fmt.parseInt(i64, value, 10) catch null;
+    }
+
+    fn parseChannel(value: []const u8) !Channel {
+        const colon = std.mem.indexOfScalar(u8, value, ':') orelse
+            return error.InvalidChannelReference;
+        const id = parseDecimal(value[0..colon]) orelse return error.InvalidChannelReference;
+        const hash = parseDecimal(value[colon + 1 ..]) orelse return error.InvalidChannelReference;
+        if (id <= 0 or hash == 0) return error.InvalidChannelReference;
+        return .{ .id = id, .access_hash = hash };
+    }
+};
+
+/// A supplied directory requires a matching checkpoint. Keep its exclusive lock
+/// until the client using the saved authorization has closed.
+fn openCheckpoint(store: *Store, io: std.Io, config: Config) !?zmt.auth.saved.Authorization {
+    const path = config.state_dir orelse return null;
+    try store.init(io, path, config.credentials);
+    errdefer store.deinit();
+    const allowed = config.allowed_user_id;
+    var snapshot = (store.load(true, allowed) catch |err| switch (err) {
+        error.CheckpointConfigMismatch => try store.load(false, allowed),
+        else => return err,
+    }) orelse return error.MissingCheckpoint;
+    defer snapshot.clear();
+    if (snapshot.flow.bot_id != config.bot_id) return error.CheckpointIdentityMismatch;
+    return snapshot.authorization orelse error.MissingAuthorization;
+}
+
 pub fn main(init: std.process.Init) !void {
     var env = try init.minimal.environ.createMap(std.heap.page_allocator);
     defer {
@@ -122,39 +203,14 @@ pub fn main(init: std.process.Init) !void {
         }
         env.deinit();
     }
-    // Local test configuration is kept in out/bot-test.env (gitignored). Load
-    // it into this process when the caller did not already source it; no value
-    // is copied into source control or into this binary.
-    if (env.get("ZMTPROTO_BOT_TOKEN") == null) {
-        if (std.Io.Dir.cwd().openFile(init.io, "out/bot-test.env", .{})) |file| {
-            defer file.close(init.io);
-            const content = try readConfig(file, init.io);
-            defer {
-                std.crypto.secureZero(u8, content);
-                std.heap.page_allocator.free(content);
-            }
-            var lines = std.mem.splitScalar(u8, content, '\n');
-            while (lines.next()) |raw| {
-                const line = std.mem.trim(u8, raw, " \r\t");
-                if (line.len == 0 or line[0] == '#') continue;
-                const separator = std.mem.indexOfScalar(u8, line, '=') orelse continue;
-                const key = line[0..separator];
-                const value = line[separator + 1 ..];
-                if (std.mem.eql(u8, key, "ZMTPROTO_API_ID") or
-                    std.mem.eql(u8, key, "ZMTPROTO_API_HASH") or
-                    std.mem.eql(u8, key, "ZMTPROTO_BOT_TOKEN") or
-                    std.mem.eql(u8, key, "ZMTPROTO_DC") or
-                    std.mem.eql(u8, key, "ZMTPROTO_ALLOWED_USER_ID"))
-                {
-                    try env.put(key, value);
-                }
-            }
-        } else |_| {}
-    }
-    const credentials = try zmt.auth.bot.Credentials.fromEnvironment(&env);
-    const seconds: u64 = std.fmt.parseInt(u64, env.get("ZMTPROTO_PROBE_SECONDS") orelse "30", 10) catch return error.InvalidDuration;
-    const dc = std.fmt.parseInt(i32, env.get("ZMTPROTO_DC") orelse "5", 10) catch return error.InvalidDc;
-    if (seconds == 0 or seconds > 300) return error.InvalidDuration;
+    const config = try Config.fromEnvironment(&env);
+    const credentials = config.credentials;
+    var store: Store = undefined;
+    var auth_holder = try openCheckpoint(&store, init.io, config);
+    defer if (auth_holder) |*saved| {
+        saved.clear();
+        store.deinit();
+    };
 
     var loop: mox.DefaultLoop = undefined;
     try loop.init(mox.mem.PageAllocator.allocator(), .{ .operations = 8, .resources = 1, .events = 8, .inbox = 0, .file_threads = 0 });
@@ -165,40 +221,12 @@ pub fn main(init: std.process.Init) !void {
         loop.shutdown() catch |err| fatal("loop shutdown", err);
         loop.deinit() catch |err| fatal("loop deinit", err);
     }
-    // Reuse a saved authorization from a bot-echo state directory when present.
-    // Re-importing the bot on every probe run quickly hits Telegram's 420
-    // flood-wait; a saved auth key resumes the same identity without that RPC.
-    const state_dir = env.get("ZMTPROTO_STATE_DIR");
-    const allowed: ?i64 = if (env.get("ZMTPROTO_ALLOWED_USER_ID")) |value| std.fmt.parseInt(i64, value, 10) catch null else null;
-    var auth_holder: ?zmt.auth.saved.Authorization = null;
-    defer if (auth_holder) |*saved| saved.clear();
-    var expected_bot_id: i64 = 0;
-    if (state_dir) |path| {
-        var store: @import("store.zig").Store = undefined;
-        if (store.init(init.io, path, credentials)) |_| {
-            defer store.deinit();
-            var snapshot = store.load(true, allowed) catch store.load(false, null) catch null;
-            if (snapshot == null) {
-                // The saved flow echo flag may differ from this run's environment.
-                snapshot = store.load(false, allowed) catch null;
-            }
-            if (snapshot) |*value| {
-                defer value.clear();
-                if (value.authorization) |auth| {
-                    auth_holder = auth;
-                    expected_bot_id = value.flow.bot_id;
-                }
-            }
-        } else |err| {
-            std.debug.print("Could not open state dir ({s}); authorizing fresh.\n", .{@errorName(err)});
-        }
-    }
     if (auth_holder) |*saved| {
         try client.openSaved(saved);
-        try client.verifyBot(credentials.api_id, expected_bot_id);
+        try client.verifyBot(credentials.api_id, config.bot_id);
         std.debug.print("Restored bot authorization. Subscribing to updates.\n", .{});
     } else {
-        try client.open(dc);
+        try client.open(config.dc);
         _ = client.authorizeBot(credentials) catch |err| {
             if (client.retry_after_seconds != null) {
                 std.debug.print("Authorization rate limited.\n", .{});
@@ -221,13 +249,11 @@ pub fn main(init: std.process.Init) !void {
     var obs: Obs = .{};
     // A saved channel reference lets the probe exercise getChannelDifference
     // without waiting for a live push: format "channel_id:access_hash".
-    if (env.get("ZMTPROTO_PROBE_CHANNEL")) |value| {
-        const separator = std.mem.indexOfScalar(u8, value, ':') orelse return error.InvalidChannelReference;
-        obs.channel_id = std.fmt.parseInt(i64, value[0..separator], 10) catch return error.InvalidChannelReference;
-        obs.access_hash = std.fmt.parseInt(i64, value[separator + 1 ..], 10) catch return error.InvalidChannelReference;
+    if (config.channel) |channel| {
+        obs.remember(channel.id, channel.access_hash);
         std.debug.print("Using configured channel reference.\n", .{});
     }
-    const until = loop.now() + seconds * std.time.ns_per_s;
+    const until = loop.now() + config.seconds * std.time.ns_per_s;
     while (loop.now() < until) {
         if (state != null and diff_request == null) {
             diff_request = try client.request(zmt.api.update_sync.GetDifference{ .state = state.?, .pts_limit = 100 }, loop.now() + timeout);
@@ -486,9 +512,174 @@ fn fatal(comptime phase: []const u8, err: anyerror) noreturn {
     std.process.exit(1);
 }
 
-fn readConfig(file: std.Io.File, io: std.Io) ![]u8 {
-    var reader = file.reader(io, &.{});
-    return reader.interface.allocRemaining(std.heap.page_allocator, .limited(4096));
+test "channel probe requires explicit credentials even with a saved state directory" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("ZMTPROTO_STATE_DIR", "synthetic-state");
+    try std.testing.expectError(error.MissingApiId, Config.fromEnvironment(&env));
+    try env.put("ZMTPROTO_API_ID", "42");
+    try std.testing.expectError(error.MissingApiHash, Config.fromEnvironment(&env));
+    try env.put("ZMTPROTO_API_HASH", "abcdef0123456789abcdef0123456789");
+    try std.testing.expectError(error.MissingBotToken, Config.fromEnvironment(&env));
+}
+
+test "channel probe defaults to DC 5 and bounds the observation window" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("ZMTPROTO_API_ID", "42");
+    try env.put("ZMTPROTO_API_HASH", "abcdef0123456789abcdef0123456789");
+    try env.put("ZMTPROTO_BOT_TOKEN", "42:synthetic");
+    const defaults = try Config.fromEnvironment(&env);
+    try std.testing.expectEqual(5, defaults.dc);
+    try std.testing.expectEqual(30, defaults.seconds);
+    try env.put("ZMTPROTO_DC", "2");
+    try env.put("ZMTPROTO_PROBE_SECONDS", "300");
+    const explicit = try Config.fromEnvironment(&env);
+    try std.testing.expectEqual(2, explicit.dc);
+    try std.testing.expectEqual(300, explicit.seconds);
+    try env.put("ZMTPROTO_DC", "6");
+    try std.testing.expectError(error.InvalidDc, Config.fromEnvironment(&env));
+    try env.put("ZMTPROTO_DC", "1");
+    for ([_][]const u8{ "0", "301", "-1" }) |value| {
+        try env.put("ZMTPROTO_PROBE_SECONDS", value);
+        try std.testing.expectError(error.InvalidDuration, Config.fromEnvironment(&env));
+    }
+}
+
+test "channel probe rejects invalid user IDs and channel references before connecting" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("ZMTPROTO_API_ID", "42");
+    try env.put("ZMTPROTO_API_HASH", "abcdef0123456789abcdef0123456789");
+    try env.put("ZMTPROTO_BOT_TOKEN", "42:synthetic");
+
+    for ([_][]const u8{ "", "abc", "-1", "0", "42", "1_2", "9223372036854775808" }) |value| {
+        try env.put("ZMTPROTO_ALLOWED_USER_ID", value);
+        try std.testing.expectError(error.InvalidAllowedUser, Config.fromEnvironment(&env));
+    }
+    try env.put("ZMTPROTO_ALLOWED_USER_ID", "100");
+    for ([_][]const u8{
+        "",
+        "1",
+        "x:1",
+        "1:",
+        ":1",
+        "1:2:3",
+        "-1:2",
+        "0:2",
+        "1:0",
+        "1:1_2",
+        "1:9223372036854775808",
+    }) |value| {
+        try env.put("ZMTPROTO_PROBE_CHANNEL", value);
+        try std.testing.expectError(error.InvalidChannelReference, Config.fromEnvironment(&env));
+    }
+    try env.put("ZMTPROTO_PROBE_CHANNEL", "9:-12");
+    const config = try Config.fromEnvironment(&env);
+    try std.testing.expectEqual(100, config.allowed_user_id.?);
+    try std.testing.expectEqual(9, config.channel.?.id);
+    try std.testing.expectEqual(-12, config.channel.?.access_hash);
+    try env.put("ZMTPROTO_STATE_DIR", "");
+    try std.testing.expectError(error.InvalidStateDirectory, Config.fromEnvironment(&env));
+}
+
+fn checkpointConfig(path: ?[]const u8) Config {
+    return .{
+        .credentials = .{
+            .api_id = 42,
+            .api_hash = "abcdef0123456789abcdef0123456789",
+            .bot_token = "42:synthetic",
+        },
+        .bot_id = 42,
+        .seconds = 30,
+        .dc = 5,
+        .state_dir = path,
+        .allowed_user_id = 100,
+        .channel = null,
+    };
+}
+
+test "channel probe permits fresh login only when the state directory is absent" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = buffer[0..try tmp.dir.realPathFile(io, ".", &buffer)];
+    const config = checkpointConfig(path);
+    var store: Store = undefined;
+    try std.testing.expect(try openCheckpoint(&store, io, checkpointConfig(null)) == null);
+    try std.testing.expectError(error.MissingCheckpoint, openCheckpoint(&store, io, config));
+
+    {
+        try store.init(io, path, config.credentials);
+        defer store.deinit();
+        var snapshot: @import("recovery.zig").Snapshot = .{
+            .flow = try @import("flow.zig").Flow.init(true, 100, 42),
+        };
+        defer snapshot.clear();
+        try store.save(&snapshot);
+    }
+    try std.testing.expectError(error.MissingAuthorization, openCheckpoint(&store, io, config));
+    var wrong_key = config;
+    wrong_key.credentials.api_hash = "00000000000000000000000000000000";
+    try std.testing.expectError(
+        error.CheckpointAuthenticationFailed,
+        openCheckpoint(&store, io, wrong_key),
+    );
+    try tmp.dir.writeFile(io, .{ .sub_path = "checkpoint.bin", .data = "truncated" });
+    try std.testing.expectError(error.InvalidCheckpoint, openCheckpoint(&store, io, config));
+}
+
+test "channel probe holds the lock and preserves identity and user bindings across modes" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = buffer[0..try tmp.dir.realPathFile(io, ".", &buffer)];
+    const bytes: [256]u8 = @splat(9);
+    var store: Store = undefined;
+    var other: Store = undefined;
+    for ([_]bool{ true, false, false }, [_]?i64{ 100, 100, null }) |echo, allowed| {
+        var config = checkpointConfig(path);
+        config.allowed_user_id = allowed;
+        {
+            try store.init(io, path, config.credentials);
+            defer store.deinit();
+            var snapshot: @import("recovery.zig").Snapshot = .{
+                .flow = try @import("flow.zig").Flow.init(echo, allowed, config.bot_id),
+                .authorization = .{
+                    .key = .{
+                        .bytes = bytes,
+                        .id = zmt.crypto.kdf.authKeyId(&bytes),
+                        .server_salt = 17,
+                        .dc = 2,
+                        .server_time = 1000,
+                    },
+                    .clock_offset_ns = 0,
+                },
+            };
+            defer snapshot.clear();
+            try store.save(&snapshot);
+        }
+        var wrong = config;
+        wrong.allowed_user_id = 101;
+        try std.testing.expectError(
+            error.CheckpointConfigMismatch,
+            openCheckpoint(&store, io, wrong),
+        );
+        wrong = config;
+        wrong.bot_id = 99;
+        try std.testing.expectError(
+            error.CheckpointIdentityMismatch,
+            openCheckpoint(&store, io, wrong),
+        );
+
+        var saved = (try openCheckpoint(&store, io, config)) orelse return error.MissingAuthorization;
+        defer store.deinit();
+        defer saved.clear();
+        try std.testing.expectEqualSlices(u8, &bytes, &saved.key.bytes);
+        try std.testing.expectError(error.StateInUse, openCheckpoint(&other, io, config));
+    }
 }
 
 test "channel probe keeps references and cursor values out of the summary" {

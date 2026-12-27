@@ -362,7 +362,10 @@ const Runtime = struct {
                             peer_request = null;
                         } else if (self.current.flow.pending != null and result.request_message_id == self.current.flow.pending.?) {
                             self.candidate.* = self.current.*;
-                            const confirmed_id = self.candidate.flow.complete(result.request_message_id, outcome) catch |err| {
+                            _ = self.candidate.flow.complete(
+                                result.request_message_id,
+                                outcome,
+                            ) catch |err| {
                                 if (outcome == .rpc_error) client.last_rpc_error = outcome.rpc_error.code;
                                 try self.commit();
                                 return err;
@@ -381,7 +384,9 @@ const Runtime = struct {
                                 pages = 0;
                             }
                             try self.commit();
-                            std.debug.print("Reply confirmed: message {d}, total {d}.\n", .{ confirmed_id, self.current.flow.confirmed });
+                            std.debug.print("Reply confirmed. Total confirmed {d}.\n", .{
+                                self.current.flow.confirmed,
+                            });
                         } else return error.UnexpectedReply;
                     },
                     .ping => |ping_id| {
