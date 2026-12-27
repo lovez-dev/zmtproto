@@ -15,6 +15,7 @@ pub const Stats = struct {
     heartbeats: u32 = 0,
     salt_requests: u32 = 0,
     salt_schedules: u32 = 0,
+    salt_rotations: u32 = 0,
     reconnect_attempts: u8 = 0,
     salt_corrections: u32 = 0,
     salt_mismatches: u32 = 0,
@@ -254,8 +255,10 @@ const Tracker = struct {
     fn connected(self: *Tracker, session: anytype, options: Options, until: u64) !sync.State {
         const client = &session.client;
         const schedules = client.salt_schedules;
+        const rotations = client.rpc.?.session.salt_rotations;
         defer if (options.stats) |stats| {
             stats.salt_schedules +|= client.salt_schedules -| schedules;
+            stats.salt_rotations +|= client.rpc.?.session.salt_rotations -| rotations;
         };
         const previous = client.on_notification;
         const context = client.notification_context;
@@ -536,6 +539,7 @@ test "the final frame gets a bounded ACK grace without extending receive or reco
 
         const Receiver = struct {
             clock: u64 = 1,
+            rpc: ?struct { session: struct { salt_rotations: u32 = 0 } = .{} } = .{},
             salt_schedules: u32 = 0,
             follow_heartbeat_at: ?u64 = null,
             ping: ?u64 = null,
@@ -585,6 +589,7 @@ test "short follow windows share the service timer across calls" {
 
         const Receiver = struct {
             clock: u64 = 0,
+            rpc: ?struct { session: struct { salt_rotations: u32 = 0 } = .{} } = .{},
             salt_schedules: u32 = 0,
             follow_heartbeat_at: ?u64 = null,
             ping: ?u64 = null,
@@ -598,6 +603,7 @@ test "short follow windows share the service timer across calls" {
 
             fn heartbeatUntil(self: *@This(), _: u64) !void {
                 try std.testing.expectEqual(30 * std.time.ns_per_s, self.clock);
+                self.rpc.?.session.salt_rotations += 1;
             }
 
             fn callSync(_: *@This(), query: anytype, _: anytype, _: u64) !bool {
@@ -622,6 +628,7 @@ test "short follow windows share the service timer across calls" {
         _ = try tracker.connected(&mock, options, seconds * std.time.ns_per_s);
     }
     try std.testing.expectEqual(1, stats.salt_requests);
+    try std.testing.expectEqual(1, stats.salt_rotations);
     try std.testing.expectEqual(1, stats.heartbeats);
 }
 

@@ -61,13 +61,13 @@ const Schedule = struct {
     }
 
     // During overlap accept either advertised salt and send with the newest.
-    fn select(self: *const Schedule, seconds: u32, match: ?u64) ?u64 {
+    fn select(self: *const Schedule, seconds: u32, match: ?u64) ?service.FutureSalt {
         var i = self.len;
         while (i > 0) {
             i -= 1;
             const entry = self.entries[i];
             if (entry.valid_since <= seconds and seconds < entry.valid_until and
-                (match == null or match.? == entry.salt)) return entry.salt;
+                (match == null or match.? == entry.salt)) return entry;
         }
         return null;
     }
@@ -93,6 +93,10 @@ pub fn State(comptime replay_capacity: usize, comptime sent_capacity: usize, com
         session_id: u64,
         salt: u64,
         schedule: Schedule = .{},
+        /// Changes to later advertised windows. Initial schedules and server
+        /// corrections establish a baseline without counting as rotations.
+        salt_rotations: u32 = 0,
+        latest_window_start: ?u32 = null,
         salt_request: ?Sent = null,
         offset_ns: i64,
         generator: ids.Generator = .{},
@@ -130,8 +134,9 @@ pub fn State(comptime replay_capacity: usize, comptime sent_capacity: usize, com
             if ((id.value >> 32) > @as(u64, server_now.unix_seconds) + 30) return error.ClockResetRequired;
             const seq = try sequence.next(content);
             if (self.schedule.len != 0) {
-                self.salt = self.schedule.select(@intCast(id.value >> 32), null) orelse
+                const active = self.schedule.select(@intCast(id.value >> 32), null) orelse
                     return error.SaltScheduleExpired;
+                self.selectSalt(active);
             }
             self.generator = generator;
             self.sequence = sequence;
@@ -140,6 +145,18 @@ pub fn State(comptime replay_capacity: usize, comptime sent_capacity: usize, com
             self.sent_len = @min(self.sent_len + 1, sent_capacity);
             return .{ .server_salt = self.salt, .session_id = self.session_id, .message_id = id, .sequence_no = seq };
         }
+
+        fn selectSalt(self: *Self, active: service.FutureSalt) void {
+            // Incoming wall time can move behind the last allocated message ID.
+            // Never count an already observed window a second time.
+            if (self.latest_window_start) |latest| {
+                if (active.valid_since > latest and self.salt != active.salt)
+                    self.salt_rotations +|= 1;
+            }
+            self.latest_window_start = @max(self.latest_window_start orelse 0, active.valid_since);
+            self.salt = active.salt;
+        }
+
         /// Reserve exactly one get_future_salts request. Send salt_request_count
         /// as its argument and abandon this session if transmission fails.
         pub fn allocateSaltRequest(self: *Self, now: Time) Error!encrypted.Header {
@@ -343,12 +360,18 @@ pub fn State(comptime replay_capacity: usize, comptime sent_capacity: usize, com
             if (replacement_salt) |replacement| {
                 // The server can correct an earlier send alongside a valid
                 // schedule. A query cannot both succeed and be rejected.
-                if (refreshed and (rejected or next.schedule.select(seconds, replacement) == null))
-                    return error.InvalidRepair;
                 next.salt = replacement;
-                if (!refreshed) next.schedule = .{};
+                if (refreshed) {
+                    if (rejected) return error.InvalidRepair;
+                    const window = next.schedule.select(seconds, replacement) orelse
+                        return error.InvalidRepair;
+                    next.latest_window_start = window.valid_since;
+                } else {
+                    next.schedule = .{};
+                    next.latest_window_start = null;
+                }
             } else if (next.schedule.select(server_now.unix_seconds, null)) |active| {
-                next.salt = active;
+                next.selectSalt(active);
             }
             if (message == .msg_container) {
                 for (events[0..count]) |event| next.insertReplay(event.message_id);

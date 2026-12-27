@@ -51,11 +51,17 @@ test "future salts rotate by server time and delayed packets never roll back the
     );
     @memset(&wire, 0);
     try std.testing.expectEqual(7, (try state.allocateSend(atSecond(1049), false)).server_salt);
+    try std.testing.expectEqual(0, state.salt_rotations);
     try std.testing.expectEqual(8, (try state.allocateSend(atSecond(1050), true)).server_salt);
+    try std.testing.expectEqual(1, state.salt_rotations);
 
     var ping: [12]u8 = undefined;
     const bytes = pingBytes(&ping, 5);
-    const early = view((@as(u64, 1049) << 32) | 1, 0, 8, bytes);
+    const rollback = view((@as(u64, 1049) << 32) | 1, 0, 7, bytes);
+    _ = try state.receiveAuthenticated(rollback, atSecond(1049), &events);
+    try std.testing.expectEqual(8, (try state.allocateSend(atSecond(1049), false)).server_salt);
+    try std.testing.expectEqual(1, state.salt_rotations);
+    const early = view((@as(u64, 1049) << 32) | 5, 0, 8, bytes);
     try std.testing.expectError(
         error.InvalidSalt,
         state.receiveAuthenticated(early, atSecond(1100), &events),
@@ -77,6 +83,26 @@ test "future salts rotate by server time and delayed packets never roll back the
     );
     try std.testing.expectEqual(last.message_id.value, state.generator.last.?.value);
     try std.testing.expectEqual(1, state.sequence.content_count);
+    try std.testing.expectEqual(1, state.salt_rotations);
+}
+
+test "a scheduled change first observed on receive counts once across later sends" {
+    var state = try S.init(9, 6, 1000, t0);
+    const request = try state.allocateSaltRequest(t0);
+    var wire: [52]u8 = undefined;
+    var events: [1]client.Event = undefined;
+    const reply = try scheduleReply(request.message_id.value, &wire);
+    const initial = view((@as(u64, 1000) << 32) | 1, 0, 6, reply);
+    _ = try state.receiveAuthenticated(initial, t0, &events);
+    try std.testing.expectEqual(7, state.salt);
+    try std.testing.expectEqual(0, state.salt_rotations);
+
+    var ping: [12]u8 = undefined;
+    const next = view((@as(u64, 1051) << 32) | 1, 0, 8, pingBytes(&ping, 5));
+    _ = try state.receiveAuthenticated(next, atSecond(1051), &events);
+    try std.testing.expectEqual(1, state.salt_rotations);
+    try std.testing.expectEqual(8, (try state.allocateSend(atSecond(1052), false)).server_salt);
+    try std.testing.expectEqual(1, state.salt_rotations);
 }
 
 test "future salts reject malformed schedules without consuming the pending request" {
