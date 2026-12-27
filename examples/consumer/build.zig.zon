@@ -1,0 +1,10 @@
+.{
+    .name = .zmtproto_consumer,
+    .version = "0.0.0",
+    .fingerprint = 0x9fd801102488951a,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .zmtproto = .{ .path = "../.." },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "consumer.zig" },
+}

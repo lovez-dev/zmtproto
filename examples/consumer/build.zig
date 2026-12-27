@@ -1,0 +1,23 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const sdk = b.dependency("zmtproto", .{
+        .target = target,
+        .optimize = optimize,
+        .@"with-mox" = true,
+    });
+
+    const module = b.createModule(.{
+        .root_source_file = b.path("consumer.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    module.addImport("zmtproto", sdk.module("zmtproto"));
+    module.addImport("zmtproto_mox", sdk.module("zmtproto_mox"));
+
+    const tests = b.addTest(.{ .root_module = module });
+    const run = b.addRunArtifact(tests);
+    b.step("test", "Run the offline consumer example").dependOn(&run.step);
+}

@@ -2,7 +2,9 @@
 
 ## Overview
 
-An allocation-free library foundation for Telegram MTProto 2.0. It provides bounded TL primitives, authentication-key exchange TL types, Abridged and Intermediate framing, session and message-ID state, unencrypted envelopes, and an optional completion-driven TCP adapter for `mox_io`.
+A native Zig SDK for Telegram bots and user accounts. Use `zmtproto_mox` for login,
+messages, media transfers and update recovery. Use the allocation-free `zmtproto`
+core separately for TL codecs, MTProto 2.0 and transport framing.
 
 The crypto module includes SHA-1/SHA-256, AES-256-IGE, RSA_PAD and public-key fingerprints, `pq` factorization bounded to unsigned 64-bit inputs, checked DH using Telegram's published prime, and handshake/MTProto 2.0 key derivation. Fixed vectors cover the cryptographic operations independently of the socket backend.
 
@@ -11,6 +13,47 @@ The client handshake negotiates a permanent authorization key, and the message c
 ## Installation
 
 Use Zig 0.17.1. The default core tests need no external dependency or network. Enabling `-Dwith-mox=true` uses the vendored `mox_io` package under `vendor/mox`, including its Zig 0.17.1 compatibility changes and original MIT license.
+
+Run the [standalone consumer](examples/consumer/consumer.zig) from the repository root.
+It formats a message, creates and destroys an idle runtime and routes a synthetic
+Bot command. It needs no Telegram credentials or network access.
+
+```sh
+zig build --build-file examples/consumer/build.zig test -Doptimize=safe
+```
+
+To use the SDK in an existing Zig project, choose a reviewed commit, replace
+`<commit>` with its full hash and save the dependency from your project root.
+
+```sh
+zig fetch --save=zmtproto 'https://github.com/lovez-dev/zmtproto/archive/<commit>.tar.gz'
+```
+
+Commit the resulting `build.zig.zon` with its package hash. Follow the
+[consumer build file](examples/consumer/build.zig) to import both modules with
+`.@"with-mox" = true`. For a core-only application omit that option and import
+only `zmtproto`.
+
+### Start a client
+
+Given a Zig allocator and `std.Io`, create one runtime per account. Creation
+allocates the session at a stable address and initializes a dedicated event loop.
+The first connection is explicit.
+
+```zig
+const sdk = @import("zmtproto_mox");
+const runtime = try sdk.Runtime.create(allocator, io, .{});
+defer runtime.destroy() catch @panic("runtime cleanup failed");
+const session = &runtime.session;
+try session.connectBot(dc, credentials, session.now() + 30 * std.time.ns_per_s);
+```
+
+Keep the runtime on its creating thread. Keep its allocator, I/O, callback
+contexts and any stop flag alive until destruction succeeds. `session.close()`
+disconnects while keeping the runtime reusable. `runtime.destroy()` closes it
+and releases storage. Neither logs the account out. On a cleanup error keep the
+runtime alive and retry destruction on its owner thread after callbacks return.
+See [user follow](examples/user_follow.zig) for restoring a user account.
 
 ## Usage
 
@@ -165,6 +208,26 @@ Use `auth.handshake.Handshake.start(io, dc)` to create the first TL request. Pas
 
 ### Transports
 
+#### Routing events
+
+Use `sdk.dispatch.Dispatcher.init(&routes)` and pass `.handlers = dispatcher.handlers()`
+to `Runtime.create` for ordered delivery. The [consumer example](examples/consumer/consumer.zig)
+routes incoming private `/start` commands. Routes can subscribe to any of the ten
+callbacks. Set only the filters an event can supply. A missing field fails the match.
+
+- Filters combine peer, sender, direction, edit status and command. A bare command
+  such as `start` matches the first token `/start`. Set `bot_username` to accept
+  `/start@ExampleBot` as well. Only the username comparison ignores ASCII case.
+- Each matching route runs up to 16 middleware functions in order. Return `.next`
+  to continue, `.skip` for the next route or `.stop` to finish the current event.
+  A route with `.stop = true` stops after its handler succeeds.
+- A middleware or handler error stops delivery. During `follow`, the failed page
+  stays unacknowledged and its cursor stays uncommitted. Make side effects
+  idempotent because earlier handlers may run again after recovery.
+- Keep the dispatcher at a stable address and its route definitions immutable.
+  Copy borrowed data needed beyond a callback. Issue RPCs after the callback
+  returns. Nested dispatch fails with `ReentrantDispatch`.
+
 #### Account session and text events
 
 Use `zmtproto_mox.Session` for a serialized Bot or existing-user connection. It owns a `Client` and its login state, not the dedicated Mox loop or business cursors. Allocate the session in final storage; do not copy it or issue raw operations on its driver. For smaller frame limits use `SessionWithClient(ClientWithLimits(Loop, frame_bytes, expansion_bytes))`.
@@ -242,7 +305,13 @@ try recordProgress(current);
 - At the first 30-second heartbeat, the client requests up to three server salt windows with [`get_future_salts`](https://core.telegram.org/mtproto/service_messages#request-for-several-future-salts). Short calls on the same connection share this timer. A refresh is due within five minutes of the last expiry, with at least one minute between requests on that connection. Only one request can be outstanding. Its 15-second timeout also applies during difference recovery.
 - The client keeps the verified schedule in memory for this session. It sends with the newest salt valid at the message timestamp and accepts either advertised salt during an overlap. A delayed packet cannot roll back the outgoing salt. A fresh session starts from the last verified salt and obtains its own schedule.
 - An unexpected salt causes the whole packet to be discarded before delivery, ACK or cursor advancement. A correlated `bad_server_salt` for a service send or current sync read supplies a verified replacement. When the reconnect budget runs out, `follow` returns `InvalidSalt` for a mismatch, `ServerSaltChanged` for this correction or `SaltScheduleExpired` when no scheduled salt covers a send.
-- To inspect a run, pass a pointer to a caller-owned `zmtproto_mox.FollowStats` in `.stats`. The loop resets it on entry. After return, inspect heartbeats sent, reconnect attempts, salt requests, schedules received, corrections that interrupted polling or sync, mismatch count and the last mismatched outer frame type. The counters exclude the initial login and identity checks retried on the same connection.
+- Pass a caller-owned `zmtproto_mox.FollowStats` in `.stats`. The loop resets it on
+  entry. Inspect it after return for heartbeats, reconnect attempts, salt requests,
+  schedules received, rotations, corrections, mismatches and the last mismatched
+  frame type. `salt_rotations` counts changes to a later advertised window within
+  a connection. Initial schedules, explicit corrections and revisiting a window
+  after a clock rollback do not count. Initial login and identity checks retried
+  on the same connection are outside these counters.
 - On user restore, an authenticated salt correction for the current identity check permits at most two retries of that read within the original deadline. Other server rejections and ambiguous sends are not retried. The listener stops receiving at its deadline but allows up to one extra second for the final ACK.
 - `on_updates` sees original live envelopes. `on_difference` sees each borrowed global recovery page before its typed callbacks. Effects must be idempotent because a crash between callback delivery and cursor replacement can redeliver work. Business RPCs outside `follow` are outside its cursor.
 - The loop checks account pts and qts independently of the container sequence. A gap defers the batch to recovery. Typed callbacks skip stale ordered events, while the raw callback can receive a mixed container with duplicates.
@@ -906,6 +975,30 @@ Connection closure, heartbeat/RPC timeouts and transient I/O failures cause canc
 
 ## Limits and errors
 
+### RPC diagnostics
+
+After a failed call, copy `session.lastRpcFailure()` before starting another
+operation or closing the session. It returns an optional `sdk.RpcFailure` with
+the numeric code, category, validated retry delay and migration scope. The value
+owns no server text and can outlive the session. Local validation errors and
+transport failures normally have no RPC rejection. Identity and authorization
+snapshot reads preserve the diagnostic.
+
+```zig
+const result = session.getMe(output, until) catch |err| {
+    if (session.lastRpcFailure()) |failure| {
+        std.log.warn("RPC {d} ({s})", .{ failure.code, @tagName(failure.kind) });
+    }
+    return err;
+};
+```
+
+The categories are `migration`, `rate_limit`, `authorization`, `permission`,
+`invalid_request`, `not_found`, `server` and `unknown`. A rate limit can have
+no usable delay. Only decimal flood waits from 1 to 86,400 seconds populate
+`retry_after_seconds`. Preserve the original Zig error and treat ambiguous
+mutations as requiring reconciliation. A category alone never permits replay.
+
 The default optional client permits 1 MiB plus 16 KiB frames and the same bounded decompression storage, enough for a full 1 MiB file response including TL overhead. Smaller `ClientWithLimits` instances remain available. The Bot has eight reply slots, a 4096-byte text bound and a 128-entry recent `(peer, message-ID)` window. Its action queue has eight entries and a 512-byte inline-query bound. Input data is copied before receive storage is reused; overflow fails explicitly.
 
 Each logical reply receives one nonzero random ID. The queue retains it through send completion and confirmation. Before submitting the send, an intent is durably saved; only a correlated short-sent result or matching random-ID mapping confirms delivery. If the process dies after intent publication, even before actual submission, restart conservatively restores an unknown outcome. A matching mapping found in later updates/differences can resolve it; such a mapping is not guaranteed to be returned. RPC rejection is stored separately. A network error, deadline or ambiguous response never triggers an automatic resend.
@@ -1102,7 +1195,13 @@ The real CLI separately checks `StateInUse` while the fixture holds the lock and
 
 ### Continuous integration
 
-The [Offline checks workflow](.github/workflows/offline.yml) runs core tests and generated-code checks on native Linux, Windows, and macOS runners in debug and safe with Zig 0.17.1. It also checks owned Zig source formatting. The separate safe Mox matrix runs the native loopback tests, the socket-free probes, the example builds and the offline process lifecycle checks with `-Dwith-mox=true -Doptimize=safe`. Run the formatting check locally with:
+The [Offline checks workflow](.github/workflows/offline.yml) runs core tests and
+generated-code checks with Zig 0.17.1 in Debug and Safe on Linux, Windows and
+macOS (Apple silicon and Intel). The Linux Mox job also installs a Git archive
+of the current commit into an isolated Zig package directory. It builds and runs
+the standalone consumer outside the checkout with dependency downloads disabled.
+
+Check source formatting locally with the same command used in CI.
 
 ```sh
 zig fmt --check build.zig build.zig.zon src tests tools examples

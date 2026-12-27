@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022, macos-15]
+        os: [ubuntu-24.04, windows-2022, macos-15, macos-15-intel]
         optimize: [debug, safe]
     steps:
       - name: Check out source
@@ -65,7 +65,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022, macos-15]
+        os: [ubuntu-24.04, windows-2022, macos-15, macos-15-intel]
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -78,6 +78,26 @@ jobs:
           use-cache: false
       - name: Show compiler version
         run: zig version
+      - name: Test the archived SDK as an offline dependency
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          work=$(mktemp -d "$RUNNER_TEMP/consumer_XXXXXXXX")
+          git archive --format=tar.gz --prefix=zmtproto/ -o "$work/zmtproto.tar.gz" HEAD
+          cd "$work"
+
+          # Generate a manifest with the archive hash instead of the local path.
+          tar -xzf zmtproto.tar.gz --strip-components=3 \
+            zmtproto/examples/consumer/{build.zig,consumer.zig}
+          zig fetch --pkg-dir packages --save=zmtproto ./zmtproto.tar.gz
+          for sdk in packages/zmtproto-*; do
+            test -f "$sdk/LICENSE"
+            test -f "$sdk/vendor/mox/LICENSE"
+            test -f "$sdk/schema/api.tl"
+            test ! -e "$sdk/.github"
+          done
+          zig build test --system packages -Doptimize=safe -j1 --summary all
       - name: Run vendored native backend lifecycle tests
         timeout-minutes: 5
         working-directory: vendor/mox
