@@ -16,6 +16,7 @@ pub fn build(b: *std.Build) void {
     });
     module.addImport("zmtproto", sdk.module("zmtproto"));
     module.addImport("zmtproto_mox", sdk.module("zmtproto_mox"));
+    module.addAnonymousImport("session_index", .{ .root_source_file = sdk.path("API.md") });
 
     const tests = b.addTest(.{ .root_module = module });
     const run = b.addRunArtifact(tests);

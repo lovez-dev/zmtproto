@@ -24,6 +24,7 @@
         "vendor/mox/README.md",
         "vendor/mox/LICENSE",
         "README.md",
+        "API.md",
         "LICENSE",
     },
 }

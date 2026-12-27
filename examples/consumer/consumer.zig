@@ -4,6 +4,32 @@ const zmt = @import("zmtproto");
 const sdk = @import("zmtproto_mox");
 const testing = std.testing;
 
+test "the installed API index lists each public Session method exactly once" {
+    const index = @embedFile("session_index");
+    const methods = comptime std.meta.declarations(sdk.Session);
+    var seen: [methods.len]bool = @splat(false);
+    var lines = std.mem.tokenizeAny(u8, index, "\r\n");
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "| `")) continue;
+        const column = std.mem.sliceTo(line[2..], '|');
+        var names = std.mem.tokenizeAny(u8, column, "`, ");
+        while (names.next()) |name| {
+            for (methods, 0..) |method, i| {
+                if (!std.mem.eql(u8, method, name)) continue;
+                if (seen[i]) return error.DuplicateSessionEntry;
+                seen[i] = true;
+                break;
+            } else return error.UnknownSessionEntry;
+        }
+    }
+    inline for (methods, 0..) |method, i| {
+        if (@typeInfo(@TypeOf(@field(sdk.Session, method))) == .@"fn" and !seen[i]) {
+            std.debug.print("Missing Session entry for {s}\n", .{method});
+            return error.MissingSessionEntry;
+        }
+    }
+}
+
 test "render Markdown as Telegram message entities" {
     const source = "Café **ready**";
     var buffer: [source.len]u8 = undefined;

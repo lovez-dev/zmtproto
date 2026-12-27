@@ -90,7 +90,9 @@ Load the local ignored `out/bot-test.env` in your own shell and pass `--state-di
 
 ## API
 
-Use Zig 0.17.1. Runtime codecs use caller-provided storage; the socket backend is optional.
+The [Session API index](API.md) groups client methods by task and lists which
+account types can use them. Runtime codecs use caller-provided storage. The socket
+backend is optional.
 
 ### API codecs
 
