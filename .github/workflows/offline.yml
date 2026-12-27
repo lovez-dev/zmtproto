@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022, macos-15, macos-15-intel]
+        os: [ubuntu-24.04, windows-2022]
         optimize: [debug, safe]
     steps:
       - name: Check out source
@@ -61,7 +61,7 @@ jobs:
   mox:
     name: Mox (${{ matrix.os }}, safe)
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 95
     strategy:
       fail-fast: false
       matrix:
@@ -78,6 +78,19 @@ jobs:
           use-cache: false
       - name: Show compiler version
         run: zig version
+      # Reuse one native runner per Mac architecture for core and Mox.
+      - name: Run macOS core and code generation tests in Debug
+        if: runner.os == 'macOS'
+        timeout-minutes: 25
+        run: zig build test check-generated test-codegen -Doptimize=debug
+      - name: Run macOS core and code generation tests in Safe
+        if: runner.os == 'macOS'
+        timeout-minutes: 25
+        run: zig build test check-generated test-codegen -Doptimize=safe
+      - name: Test the documented local consumer
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: zig build --build-file examples/consumer/build.zig test -Doptimize=safe
       - name: Test the archived SDK as an offline dependency
         if: runner.os == 'Linux'
         timeout-minutes: 5

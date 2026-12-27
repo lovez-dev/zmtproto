@@ -305,8 +305,8 @@ try recordProgress(current);
 - At the first 30-second heartbeat, the client requests up to three server salt windows with [`get_future_salts`](https://core.telegram.org/mtproto/service_messages#request-for-several-future-salts). Short calls on the same connection share this timer. A refresh is due within five minutes of the last expiry, with at least one minute between requests on that connection. Only one request can be outstanding. Its 15-second timeout also applies during difference recovery.
 - The client keeps the verified schedule in memory for this session. It sends with the newest salt valid at the message timestamp and accepts either advertised salt during an overlap. A delayed packet cannot roll back the outgoing salt. A fresh session starts from the last verified salt and obtains its own schedule.
 - An unexpected salt causes the whole packet to be discarded before delivery, ACK or cursor advancement. A correlated `bad_server_salt` for a service send or current sync read supplies a verified replacement. When the reconnect budget runs out, `follow` returns `InvalidSalt` for a mismatch, `ServerSaltChanged` for this correction or `SaltScheduleExpired` when no scheduled salt covers a send.
-- Pass a caller-owned `zmtproto_mox.FollowStats` in `.stats`. The loop resets it on
-  entry. Inspect it after return for heartbeats, reconnect attempts, salt requests,
+- Pass a caller-owned `zmtproto_mox.FollowStats` in `.stats`. Each call resets it
+  before connection and option checks. Inspect it after return for heartbeats, reconnect attempts, salt requests,
   schedules received, rotations, corrections, mismatches and the last mismatched
   frame type. `salt_rotations` counts changes to a later advertised window within
   a connection. Initial schedules, explicit corrections and revisiting a window
@@ -314,7 +314,13 @@ try recordProgress(current);
   on the same connection are outside these counters.
 - On user restore, an authenticated salt correction for the current identity check permits at most two retries of that read within the original deadline. Other server rejections and ambiguous sends are not retried. The listener stops receiving at its deadline but allows up to one extra second for the final ACK.
 - `on_updates` sees original live envelopes. `on_difference` sees each borrowed global recovery page before its typed callbacks. Effects must be idempotent because a crash between callback delivery and cursor replacement can redeliver work. Business RPCs outside `follow` are outside its cursor.
-- The loop checks account pts and qts independently of the container sequence. A gap defers the batch to recovery. Typed callbacks skip stale ordered events, while the raw callback can receive a mixed container with duplicates.
+- The loop checks account pts and qts independently of the container sequence.
+  A gap defers ordered events to recovery and suppresses the raw envelope callback.
+  Bot button callbacks and inline queries in a fresh or unsequenced batch still
+  run in wire order before ACK because a difference cannot recover them. Use the
+  query ID for deduplication if a batch is delivered again. In normal delivery
+  typed callbacks skip stale ordered events and the raw callback can receive a
+  mixed container with duplicates.
 - An incomplete, regressing, stalled or oversized difference stops recovery rather than resetting to a fresh baseline. The default page budget is 64 per catch-up. Completed pages stay committed. Reconcile `DifferenceTooLong` explicitly; never delete the cursor as an automatic retry.
 
 To follow up to 32 known channels or supergroups, add `.channels = &.{.{ .peer = channel_peer, .initial_pts = dialog_pts }}` to the options above. Each channel requires its own valid access hash and a trusted positive initial pts, not the account pts. The first call pins that baseline in `channel-{id}-cursor.bin`. Later calls always resume from disk. Access hashes are supplied each time, never stored in these files. Keep the watch list unchanged for the call.
@@ -1123,13 +1129,24 @@ The target must be a real Telegram user who has already contacted the bot; an un
 
 ### Live channel difference probe (opt-in)
 
-The channel probe restores a saved bot authorization from `ZMTPROTO_STATE_DIR` (it never re-imports the bot token, so repeated runs do not trigger a flood wait), subscribes to updates, and reports channel IDs, access hashes and pts it observes. `ZMTPROTO_PROBE_CHANNEL="channel_id:access_hash"` seeds a channel reference so `updates.getChannelDifference` runs without waiting for a live push. It requests the difference in three rounds: full history from pts 1, an up-to-date check from the cursor, then a deliberately stale cursor that exercises gap recovery. The probe never mutates channel state and exits after `ZMTPROTO_PROBE_SECONDS` (default 30, maximum 300).
+The channel probe subscribes to Bot updates and reports aggregate counts.
+It tries to restore a matching authorization from `ZMTPROTO_STATE_DIR` when supplied.
+If no usable snapshot is loaded, the probe authorizes the Bot with its token.
+Repeated authorizations can trigger a flood wait.
+
+Set `ZMTPROTO_PROBE_CHANNEL` privately to `<channel_id>:<access_hash>` to start
+without waiting for a live push. The probe requests a difference starting at
+pts 1, checks the resulting cursor and simulates a gap with an older cursor.
+It leaves channel state unchanged and observes updates for `ZMTPROTO_PROBE_SECONDS`
+(default 30, maximum 300).
 
 ```sh
 zig build run-channel-probe -Dwith-mox=true -Dwith-auth-probe=true -Doptimize=safe
 ```
 
-Decode failures print the raw constructor, a byte offset inside the response body and a hex dump of that body, so an unsupported nested constructor can be matched against the pinned schema instead of guessed at. Unsupported constructors still fail closed: the probe reports the boundary rather than skipping bytes.
+Decode diagnostics include error names and offsets where available. The probe
+omits message bodies, channel names, identifiers, access hashes and RPC error
+text. A malformed difference does not advance its cursor.
 
 ## Testing
 
@@ -1195,9 +1212,10 @@ The real CLI separately checks `StateInUse` while the fixture holds the lock and
 
 ### Continuous integration
 
-The [Offline checks workflow](.github/workflows/offline.yml) runs core tests and
+The [Offline checks workflow](https://github.com/lovez-dev/zmtproto/actions/workflows/offline.yml) runs core tests and
 generated-code checks with Zig 0.17.1 in Debug and Safe on Linux, Windows and
-macOS (Apple silicon and Intel). The Linux Mox job also installs a Git archive
+macOS (Apple silicon and Intel). The Linux Mox job tests the local path dependency
+in the installation example. It also installs a Git archive
 of the current commit into an isolated Zig package directory. It builds and runs
 the standalone consumer outside the checkout with dependency downloads disabled.
 
@@ -1209,7 +1227,11 @@ zig fmt --check build.zig build.zig.zon src tests tools examples
 
 Pushes, pull requests and manual **Run workflow** dispatches run the three-platform matrices. Mox checks include file/router/PFS tests, Bot baseline/option/transfer tests, socket-free probe tests, example builds and offline process lifecycle recovery. These checks use no credentials and make no Telegram connection. Runner setup downloads the toolchain; Mox builds use vendored sources. The workflow does not enforce network isolation. Zig build caches are not restored or saved by the workflow.
 
-The [Upstream schema check workflow](.github/workflows/upstream-schema.yml) runs when `schema/**`, the comparison tool, or the workflow itself changes, on a daily schedule, and on manual dispatch. It downloads the three rolling TL candidates (TGScheme, tdlib master with its `Version.h` layer fallback, tdesktop dev) into ignored `out/upstream/`, runs the comparison regressions, and fails only when every candidate agrees that a pinned declaration changed or disappeared.
+The [Upstream schema check workflow](https://github.com/lovez-dev/zmtproto/actions/workflows/upstream-schema.yml)
+runs daily, on manual dispatch and on changes to `schema/**`, `build.zig`, the comparison tool
+or the workflow. It checks TGScheme, TDLib master and Telegram Desktop dev. It
+reports drift when every candidate agrees that a pinned declaration changed or
+disappeared.
 
 ## License
 
