@@ -110,6 +110,7 @@ pub fn SessionWithClient(comptime Client: type) type {
         subscribed: bool = false,
         api_id: i32 = 0,
         media_router: ?*MediaRouter = null,
+        media_operation: bool = false,
         scratch: [32 * 1024]u8 = undefined,
 
         pub fn init(
@@ -127,10 +128,23 @@ pub fn SessionWithClient(comptime Client: type) type {
             return self.client.now();
         }
 
+        /// Copy diagnostics before starting another operation or closing.
+        /// Reads of identity and snapshots leave the diagnostic intact.
+        pub fn lastRpcFailure(self: *const Self) ?driver.RpcFailure {
+            if (self.media_operation) return self.media_router.?.failure;
+            return self.client.lastRpcFailure();
+        }
+
+        fn beginOperation(self: *Self) !void {
+            if (self.client.notification_active) return error.NotificationReentry;
+            if (self.client.last_rpc_error != null) self.client.clearRpcFailure();
+            self.media_operation = false;
+        }
+
         /// Configure before connecting. Preserved across follow and close.
         /// Pass .{} while idle to restore direct connections.
         pub fn setNetwork(self: *Self, network: driver.Network) !void {
-            if (self.client.notification_active) return error.NotificationReentry;
+            try self.beginOperation();
             if (self.phase != .idle) return error.InvalidSessionState;
             try network.validate();
             self.client.network = network;
@@ -144,14 +158,19 @@ pub fn SessionWithClient(comptime Client: type) type {
         }
 
         fn idle(self: *Self, until: u64) !void {
-            if (self.client.notification_active) return error.NotificationReentry;
+            try self.beginOperation();
             if (self.phase != .idle) return error.InvalidSessionState;
             if (self.now() >= until) return error.RpcTimeout;
             self.phase = .signing_in;
         }
 
-        fn ready(self: *const Self) !Identity {
+        fn snapshotIdentity(self: *const Self) !Identity {
             if (self.client.notification_active) return error.NotificationReentry;
+            return self.identity() orelse error.ConnectionNotReady;
+        }
+
+        fn ready(self: *Self) !Identity {
+            try self.beginOperation();
             return self.identity() orelse error.ConnectionNotReady;
         }
 
@@ -190,7 +209,10 @@ pub fn SessionWithClient(comptime Client: type) type {
             bot_id: i64,
             until: u64,
         ) !void {
-            if (api_id <= 0 or bot_id <= 0) return error.UnexpectedAccountIdentity;
+            if (api_id <= 0 or bot_id <= 0) {
+                try self.beginOperation();
+                return error.UnexpectedAccountIdentity;
+            }
             try self.idle(until);
             errdefer self.phase = .closing;
             self.client.open_deadline = until;
@@ -202,7 +224,7 @@ pub fn SessionWithClient(comptime Client: type) type {
         }
 
         pub fn botSnapshot(self: *const Self) !auth.saved.Authorization {
-            if (try self.ready() != .bot) return error.UnexpectedAccountIdentity;
+            if (try self.snapshotIdentity() != .bot) return error.UnexpectedAccountIdentity;
             return self.client.savedAuthorization() orelse error.ConnectionNotReady;
         }
 
@@ -234,7 +256,7 @@ pub fn SessionWithClient(comptime Client: type) type {
         }
 
         fn requireChallenge(self: *Self) !void {
-            if (self.client.notification_active) return error.NotificationReentry;
+            try self.beginOperation();
             if (self.phase != .signing_in or self.client.broken) return error.InvalidLoginState;
         }
 
@@ -263,7 +285,7 @@ pub fn SessionWithClient(comptime Client: type) type {
         }
 
         pub fn userSnapshot(self: *Self) !auth.user_store.Snapshot {
-            if (try self.ready() != .user) return error.UnexpectedAccountIdentity;
+            if (try self.snapshotIdentity() != .user) return error.UnexpectedAccountIdentity;
             return self.login.snapshot(&self.client);
         }
 
@@ -471,12 +493,12 @@ pub fn SessionWithClient(comptime Client: type) type {
             return peer;
         }
 
-        fn requireUser(self: *const Self) !i64 {
+        fn requireUser(self: *Self) !i64 {
             const account = try self.ready();
             return if (account == .user) account.user else error.UserAccountRequired;
         }
 
-        fn requireBot(self: *const Self) !void {
+        fn requireBot(self: *Self) !void {
             if (try self.ready() != .bot) return error.BotAccountRequired;
         }
 
@@ -1268,7 +1290,11 @@ pub fn SessionWithClient(comptime Client: type) type {
         /// connection stays in place for callbacks, snapshots and other RPCs.
         fn transferRouter(self: *Self, account: Identity, control: files.Control) !*MediaRouter {
             try control.check(self);
-            if (self.media_router) |router| return router;
+            if (self.media_router) |router| {
+                router.failure = null;
+                self.media_operation = true;
+                return router;
+            }
             const allocator = std.heap.page_allocator;
             const router = try allocator.create(MediaRouter);
             errdefer allocator.destroy(router);
@@ -1279,6 +1305,7 @@ pub fn SessionWithClient(comptime Client: type) type {
                 .stop = self.client.stop,
             });
             self.media_router = router;
+            self.media_operation = true;
             return router;
         }
 
@@ -1411,6 +1438,7 @@ pub fn SessionWithClient(comptime Client: type) type {
                 try router.close();
                 router.allocator.destroy(router);
                 self.media_router = null;
+                self.media_operation = false;
             }
             self.api_id = 0;
             self.account = null;

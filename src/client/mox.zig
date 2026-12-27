@@ -7,6 +7,9 @@ const zmt = @import("zmtproto");
 const tcp = @import("../transport/mox_tcp.zig");
 const proxy = @import("proxy.zig");
 const invites = @import("invites.zig");
+const RpcError = zmt.mtproto.rpc.RpcError;
+
+pub const RpcFailure = @import("rpc_failure.zig").RpcFailure;
 
 /// A join can require approval or a separate web flow. The SDK never opens a
 /// WebView. Only a confirmed join delivers nested updates to the application.
@@ -108,6 +111,136 @@ test "network bootstrap covers both families for all production DCs" {
     try std.testing.expectError(error.InvalidDc, default.bootstrap(0));
 }
 
+test "RPC failure snapshots survive a Bot verification timeout and a failed login attempt" {
+    const SmallClient = ClientWithLimits(mox.DefaultLoop, 4096, 8192);
+    var loop: mox.DefaultLoop = undefined;
+    try loop.init(mox.mem.PageAllocator.allocator(), .{
+        .operations = 16,
+        .resources = 4,
+        .events = 16,
+        .inbox = 16,
+        .file_threads = 0,
+    });
+    defer loop.deinit() catch @panic("loop cleanup failed");
+    var client: SmallClient = undefined;
+    try client.init(std.testing.io, &loop, null);
+    defer client.close() catch @panic("client cleanup failed");
+
+    const redirect: RpcError = .{ .code = 303, .message = "USER_MIGRATE_3" };
+    client.captureRpcFailure(redirect);
+    const saved = client.lastRpcFailure().?;
+    try std.testing.expectEqual(SmallClient.migrationTarget(redirect), client.migration_dc);
+
+    try std.testing.expectError(error.RpcTimeout, client.verifyBotUntil(1, 2, client.now()));
+    try std.testing.expect(client.lastRpcFailure() == null);
+    try std.testing.expect(client.migration_dc == null and client.migration == null);
+    try std.testing.expectEqual(0, client.rpc_error_text_len);
+    try std.testing.expect(std.mem.allEqual(u8, &client.rpc_error_text, 0));
+    try std.testing.expectEqual(.migration, saved.kind);
+    try std.testing.expectEqual(3, saved.migration.?.dc);
+
+    const wait: RpcError = .{ .code = 420, .message = "FLOOD_WAIT_10" };
+    client.captureRpcFailure(wait);
+    try std.testing.expectEqual(SmallClient.retryAfter(wait), client.retry_after_seconds);
+    const credentials: zmt.auth.bot.Credentials = .{
+        .api_id = 1,
+        .api_hash = "fake",
+        .bot_token = "test",
+    };
+    try std.testing.expectError(error.ConnectionNotReady, client.authorizeBot(credentials));
+    try std.testing.expect(client.lastRpcFailure() == null);
+    try std.testing.expect(client.retry_after_seconds == null);
+    try std.testing.expect(std.mem.allEqual(u8, &client.rpc_error_text, 0));
+
+    // Validate against the complete server response before truncating the
+    // compatibility buffer. Its first 128 bytes alone describe a valid wait.
+    const prefix = "FLOOD_WAIT_";
+    var message: [129]u8 = @splat('0');
+    @memcpy(message[0..prefix.len], prefix);
+    @memcpy(message[127..], "9s");
+    client.captureRpcFailure(.{ .code = 420, .message = &message });
+    try std.testing.expectEqual(128, client.rpc_error_text_len);
+    try std.testing.expect(client.lastRpcFailure().?.retry_after_seconds == null);
+    try std.testing.expectError(error.ConnectionNotReady, client.pollUpdates(client.now()));
+    try std.testing.expect(client.lastRpcFailure() == null);
+}
+
+const CloseLoop = struct {
+    const handle: mox.types.Handle = .{ .index = 0, .generation = 1 };
+
+    submit_error: ?mox.Error = null,
+    status: mox.types.Status = .ok,
+    trailing: []const mox.types.Completion = &.{},
+    state: enum { open, queued, released } = .open,
+
+    fn now(_: *const CloseLoop) u64 {
+        return 0;
+    }
+
+    fn close(self: *CloseLoop, target: mox.types.Handle, mode: mox.types.CloseMode, _: usize) !void {
+        try std.testing.expectEqual(handle, target);
+        try std.testing.expectEqual(.cancel, mode);
+        try std.testing.expectEqual(.open, self.state);
+        if (self.submit_error) |err| {
+            if (err == error.NativeFailure) self.state = .queued;
+            return err;
+        }
+        self.state = .queued;
+    }
+
+    fn poll(self: *CloseLoop, out: []mox.types.Completion, _: mox.types.Wait) !usize {
+        try std.testing.expectEqual(.queued, self.state);
+        out[0] = .{ .id = null, .handle = handle, .kind = .close, .status = self.status };
+        self.state = .released;
+        @memcpy(out[1..][0..self.trailing.len], self.trailing);
+        return 1 + self.trailing.len;
+    }
+};
+
+test "client close polls a queued native retry but propagates admission errors" {
+    var loop: CloseLoop = .{ .submit_error = error.WrongThread };
+    var client: ClientWithLimits(CloseLoop, 4096, 8192) = undefined;
+    try client.init(std.testing.io, &loop, null);
+    client.handle = CloseLoop.handle;
+
+    try std.testing.expectError(error.WrongThread, client.close());
+    try std.testing.expectEqual(.open, loop.state);
+    try std.testing.expectEqual(CloseLoop.handle, client.handle.?);
+
+    loop.submit_error = error.NativeFailure;
+    try client.close();
+    try std.testing.expectEqual(.released, loop.state);
+    try std.testing.expect(client.handle == null);
+}
+
+test "client close drains cancellations after a failed close in the same batch" {
+    const read_id: mox.types.OpId = .{ .index = 1, .generation = 1 };
+    const send_id: mox.types.OpId = .{ .index = 2, .generation = 1 };
+    var loop: CloseLoop = .{
+        .status = .failed,
+        .trailing = &.{
+            .{ .id = read_id, .handle = CloseLoop.handle, .kind = .recv, .status = .canceled },
+            .{ .id = send_id, .handle = CloseLoop.handle, .kind = .send, .status = .canceled },
+        },
+    };
+    var client: ClientWithLimits(CloseLoop, 4096, 8192) = undefined;
+    try client.init(std.testing.io, &loop, null);
+    client.handle = CloseLoop.handle;
+    _ = try client.stream.writable();
+    client.read_id = read_id;
+    client.pending = .{ .id = send_id, .kind = .send, .bytes = 1 };
+    client.tx[0] = 42;
+
+    try std.testing.expectError(error.CloseFailed, client.close());
+    try std.testing.expectEqual(.released, loop.state);
+    try std.testing.expect(client.read_id == null and client.pending == null);
+    try std.testing.expectEqual(42, client.tx[0]);
+
+    try client.close();
+    try std.testing.expect(client.handle == null);
+    try std.testing.expectEqual(0, client.tx[0]);
+}
+
 pub fn wallTime(io: std.Io) !zmt.mtproto.message_id.Time {
     const nanos = std.Io.Clock.real.now(io).nanoseconds;
     if (nanos < 0 or @divTrunc(nanos, std.time.ns_per_s) > std.math.maxInt(u32)) return error.ClockOutOfRange;
@@ -177,6 +310,36 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
 
         pub fn now(self: *const Self) u64 {
             return self.loop.now();
+        }
+
+        /// Copy the last synchronous RPC rejection before the next call or close.
+        /// Local failures do not carry server diagnostics.
+        pub fn lastRpcFailure(self: *const Self) ?RpcFailure {
+            const code = self.last_rpc_error orelse return null;
+            return RpcFailure.fromFields(code, self.retry_after_seconds, self.migration);
+        }
+
+        /// Forget a previous rejection before validating a new high-level request.
+        pub fn clearRpcFailure(self: *Self) void {
+            self.last_rpc_error = null;
+            self.migration_dc = null;
+            self.migration = null;
+            self.retry_after_seconds = null;
+            self.rpc_error_text_len = 0;
+            std.crypto.secureZero(u8, &self.rpc_error_text);
+        }
+
+        fn captureRpcFailure(self: *Self, failure: RpcError) void {
+            const details = RpcFailure.classify(failure);
+            self.last_rpc_error = details.code;
+            self.migration = details.migration;
+            self.migration_dc = if (details.migration) |value| value.dc else null;
+            self.retry_after_seconds = details.retry_after_seconds;
+
+            // Login and file transfer still match specific names on the same client.
+            const length = @min(failure.message.len, self.rpc_error_text.len);
+            @memcpy(self.rpc_error_text[0..length], failure.message[0..length]);
+            self.rpc_error_text_len = length;
         }
 
         fn requireActiveKey(self: *const Self) !void {
@@ -286,12 +449,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             comptime mode: ResultMode,
         ) !Result(mode) {
             if (self.notification_active) return error.NotificationReentry;
-            self.last_rpc_error = null;
-            self.migration_dc = null;
-            self.migration = null;
-            self.retry_after_seconds = null;
-            self.rpc_error_text_len = 0;
-            std.crypto.secureZero(u8, &self.rpc_error_text);
+            self.clearRpcFailure();
             if (self.stopped()) return error.Canceled;
             if (self.now() >= until) return error.RpcTimeout;
             if (self.rpc == null or self.rpc.?.pendingCount() != 0) return error.ConnectionNotReady;
@@ -303,6 +461,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                 const received = (try self.next(until)) orelse return error.RpcTimeout;
                 var result: ?Result(mode) = null;
                 var failure: ?anyerror = null;
+                var rejection: ?RpcError = null;
                 var salt_rejected = false;
                 var service_corrected = false;
                 for (received) |event| {
@@ -379,22 +538,25 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                                     result = .requested;
                                     continue;
                                 }
-                                self.last_rpc_error = rpc_failure.code;
-                                self.migration = zmt.api.dc_migration.classify(rpc_failure);
-                                self.migration_dc = if (self.migration) |value| value.dc else null;
-                                self.retry_after_seconds = retryAfter(rpc_failure);
-                                const length = @min(rpc_failure.message.len, self.rpc_error_text.len);
-                                @memcpy(self.rpc_error_text[0..length], rpc_failure.message[0..length]);
-                                self.rpc_error_text_len = length;
-                                failure = if (self.migration != null) error.DcMigration else if (self.retry_after_seconds != null) error.FloodWait else if (rpc_failure.code == 401) error.AuthorizationExpired else error.RpcError;
+                                // Preserve the existing wire-order error precedence.
+                                failure = null;
+                                rejection = rpc_failure;
                             },
                         }
                     }
                 }
                 // All borrowed responses and notifications have been consumed
                 // before any subsequent receive can replace plaintext storage.
+                // Publish a rejection only after callbacks and the ACK succeed.
                 try self.acknowledgeUntil(until);
                 if (failure) |err| return err;
+                if (rejection) |rpc_failure| {
+                    self.captureRpcFailure(rpc_failure);
+                    if (self.migration != null) return error.DcMigration;
+                    if (self.retry_after_seconds != null) return error.FloodWait;
+                    if (rpc_failure.code == 401) return error.AuthorizationExpired;
+                    return error.RpcError;
+                }
                 if (service_corrected and !salt_rejected) return error.ServerSaltChanged;
                 if (salt_rejected) {
                     if (result != null or salt_retries >= 2) return error.ServerRejectedRequest;
@@ -421,6 +583,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         /// a service send was rejected and the processed frame needs a fresh session.
         pub fn pollUpdatesUntil(self: *Self, wake_at: u64, until: u64) !?usize {
             if (self.notification_active) return error.NotificationReentry;
+            self.clearRpcFailure();
             if (self.rpc == null or self.rpc.?.pendingCount() != 0) return error.ConnectionNotReady;
             errdefer self.broken = true;
             try self.checkDeadlines();
@@ -455,6 +618,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         /// On failure after close, this client may hold an incomplete target
         /// session; close it before restoring the caller's source snapshot.
         pub fn migrateAuthorization(self: *Self, target_dc: i32, api_id: i32, until: u64) !void {
+            self.clearRpcFailure();
             if (target_dc < 1 or target_dc > 5 or api_id <= 0) return error.InvalidDc;
             if (self.is_temporary or self.role != .control) return error.MigrationNotPermitted;
             const source_dc = (self.key orelse return error.ConnectionNotReady).dc;
@@ -549,7 +713,10 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
 
         fn pump(self: *Self, until: u64) !void {
             var completions: [8]mox.types.Completion = undefined;
-            const count = try self.loop.poll(&completions, .{ .until = @min(until, self.loop.now() + poll_interval) });
+            const count = try self.loop.poll(&completions, .{
+                .until = @min(until, self.loop.now() + poll_interval),
+            });
+            var close_failed = false;
             for (completions[0..count]) |completion| {
                 const handle = self.handle orelse return error.UnexpectedCompletion;
                 if (completion.handle.index != handle.index or completion.handle.generation != handle.generation) return error.UnexpectedCompletion;
@@ -568,11 +735,14 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                     self.pending = null;
                     self.terminal = completion;
                 } else {
-                    if (!self.closing or completion.kind != .close or self.close_seen) return error.UnexpectedCompletion;
-                    if (completion.status != .ok) return error.CloseFailed;
+                    if (!self.closing or completion.kind != .close or self.close_seen)
+                        return error.UnexpectedCompletion;
+                    // Poll already released the slot and every other result in this batch.
                     self.close_seen = true;
+                    close_failed = completion.status != .ok;
                 }
             }
+            if (close_failed) return error.CloseFailed;
         }
 
         fn waitCompletion(self: *Self, until: u64) !usize {
@@ -814,6 +984,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         }
 
         pub fn verifyBotUntil(self: *Self, api_id: i32, expected_bot_id: i64, until: u64) !void {
+            self.clearRpcFailure();
             const Query = struct {
                 api_id: i32,
                 pub fn encode(query: @This(), writer: *zmt.tl.Writer) !void {
@@ -831,6 +1002,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             var attempts: usize = 0;
             while (attempts < 3) : (attempts += 1) {
                 const request_id = try self.request(Query{ .api_id = api_id }, until);
+                errdefer self.retireRequest(request_id);
                 var rejected = false;
                 var verified = false;
                 for (0..16) |_| {
@@ -848,13 +1020,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                             const body = switch (response.completed) {
                                 .success => |bytes| bytes,
                                 .rpc_error => |failure| {
-                                    self.last_rpc_error = failure.code;
-                                    self.migration_dc = migrationTarget(failure);
-                                    self.migration = zmt.api.dc_migration.classify(failure);
-                                    self.retry_after_seconds = retryAfter(failure);
-                                    const length = @min(failure.message.len, self.rpc_error_text.len);
-                                    @memcpy(self.rpc_error_text[0..length], failure.message[0..length]);
-                                    self.rpc_error_text_len = length;
+                                    self.captureRpcFailure(failure);
                                     if (failure.code == 401) return error.AuthorizationExpired;
                                     return error.IdentityRpcError;
                                 },
@@ -893,6 +1059,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         /// Encodes immediately. Query slices need remain valid only during this
         /// call; accepted send storage remains in the client through completion.
         pub fn request(self: *Self, query: anytype, until: u64) !u64 {
+            if (self.last_rpc_error != null) self.clearRpcFailure();
             try self.requireActiveKey();
             if (self.stopped()) return error.Canceled;
             if (self.now() >= until) return error.RpcTimeout;
@@ -919,6 +1086,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         }
 
         pub fn requestBody(self: *Self, body: []const u8, until: u64) !u64 {
+            if (self.last_rpc_error != null) self.clearRpcFailure();
             try self.requireActiveKey();
             const rpc = if (self.rpc) |*value| value else return error.ConnectionNotReady;
             const header = try rpc.allocateRequest(try wallTime(self.io), self.loop.now(), until);
@@ -1106,6 +1274,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             credentials: zmt.auth.bot.Credentials,
             deadline_ns: u64,
         ) !i64 {
+            self.clearRpcFailure();
             var flow: zmt.auth.bot.Flow = .authorize;
             var bot_id: i64 = 0;
             for (0..2) |_| {
@@ -1116,6 +1285,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                     try flow.encode(credentials, &writer);
                     break :blk try self.requestBody(try writer.written(), until);
                 };
+                errdefer self.retireRequest(request_id);
                 var accepted = false;
                 var packets: usize = 0;
                 while (!accepted) {
@@ -1128,10 +1298,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                             .completed => |outcome| {
                                 if (event.message.message.rpc_result.request_message_id != request_id) return error.UnexpectedReply;
                                 if (outcome == .rpc_error) {
-                                    self.last_rpc_error = outcome.rpc_error.code;
-                                    self.migration_dc = migrationTarget(outcome.rpc_error);
-                                    self.migration = zmt.api.dc_migration.classify(outcome.rpc_error);
-                                    self.retry_after_seconds = retryAfter(outcome.rpc_error);
+                                    self.captureRpcFailure(outcome.rpc_error);
                                 }
                                 try flow.accept(outcome);
                                 if (flow == .get_me) bot_id = flow.get_me;
@@ -1149,33 +1316,25 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             return bot_id;
         }
 
-        pub fn migrationTarget(failure: zmt.mtproto.rpc.RpcError) ?i32 {
-            if (failure.code != 303) return null;
-            for ([_][]const u8{ "USER_MIGRATE_", "NETWORK_MIGRATE_", "PHONE_MIGRATE_", "FILE_MIGRATE_" }) |prefix| {
-                if (!std.mem.startsWith(u8, failure.message, prefix)) continue;
-                const dc = std.fmt.parseInt(i32, failure.message[prefix.len..], 10) catch return null;
-                if (dc >= 1 and dc <= 5) return dc;
-            }
-            return null;
+        pub fn migrationTarget(failure: RpcError) ?i32 {
+            const migration = RpcFailure.classify(failure).migration orelse return null;
+            return migration.dc;
         }
 
-        pub fn retryAfter(failure: zmt.mtproto.rpc.RpcError) ?u32 {
-            if (failure.code != 420) return null;
-            for ([_][]const u8{ "FLOOD_WAIT_", "FLOOD_PREMIUM_WAIT_" }) |prefix| {
-                if (!std.mem.startsWith(u8, failure.message, prefix)) continue;
-                const seconds = std.fmt.parseInt(u32, failure.message[prefix.len..], 10) catch return null;
-                if (seconds != 0 and seconds <= 86400) return seconds;
-            }
-            return null;
+        pub fn retryAfter(failure: RpcError) ?u32 {
+            return RpcFailure.classify(failure).retry_after_seconds;
         }
 
         /// Cancels and drains all accepted operations before erasing buffers and
-        /// keys. On failure the caller must keep client and loop alive, or exit
-        /// the process; freeing their storage would invalidate active I/O.
+        /// keys. On failure keep both client and loop alive and retry close before
+        /// releasing their storage. A terminal close failure is reported only once.
         pub fn close(self: *Self) !void {
             if (self.handle) |handle| {
                 if (!self.closing) {
-                    try self.loop.close(handle, .cancel, 0);
+                    self.loop.close(handle, .cancel, 0) catch |err| {
+                        // Mox queued the detach retry. Poll drives it under the same deadline.
+                        if (@as(anyerror, err) != error.NativeFailure) return err;
+                    };
                     self.closing = true;
                 }
                 const until = self.loop.now() + operation_timeout;
@@ -1200,11 +1359,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             self.call_stop = null;
             self.notifications_pending = false;
             self.account_id = null;
-            self.migration = null;
-            self.migration_dc = null;
-            self.last_rpc_error = null;
-            self.retry_after_seconds = null;
-            self.rpc_error_text_len = 0;
+            self.clearRpcFailure();
             self.ping = null;
             self.salt_mismatch = null;
             self.salt_deadline = null;
@@ -1214,7 +1369,6 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             self.pending = null;
             self.terminal = null;
             self.read_status = null;
-            std.crypto.secureZero(u8, &self.rpc_error_text);
             inline for (.{ "rx", "tx", "plaintext", "expanded", "scratch", "events" }) |field| std.crypto.secureZero(u8, std.mem.asBytes(&@field(self, field)));
         }
     };

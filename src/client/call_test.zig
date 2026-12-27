@@ -1298,6 +1298,7 @@ const RunMode = enum {
     cancel,
     eof,
     reject_page,
+    reject_middleware,
     final_frame,
 };
 const stress_count = 256;
@@ -1354,7 +1355,7 @@ const RestoredServer = struct {
             .business => community_index + community.count(bot),
             .recovery => 6,
             .channel => 5,
-            .reject_channel => 3,
+            .reject_channel, .reject_middleware => 3,
             .stress => stress_count + 1,
             .stale_salt, .repeated_salt => 1,
             .cancel, .eof, .reject_page, .final_frame => 2,
@@ -1448,10 +1449,10 @@ const RestoredServer = struct {
                 }
             } else if (self.mode == .channel or self.mode == .reject_channel) {
                 try channelAnswer(index, request.body, &writer);
-            } else if (self.mode == .reject_page) {
+            } else if (self.mode == .reject_page or self.mode == .reject_middleware) {
                 const query = try zmt.api.full.UpdatesGetDifference.decode(request.body, .{});
-                try std.testing.expectEqual(10, query.pts);
-                try recoveryPage(&writer, 3);
+                try std.testing.expectEqual(if (index == 1) @as(i32, 10) else 11, query.pts);
+                try recoveryPage(&writer, if (index == 1) 3 else 5);
             } else if (self.mode == .stress or self.mode == .cancel or
                 self.mode == .eof or self.mode == .final_frame)
             {
@@ -1586,6 +1587,7 @@ const RestoredServer = struct {
             }
             try sendReply(&loop, peer, deadline, id, seconds, reply_index, rpc, expected_salt);
             if (self.mode == .stress or self.mode == .final_frame or
+                (self.mode == .reject_middleware and index == 1) or
                 (self.mode != .business and self.mode != .recovery and index == 0))
                 expected_ack = (@as(u64, now.unix_seconds) << 32) | (1 + 4 * reply_index);
             reply_index += 1;
@@ -2633,6 +2635,37 @@ test "rejected difference page breaks the connection before ACK or automatic rec
     try runSession(true, .reject_page);
 }
 
+test "follow routes the first page and stops before ACK or reconnect on middleware failure" {
+    try runSession(true, .reject_middleware);
+}
+
+const RoutedTexts = struct {
+    checked: usize = 0,
+    delivered: usize = 0,
+
+    fn check(
+        raw: ?*anyopaque,
+        event: *const integration.dispatch.Event,
+    ) !integration.dispatch.Decision {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        try std.testing.expect(event.* == .text);
+        self.checked += 1;
+        if (event.text.id == 11) return .next;
+        try std.testing.expectEqual(12, event.text.id);
+        try std.testing.expectEqual(1, self.delivered);
+        // An application error can have the same name as a retryable network error.
+        return error.ConnectionClosed;
+    }
+
+    fn text(raw: ?*anyopaque, value: integration.events.Text) !void {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        try std.testing.expectEqual(1, self.checked);
+        try std.testing.expectEqual(11, value.id);
+        try std.testing.expectEqualStrings("recovered", value.text);
+        self.delivered += 1;
+    }
+};
+
 test "restored user verifies self with the corrected server salt and retires the rejected request" {
     try runSession(false, .stale_salt);
 }
@@ -2660,7 +2693,7 @@ fn exerciseFault(session: *TestSession, mode: RunMode, deadline: u64) !void {
                 if (err != error.ConnectionClosed and err != error.ReceiveFailed) return err;
             }
         },
-        .reject_page => {
+        .reject_page, .reject_middleware => {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             const store: integration.cursor_store.Store = .{ .io = std.testing.io, .dir = tmp.dir };
@@ -2669,15 +2702,45 @@ fn exerciseFault(session: *TestSession, mode: RunMode, deadline: u64) !void {
                 .account_id = 200,
                 .bot = true,
             };
-            try store.save(binding, .{ .pts = 10, .qts = 0, .date = 1000, .seq = 2, .unread_count = 0 });
-            session.handlers.on_difference = struct {
-                fn reject(_: ?*anyopaque, _: zmt.api.update_sync.Difference.Page) !void {
-                    return error.ConnectionClosed;
-                }
-            }.reject;
-            try std.testing.expectError(error.ConnectionClosed, session.follow(.{ .dir = tmp.dir }, deadline));
+            var expected: zmt.api.messages.State = .{
+                .pts = 10,
+                .qts = 0,
+                .date = 1000,
+                .seq = 2,
+                .unread_count = 0,
+            };
+            try store.save(binding, expected);
+
+            const previous = session.handlers;
+            defer session.handlers = previous;
+            var capture: RoutedTexts = .{};
+            var dispatcher = try integration.dispatch.Dispatcher.init(&.{.{
+                .filter = .{ .sender = .{ .user = 201 }, .direction = .incoming },
+                .middleware = &.{.{ .context = &capture, .run = RoutedTexts.check }},
+                .handlers = .{ .context = &capture, .on_text = RoutedTexts.text },
+            }});
+            if (mode == .reject_middleware) {
+                session.handlers = dispatcher.handlers();
+            } else {
+                session.handlers.on_difference = struct {
+                    fn reject(_: ?*anyopaque, _: zmt.api.update_sync.Difference.Page) !void {
+                        return error.ConnectionClosed;
+                    }
+                }.reject;
+            }
+
+            var stats: integration.FollowStats = .{};
+            const result = session.follow(.{ .dir = tmp.dir, .stats = &stats }, deadline);
+            try std.testing.expectError(error.ConnectionClosed, result);
             try std.testing.expect(client.broken and !client.notification_active);
-            try std.testing.expectEqual(10, (try store.load(binding)).?.pts);
+            try std.testing.expectEqual(0, stats.reconnect_attempts);
+            if (mode == .reject_middleware) {
+                try std.testing.expectEqual(2, capture.checked);
+                try std.testing.expectEqual(1, capture.delivered);
+                expected.pts = 11;
+                expected.date = 1001;
+            }
+            try std.testing.expectEqualDeep(expected, (try store.load(binding)).?);
         },
         else => unreachable,
     }

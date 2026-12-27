@@ -209,7 +209,13 @@ pub fn exercise(session: anytype, bot: bool, deadline: u64) !void {
         .message_id = 22,
     }, deadline));
     try testing.expectEqual(@as(?i32, 400), session.client.last_rpc_error);
+    const failure = session.lastRpcFailure() orelse return error.MissingRpcFailure;
+    try testing.expectEqual(.invalid_request, failure.kind);
+    try testing.expectError(error.InvalidMessageId, session.unpinMessage(peer, 0, deadline));
+    try testing.expect(session.lastRpcFailure() == null);
     try session.pinMessage(.{ .peer = peer, .message_id = 19, .silent = true }, deadline);
+    try testing.expect(session.lastRpcFailure() == null);
+    try testing.expectEqual(400, failure.code);
     try session.unpinMessage(peer, 19, deadline);
 
     try testing.expect(try session.sendChatAction(.{ .peer = peer, .action = .typing }, deadline));

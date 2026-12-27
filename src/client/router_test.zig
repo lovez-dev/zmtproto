@@ -109,7 +109,10 @@ const Fake = struct {
                 self.scenario.imports += 1;
                 try std.testing.expectEqual(@as(i64, 99), try reader.readInt(i64));
                 try std.testing.expectEqualStrings("opaque-token", try reader.readBytes(4096));
-                if (self.scenario.behavior == .import_failure) return error.RpcError;
+                if (self.scenario.behavior == .import_failure) {
+                    self.last_rpc_error = 403;
+                    return error.RpcError;
+                }
                 const imported_user: full.User = if (self.scenario.behavior == .wrong_identity)
                     .{ .user = .{ .flags = 1 << 10, .flags2 = 0, .self = true, .id = 88 } }
                 else
@@ -237,6 +240,8 @@ test "session-bound routes refuse to migrate the control connection behind the o
     endpoints(&pool);
     var output: [64]u8 = undefined;
     try std.testing.expectError(error.DcMigration, pool.call(1, Read{}, &output, 100));
+    try std.testing.expectEqual(.migration, pool.failure.?.kind);
+    try std.testing.expectEqual(.user, pool.failure.?.migration.?.reason);
     try std.testing.expect(pool.control == &source);
     try std.testing.expectEqual(@as(usize, 0), scenario.exports);
     try std.testing.expectEqual(@as(usize, 1), scenario.queries);
@@ -268,6 +273,11 @@ test "only known reads retry explicit rejection while mutations transport and fl
             try std.testing.expectEqual(@as(usize, 2), scenario.queries);
         } else {
             try std.testing.expectError(if (behavior == .transport) error.OperationFailed else error.FloodWait, pool.call(1, Read{}, &output, 100));
+            if (behavior == .flood) {
+                try std.testing.expectEqual(30, pool.failure.?.retry_after_seconds.?);
+                try std.testing.expectError(error.RpcTimeout, pool.call(1, Read{}, &output, 10));
+            }
+            try std.testing.expect(pool.failure == null);
             try std.testing.expectEqual(@as(usize, 1), scenario.queries);
         }
     }
@@ -314,6 +324,10 @@ test "pool capacity cancellation deadlines failed imports and close failures ret
             .wrong_identity => error.UnexpectedAccountIdentity,
             else => error.Canceled,
         }, pool.call(2, Read{}, &output, 100));
+        if (behavior == .import_failure) {
+            try std.testing.expectEqual(.permission, pool.failure.?.kind);
+            try std.testing.expect(source.last_rpc_error == null);
+        }
         try std.testing.expectEqual(scenario.opened, scenario.closed);
         try std.testing.expectEqual(@as(i32, 1), pool.control.key.?.dc);
         try pool.close();

@@ -140,6 +140,8 @@ pub fn RouterWithBackend(comptime Backend: type, comptime capacity: usize) type 
         file_migration_dc: ?i32 = null,
         last_file_dc: ?i32 = null,
         retry_after_seconds: ?u32 = null,
+        /// Last backend rejection, including errors from a pooled media DC.
+        failure: ?driver.RpcFailure = null,
         account_id: ?i64,
 
         /// Initialize at any address, then keep this router stable while in use.
@@ -197,6 +199,10 @@ pub fn RouterWithBackend(comptime Backend: type, comptime capacity: usize) type 
             else
                 null;
             self.retry_after_seconds = client.retry_after_seconds;
+            self.failure = if (client.last_rpc_error) |code|
+                driver.RpcFailure.fromFields(code, client.retry_after_seconds, client.migration)
+            else
+                null;
         }
 
         fn invoke(self: *Self, client: *Client, initialized: *bool, query: anytype, output: []u8, deadline: u64) ![]const u8 {
@@ -229,6 +235,7 @@ pub fn RouterWithBackend(comptime Backend: type, comptime capacity: usize) type 
         /// Refresh exact layer-238 Config and CDN key objects atomically. Endpoint
         /// values and RSA keys are copied before the next control receive.
         pub fn refresh(self: *Self, deadline: u64) !void {
+            self.failure = null;
             var storage: [64 * 1024]u8 = undefined;
             defer std.crypto.secureZero(u8, &storage);
             const config = try full.Config.decode(try self.invoke(self.control, &self.control_initialized, full.HelpGetConfig{}, &storage, deadline), .{});
@@ -388,6 +395,7 @@ pub fn RouterWithBackend(comptime Backend: type, comptime capacity: usize) type 
         /// may follow explicit FILE_MIGRATE rejections. Transport/flood errors
         /// never cause a resend or hidden sleep; hashes always use the origin DC.
         pub fn call(self: *Self, dc: i32, query: anytype, output: []u8, deadline: u64) ![]const u8 {
+            self.failure = null;
             try self.check(deadline);
             const prepared = try prepare(self.allocator, query);
             defer prepared.clear(self.allocator);
@@ -397,6 +405,7 @@ pub fn RouterWithBackend(comptime Backend: type, comptime capacity: usize) type 
         }
 
         pub fn callControl(self: *Self, query: anytype, output: []u8, deadline: u64) ![]const u8 {
+            self.failure = null;
             try self.check(deadline);
             const prepared = try prepare(self.allocator, query);
             defer prepared.clear(self.allocator);
@@ -410,6 +419,7 @@ pub fn RouterWithBackend(comptime Backend: type, comptime capacity: usize) type 
             var redirects: u8 = 0;
             var rejections: u8 = 0;
             while (true) {
+                self.failure = null;
                 try self.check(deadline);
                 const use_control = dc == self.control.key.?.dc and role != .cdn;
                 const slot = if (use_control) null else try self.acquire(dc, role, deadline);

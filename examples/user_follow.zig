@@ -3,7 +3,6 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const mox = @import("mox_io");
 const zmt = @import("zmtproto");
 const sdk = @import("zmtproto_mox");
 const stop = @import("bot_echo/stop.zig");
@@ -79,7 +78,6 @@ const Counts = struct {
     edits: u64 = 0,
 
     fn onText(context: ?*anyopaque, event: sdk.events.Text) !void {
-        if (event.outgoing) return;
         const self: *Counts = @ptrCast(@alignCast(context.?));
         if (event.edited) {
             self.edits +|= 1;
@@ -142,34 +140,25 @@ const State = struct {
     }
 };
 
+fn incomingTexts(counts: *Counts) sdk.dispatch.Route {
+    return .{
+        .filter = .{ .direction = .incoming },
+        .handlers = .{ .context = counts, .on_text = Counts.onText },
+    };
+}
+
 fn run(io: std.Io, env: *const Environment, options: Options, counts: *Counts) !void {
     const local = if (options.mode == .profile) try profile.Profile.open(io, env, false) else null;
     defer if (local) |p| p.close(io);
 
-    // Session borrows the loop and callback context. Do not move either after init.
-    const session = try std.heap.page_allocator.create(sdk.Session);
-    defer std.heap.page_allocator.destroy(session);
-    var loop: mox.DefaultLoop = undefined;
-    try loop.init(mox.mem.PageAllocator.allocator(), .{
-        .operations = 64,
-        .resources = 8,
-        .events = 64,
-        .inbox = 0,
-        .file_threads = 0,
+    const routes = [_]sdk.dispatch.Route{incomingTexts(counts)};
+    var dispatcher = try sdk.dispatch.Dispatcher.init(&routes);
+    const runtime = try sdk.Runtime.create(std.heap.page_allocator, io, .{
+        .stop = &stop.requested,
+        .handlers = dispatcher.handlers(),
     });
-    defer {
-        loop.shutdown() catch |err| fatal(err);
-        loop.deinit() catch |err| fatal(err);
-    }
-    try session.init(io, &loop, &stop.requested, .{
-        .context = counts,
-        .on_text = Counts.onText,
-    });
-    defer {
-        // If closing fails, pending I/O can still borrow the session. Never free it then.
-        session.close() catch |err| fatal(err);
-        std.crypto.secureZero(u8, std.mem.asBytes(session));
-    }
+    defer runtime.destroy() catch |err| fatal(err);
+    const session = &runtime.session;
 
     var metadata: zmt.api.connection.Init = undefined;
     const cursor = if (local) |p| blk: {
@@ -194,13 +183,14 @@ fn run(io: std.Io, env: *const Environment, options: Options, counts: *Counts) !
     var stats: sdk.FollowStats = .{};
     defer std.debug.print(
         "Heartbeats {d}, reconnect attempts {d}, salt requests {d}, " ++
-            "schedules received {d}, salt corrections {d}, " ++
+            "schedules received {d}, scheduled rotations {d}, salt corrections {d}, " ++
             "salt mismatches {d}, last mismatch {s}.\n",
         .{
             stats.heartbeats,
             stats.reconnect_attempts,
             stats.salt_requests,
             stats.salt_schedules,
+            stats.salt_rotations,
             stats.salt_corrections,
             stats.salt_mismatches,
             if (stats.last_mismatch) |kind| @tagName(kind) else "none",
@@ -274,6 +264,9 @@ test "user follow rejects a shared cursor directory before loading authorization
 
 test "user follow counts incoming callbacks without counting outgoing messages" {
     var counts: Counts = .{};
+    const routes = [_]sdk.dispatch.Route{incomingTexts(&counts)};
+    var dispatcher = try sdk.dispatch.Dispatcher.init(&routes);
+    const handlers = dispatcher.handlers();
     var event: sdk.events.Text = .{
         .id = 1,
         .peer = .{ .user = 2 },
@@ -283,10 +276,10 @@ test "user follow counts incoming callbacks without counting outgoing messages" 
         .outgoing = false,
         .edited = false,
     };
-    try Counts.onText(&counts, event);
+    try handlers.on_text.?(handlers.context, event);
     event.edited = true;
-    try Counts.onText(&counts, event);
+    try handlers.on_text.?(handlers.context, event);
     event.outgoing = true;
-    try Counts.onText(&counts, event);
+    try handlers.on_text.?(handlers.context, event);
     try std.testing.expectEqual(Counts{ .texts = 1, .edits = 1 }, counts);
 }
