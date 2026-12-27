@@ -90,7 +90,9 @@ jobs:
       - name: Test the documented local consumer
         if: runner.os == 'Linux'
         timeout-minutes: 5
-        run: zig build --build-file examples/consumer/build.zig test -Doptimize=safe
+        run: |
+          zig build --build-file examples/consumer/build.zig test -Doptimize=safe
+          zig build --build-file examples/consumer/build.zig test -Dcore-only=true -Doptimize=safe
       - name: Test the archived SDK as an offline dependency
         if: runner.os == 'Linux'
         timeout-minutes: 5
@@ -102,15 +104,19 @@ jobs:
 
           # Generate a manifest with the archive hash instead of the local path.
           tar -xzf zmtproto.tar.gz --strip-components=3 \
-            zmtproto/examples/consumer/{build.zig,consumer.zig}
+            zmtproto/examples/consumer/{build.zig,consumer.zig,core.zig}
           zig fetch --pkg-dir packages --save=zmtproto ./zmtproto.tar.gz
           for sdk in packages/zmtproto-*; do
             test -f "$sdk/LICENSE"
+            test -f "$sdk/API.md"
+            test -f "$sdk/examples/consumer/core.zig"
+            test -f "$sdk/examples/consumer/consumer.zig"
             test -f "$sdk/vendor/mox/LICENSE"
             test -f "$sdk/schema/api.tl"
             test ! -e "$sdk/.github"
           done
           zig build test --system packages -Doptimize=safe -j1 --summary all
+          zig build test --system packages -Dcore-only=true -Doptimize=safe -j1 --summary all
       - name: Run vendored native backend lifecycle tests
         timeout-minutes: 5
         working-directory: vendor/mox
