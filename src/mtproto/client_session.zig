@@ -29,6 +29,7 @@ pub const Sent = struct {
 };
 
 pub const salt_request_count = 3;
+const max_frame_age_seconds = 300;
 
 // Keep only the windows requested on this session. No borrowed wire bytes
 // survive the receive call, including when an RPC shares the same container.
@@ -39,10 +40,13 @@ const Schedule = struct {
         .salt = 0,
     }),
     len: usize = 0,
+    // Only receive may use this expired window. It is never selected for a send.
+    previous: ?service.FutureSalt = null,
 
     fn parse(reply: service.FutureSalts, seconds: u32) Error!Schedule {
         if (reply.count() > salt_request_count) return error.InvalidRepair;
-        if (reply.now > seconds +| 30 or reply.now +| 300 < seconds) return error.InvalidRepair;
+        if (reply.now > seconds +| 30 or reply.now +| max_frame_age_seconds < seconds)
+            return error.InvalidRepair;
         var result: Schedule = .{};
         for (0..reply.count()) |i| {
             const item = reply.at(i);
@@ -58,6 +62,34 @@ const Schedule = struct {
         if (result.select(reply.now, null) == null) return error.InvalidRepair;
         if (result.select(seconds, null) == null) return error.SaltScheduleExpired;
         return result;
+    }
+
+    fn retainPrevious(self: *Schedule, old: *const Schedule, now: u32) void {
+        const first = self.entries[0];
+        var candidate = old.previous;
+        // A refresh can omit an expired prefix. Keep only its last window,
+        // and only if the retained portion of the schedule still agrees.
+        var shared: usize = 0;
+        for (old.entries[0..old.len]) |entry| {
+            if (entry.valid_since < first.valid_since) {
+                candidate = entry;
+                continue;
+            }
+            if (shared >= self.len or !std.meta.eql(entry, self.entries[shared])) return;
+            shared += 1;
+        }
+        const previous = candidate orelse return;
+        if (previous.valid_until > now or previous.valid_until <= now -| max_frame_age_seconds)
+            return;
+        if (shared == 0 and previous.valid_until != first.valid_since) return;
+        self.previous = previous;
+    }
+
+    fn acceptsDelayed(self: *const Schedule, seconds: u32, salt: u64, now: u32) bool {
+        const previous = self.previous orelse return false;
+        return now >= previous.valid_until and seconds >= now -| max_frame_age_seconds and
+            previous.salt == salt and
+            previous.valid_since <= seconds and seconds < previous.valid_until;
     }
 
     // During overlap accept either advertised salt and send with the newest.
@@ -250,7 +282,10 @@ pub fn State(comptime replay_capacity: usize, comptime sent_capacity: usize, com
                 },
             }
             const seconds = id >> 32;
-            if (!allow_time_repair and (seconds > @as(u64, server_now.unix_seconds) + 30 or seconds + 300 < server_now.unix_seconds)) return error.InvalidMessageId;
+            if (!allow_time_repair and
+                (seconds > @as(u64, server_now.unix_seconds) + 30 or
+                    seconds + max_frame_age_seconds < server_now.unix_seconds))
+                return error.InvalidMessageId;
         }
         fn queueAck(self: *Self, id: u64) Error!void {
             for (self.ackIds()) |old| if (old == id) return;
@@ -340,7 +375,15 @@ pub fn State(comptime replay_capacity: usize, comptime sent_capacity: usize, com
                 wire_salt == self.salt
             else
                 self.schedule.select(seconds, wire_salt) != null;
-            if (!trusted and wire_salt != replacement_salt) return error.InvalidSalt;
+            const delayed = !trusted and
+                self.schedule.acceptsDelayed(seconds, wire_salt, server_now.unix_seconds);
+            if (delayed) {
+                // A delayed frame cannot establish a new schedule or repair the session.
+                for (events[0..count]) |event| {
+                    if (event.action != null or event.message == .future_salts)
+                        return error.InvalidSalt;
+                }
+            } else if (!trusted and wire_salt != replacement_salt) return error.InvalidSalt;
             var refreshed = false;
             var rejected = false;
             for (events[0..count]) |event| switch (event.message) {
@@ -348,6 +391,8 @@ pub fn State(comptime replay_capacity: usize, comptime sent_capacity: usize, com
                     const request = next.salt_request orelse return error.UncorrelatedRepair;
                     if (reply.req_msg_id != request.message_id) return error.UncorrelatedRepair;
                     next.schedule = try Schedule.parse(reply, server_now.unix_seconds);
+                    if (replacement_salt == null)
+                        next.schedule.retainPrevious(&self.schedule, server_now.unix_seconds);
                     next.salt_request = null;
                     refreshed = true;
                 },

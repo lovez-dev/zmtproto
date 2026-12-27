@@ -86,6 +86,112 @@ test "future salts rotate by server time and delayed packets never roll back the
     try std.testing.expectEqual(1, state.salt_rotations);
 }
 
+fn refreshSchedule(first_salt: u64) !S {
+    var state = try S.init(9, 7, 1000, t0);
+    var events: [1]client.Event = undefined;
+    var wire: [52]u8 = undefined;
+    const request = try state.allocateSaltRequest(t0);
+    const reply = try scheduleReply(request.message_id.value, &wire);
+    const initial = view((@as(u64, 1000) << 32) | 1, 0, 7, reply);
+    _ = try state.receiveAuthenticated(initial, t0, &events);
+
+    const now = atSecond(1200);
+    try std.testing.expect(try state.needsSalts(now));
+    const refresh = try state.allocateSaltRequest(now);
+    var entries: [32]u8 = undefined;
+    std.mem.writeInt(u32, entries[0..4], 1050, .little);
+    std.mem.writeInt(u32, entries[4..8], 1500, .little);
+    std.mem.writeInt(u64, entries[8..16], first_salt, .little);
+    std.mem.writeInt(u32, entries[16..20], 1450, .little);
+    std.mem.writeInt(u32, entries[20..24], 1900, .little);
+    std.mem.writeInt(u64, entries[24..32], 9, .little);
+    const refreshed = try service.encode(.{ .future_salts = .{
+        .req_msg_id = refresh.message_id.value,
+        .now = 1200,
+        .bytes = &entries,
+    } }, &wire, .{});
+    const packet = view((@as(u64, 1200) << 32) | 1, 0, 8, refreshed);
+    _ = try state.receiveAuthenticated(packet, now, &events);
+    return state;
+}
+
+test "salt refresh keeps the expired window for delayed frames only" {
+    var state = try refreshSchedule(8);
+    var events: [1]client.Event = undefined;
+    var buffer: [20]u8 = undefined;
+    const body = try service.encode(.{ .pong = .{
+        .msg_id = (@as(u64, 1098) << 32) | 4,
+        .ping_id = 5,
+    } }, &buffer, .{});
+    const delayed = view((@as(u64, 1099) << 32) | 1, 0, 7, body);
+    const now = atSecond(1399);
+    const result = try state.receiveAuthenticated(delayed, now, &events);
+    try std.testing.expectEqual(5, result[0].message.pong.ping_id);
+    try std.testing.expectEqual(8, state.salt);
+    try std.testing.expectEqual(8, (try state.allocateSend(now, false)).server_salt);
+    try std.testing.expectEqual(1, state.salt_rotations);
+    try std.testing.expectError(error.Replay, state.receiveAuthenticated(delayed, now, &events));
+
+    const expired = view((@as(u64, 1100) << 32) | 1, 0, 7, body);
+    try std.testing.expectError(
+        error.InvalidSalt,
+        state.receiveAuthenticated(expired, now, &events),
+    );
+    const unknown = view(delayed.header.message_id.value + 4, 0, 6, body);
+    try std.testing.expectError(
+        error.InvalidSalt,
+        state.receiveAuthenticated(unknown, now, &events),
+    );
+    const stale = view(delayed.header.message_id.value + 4, 0, 7, body);
+    try std.testing.expectError(
+        error.InvalidMessageId,
+        state.receiveAuthenticated(stale, atSecond(1400), &events),
+    );
+    try std.testing.expectEqual(0, state.ackIds().len);
+    try std.testing.expectEqual(9, (try state.allocateSend(atSecond(1450), true)).server_salt);
+}
+
+test "salt refresh does not retain old windows across conflicts or explicit corrections" {
+    var events: [1]client.Event = undefined;
+    var buffer: [12]u8 = undefined;
+    const delayed = view((@as(u64, 1099) << 32) | 1, 0, 7, pingBytes(&buffer, 5));
+    const now = atSecond(1201);
+
+    // A replacement for the shared interval breaks continuity with the old schedule.
+    var changed = try refreshSchedule(10);
+    try std.testing.expectError(
+        error.InvalidSalt,
+        changed.receiveAuthenticated(delayed, now, &events),
+    );
+    try std.testing.expectEqual(10, (try changed.allocateSend(now, false)).server_salt);
+
+    var state = try refreshSchedule(8);
+    const sent = try state.allocateSend(now, false);
+    var bytes: [28]u8 = undefined;
+    const repair = try service.encode(.{ .bad_server_salt = .{
+        .bad_msg_id = sent.message_id.value,
+        .bad_msg_seqno = sent.sequence_no,
+        .error_code = 48,
+        .new_server_salt = 11,
+    } }, &bytes, .{});
+    const stale_repair = view(delayed.header.message_id.value, 0, 7, repair);
+    try std.testing.expectError(
+        error.InvalidSalt,
+        state.receiveAuthenticated(stale_repair, now, &events),
+    );
+    try std.testing.expectEqual(8, state.salt);
+    try std.testing.expectEqual(2, state.replay_len);
+
+    const current = view((@as(u64, 1201) << 32) | 1, 0, 11, repair);
+    _ = try state.receiveAuthenticated(current, now, &events);
+    try std.testing.expectError(
+        error.InvalidSalt,
+        state.receiveAuthenticated(delayed, now, &events),
+    );
+    try std.testing.expectEqual(11, (try state.allocateSend(now, false)).server_salt);
+    try std.testing.expect(try state.needsSalts(now));
+}
+
 test "a scheduled change first observed on receive counts once across later sends" {
     var state = try S.init(9, 6, 1000, t0);
     const request = try state.allocateSaltRequest(t0);
