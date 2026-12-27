@@ -27,6 +27,27 @@ const ConnectionRole = enum { control, media, cdn };
 const operation_timeout = 15 * std.time.ns_per_s;
 const poll_interval = 100 * std.time.ns_per_ms;
 
+/// Outer frame type only. Never retain the rejected payload, salt or identifiers.
+pub const SaltFrame = enum {
+    pong,
+    updates,
+    container,
+    rpc_result,
+    other,
+
+    fn classify(body: []const u8) SaltFrame {
+        const tag = std.mem.readInt(u32, body[0..4], .little);
+        if (zmt.api.updates.Updates.isConstructor(tag)) return .updates;
+        const service = zmt.mtproto.service.Constructor;
+        return switch (tag) {
+            @backingInt(service.pong) => .pong,
+            @backingInt(service.msg_container) => .container,
+            @backingInt(service.rpc_result) => .rpc_result,
+            else => .other,
+        };
+    }
+};
+
 fn randomInt(comptime T: type, io: std.Io) std.Io.RandomSecureError!T {
     const bits = @typeInfo(T).int.bits;
     const byte_count = @divCeil(bits, 8);
@@ -71,6 +92,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         scratch: [128]zmt.mtproto.client_session.Event = undefined,
         events: [128]zmt.mtproto.rpc_session.Event = undefined,
         ping: ?struct { message_id: u64, ping_id: u64, deadline: u64 } = null,
+        salt_mismatch: ?SaltFrame = null,
         last_rpc_error: ?i32 = null,
         migration_dc: ?i32 = null,
         retry_after_seconds: ?u32 = null,
@@ -132,8 +154,8 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             }
         }
 
-        /// Serialized synchronous RPC. Results belong to output. No request is
-        /// resent, including a mutation with an ambiguous transport outcome.
+        /// Serialized synchronous RPC. Results belong to output. Only a rejected
+        /// restore-time identity check can retry after a correlated salt correction.
         /// Updates encountered while waiting set notifications_pending; the owner
         /// must resynchronize before clearing that flag. This never advances an
         /// application update cursor. Error details remain valid until next call.
@@ -227,16 +249,23 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                 var result: ?Result(mode) = null;
                 var failure: ?anyerror = null;
                 var salt_rejected = false;
+                var service_corrected = false;
                 for (received) |event| {
                     if (event.message.message == .updates) try self.notify(event.message.message.updates);
                     if (event.message.message == .bad_server_salt) {
                         // The authenticated receive path already validated code 48 and
                         // the sent sequence number, and installed the replacement salt.
-                        if (@TypeOf(wire_query) == zmt.auth.user.VerifySelf and
-                            event.message.message.bad_server_salt.bad_msg_id == request_id)
-                            salt_rejected = true
-                        else
+                        const notice = event.message.message.bad_server_salt;
+                        const may_resume = mode == .sync_page or
+                            @TypeOf(wire_query) == zmt.auth.user.VerifySelf;
+                        if (mode == .sync_page and notice.bad_msg_seqno & 1 == 0) {
+                            // A previous heartbeat or ACK can be rejected during catch-up.
+                            service_corrected = true;
+                        } else if (may_resume and notice.bad_msg_id == request_id) {
+                            salt_rejected = true;
+                        } else {
                             failure = error.ServerRejectedRequest;
+                        }
                     } else if (event.message.message == .bad_msg_notification) {
                         failure = error.ServerRejectedRequest;
                     }
@@ -311,8 +340,11 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                 // before any subsequent receive can replace plaintext storage.
                 try self.acknowledgeUntil(until);
                 if (failure) |err| return err;
+                if (service_corrected and !salt_rejected) return error.ServerSaltChanged;
                 if (salt_rejected) {
                     if (result != null or salt_retries >= 2) return error.ServerRejectedRequest;
+                    // Only follow owns the checkpoint and the reconnect budget.
+                    if (mode == .sync_page) return error.ServerSaltChanged;
                     self.retireRequest(request_id);
                     salt_retries += 1;
                     request_id = try self.request(wire_query, until);
@@ -330,7 +362,8 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         }
 
         /// Wake an idle receiver for scheduled work without imposing that wakeup
-        /// on the ACK of a frame already being processed.
+        /// on the ACK of a frame already being processed. ServerSaltChanged means
+        /// a service send was rejected and the processed frame needs a fresh session.
         pub fn pollUpdatesUntil(self: *Self, wake_at: u64, until: u64) !?usize {
             if (self.notification_active) return error.NotificationReentry;
             if (self.rpc == null or self.rpc.?.pendingCount() != 0) return error.ConnectionNotReady;
@@ -343,15 +376,22 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                 return null;
             };
             var count: usize = 0;
+            var corrected = false;
             for (batch) |event| switch (event.message.message) {
                 .updates => |value| {
                     try self.notify(value);
                     count += 1;
                 },
-                .bad_server_salt, .bad_msg_notification => return error.ServerRejectedRequest,
+                .bad_server_salt => |notice| {
+                    // A rejected heartbeat or ACK has no business side effects.
+                    if (notice.bad_msg_seqno & 1 != 0) return error.ServerRejectedRequest;
+                    corrected = true;
+                },
+                .bad_msg_notification => return error.ServerRejectedRequest,
                 else => {},
             };
             try self.acknowledgeUntil(@min(until, self.now() +| operation_timeout));
+            if (corrected) return error.ServerSaltChanged;
             return count;
         }
 
@@ -848,7 +888,17 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             });
             rpc.session.limits.max_body_bytes = frame_bytes;
             rpc.session.incoming_options.max_decompressed_bytes = expansion_bytes;
-            const events = try rpc.receiveAuthenticatedWithStorage(view, time, self.loop.now(), &self.expanded, &self.scratch, &self.events);
+            const events = rpc.receiveAuthenticatedWithStorage(
+                view,
+                time,
+                self.loop.now(),
+                &self.expanded,
+                &self.scratch,
+                &self.events,
+            ) catch |err| {
+                if (err == error.InvalidSalt) self.salt_mismatch = SaltFrame.classify(view.body);
+                return err;
+            };
             for (events) |event| switch (event.message.message) {
                 .pong => |pong| {
                     const ping = self.ping orelse return error.UnexpectedPong;
@@ -1024,6 +1074,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             self.retry_after_seconds = null;
             self.rpc_error_text_len = 0;
             self.ping = null;
+            self.salt_mismatch = null;
             self.pending = null;
             self.terminal = null;
             self.read_status = null;

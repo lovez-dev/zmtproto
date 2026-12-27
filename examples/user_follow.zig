@@ -191,11 +191,24 @@ fn run(io: std.Io, env: *const Environment, options: Options, counts: *Counts) !
     };
     defer if (local == null) cursor.close(io);
     std.debug.print("User authorization restored. Following updates.\n", .{});
+    var stats: sdk.FollowStats = .{};
+    defer std.debug.print(
+        "Heartbeats {d}, reconnect attempts {d}, salt corrections {d}, " ++
+            "salt mismatches {d}, last mismatch {s}.\n",
+        .{
+            stats.heartbeats,
+            stats.reconnect_attempts,
+            stats.salt_corrections,
+            stats.salt_mismatches,
+            if (stats.last_mismatch) |kind| @tagName(kind) else "none",
+        },
+    );
     // follow establishes the first baseline or catches up from the persisted cursor.
     // Reuse the same metadata so every reconnect also verifies the saved identity.
     _ = try session.follow(.{
         .dir = cursor,
         .user_init = metadata,
+        .stats = &stats,
     }, session.now() +| options.seconds * std.time.ns_per_s);
 }
 

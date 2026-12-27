@@ -30,6 +30,7 @@ pub const cursor_store = @import("client/cursor_store.zig");
 pub const channel_store = @import("client/channel_store.zig");
 pub const ChannelWatch = @import("client/channel_follow.zig").Watch;
 pub const FollowOptions = @import("client/follow.zig").Options;
+pub const FollowStats = @import("client/follow.zig").Stats;
 const session = @import("client/session.zig");
 pub const Session = session.Session;
 pub const SessionWithClient = session.SessionWithClient;

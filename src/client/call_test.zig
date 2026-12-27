@@ -949,6 +949,65 @@ test "an update callback crossing the heartbeat wakeup still sends its ACK" {
     try std.testing.expectEqual(id, ack.msgs_ack.at(0));
 }
 
+test "heartbeat distinguishes an unknown Pong salt from a correlated correction" {
+    const service = zmt.mtproto.service;
+    for ([_]bool{ false, true }) |corrected| {
+        var fixture: Fixture = undefined;
+        try fixture.init();
+        defer fixture.close() catch @panic("loopback cleanup failed");
+        const client = &fixture.client;
+        const end = client.now() + 5 * std.time.ns_per_s;
+        try client.heartbeatUntil(end);
+        var cipher: [256]u8 = undefined;
+        var plaintext: [256]u8 = undefined;
+        var reader: LargeServer = .{
+            .cipher = &cipher,
+            .plaintext = &plaintext,
+            .payload = &.{},
+            .result = &.{},
+            .body = &.{},
+            .frame = &.{},
+        };
+        const frame = try reader.receive(&fixture.server_loop, fixture.peer, end);
+        const ping = (try service.decode(frame.body, .{})).ping;
+        const id = frame.header.message_id.value;
+        var storage: [28]u8 = undefined;
+        const response: service.Message = if (corrected)
+            .{ .bad_server_salt = .{
+                .bad_msg_id = id,
+                .bad_msg_seqno = frame.header.sequence_no,
+                .error_code = 48,
+                .new_server_salt = salt + 1,
+            } }
+        else
+            .{ .pong = .{ .msg_id = id, .ping_id = ping } };
+        const body = try service.encode(response, &storage, .{});
+        const now = try integration.wallTime(std.testing.io);
+        try RestoredServer.sendReply(
+            &fixture.server_loop,
+            fixture.peer,
+            end,
+            session_id,
+            now.unix_seconds,
+            0,
+            body,
+            salt + 1,
+        );
+        if (corrected) {
+            try std.testing.expectError(error.ServerSaltChanged, client.pollUpdates(end));
+            try std.testing.expectEqual(salt + 1, client.rpc.?.session.salt);
+            try std.testing.expect(client.salt_mismatch == null);
+        } else {
+            try std.testing.expectError(error.InvalidSalt, client.pollUpdates(end));
+            try std.testing.expectEqual(salt, client.rpc.?.session.salt);
+            try std.testing.expect(client.salt_mismatch == .pong);
+            try std.testing.expectEqual(0, client.rpc.?.session.replay_len);
+        }
+        try std.testing.expect(client.broken);
+        try expectNoClientBytes(&fixture);
+    }
+}
+
 test "failed update callbacks leave both RPC result and push frames unacknowledged" {
     const Reject = struct {
         fn handle(_: ?*anyopaque, value: zmt.api.updates.Updates) !void {
@@ -1122,9 +1181,11 @@ const RunMode = enum {
     final_frame,
 };
 const stress_count = 256;
+const RecoveryFault = enum { disconnect, unknown_salt, corrected_salt, ack_salt, exhausted };
 const RestoredServer = struct {
     scenario: enum { migration, user, bot } = .migration,
     mode: RunMode = .business,
+    fault: RecoveryFault = .disconnect,
     stop: std.atomic.Value(bool) = .init(false),
     port: std.atomic.Value(u16) = .init(0),
     failure: ?anyerror = null,
@@ -1171,6 +1232,7 @@ const RestoredServer = struct {
         };
         var expected_ack: ?u64 = null;
         var push_ack: ?u64 = null;
+        var last_ack: ?zmt.mtproto.encrypted.Header = null;
         var stale = self.mode == .stale_salt or self.mode == .repeated_salt;
         var index: usize = 0;
         while (index < steps or expected_ack != null) {
@@ -1184,9 +1246,11 @@ const RestoredServer = struct {
             _ = try completion(&loop, deadline);
             var plaintext: [1024]u8 = undefined;
             const now = try integration.wallTime(std.testing.io);
+            const rotated = (self.fault == .corrected_salt or self.fault == .ack_salt) and index >= 2;
+            const expected_salt: u64 = if (rotated) salt + 1 else if (stale) salt - 1 else salt;
             const request = try zmt.mtproto.encrypted.decode(packet[0..length], &auth_key, zmt.crypto.kdf.authKeyId(&auth_key), &plaintext, .{
                 .direction = .client_to_server,
-                .expected_salt = if (stale) salt - 1 else salt,
+                .expected_salt = expected_salt,
                 .expected_session = restored_session,
                 .server_time = now.unix_seconds,
             });
@@ -1201,7 +1265,11 @@ const RestoredServer = struct {
             }
             // Content-related replies can produce a standalone transport ACK.
             if (self.scenario != .migration and request.body.len >= 4 and
-                std.mem.readInt(u32, request.body[0..4], .little) == 0x62d6b459) continue;
+                std.mem.readInt(u32, request.body[0..4], .little) == 0x62d6b459)
+            {
+                last_ack = request.header;
+                continue;
+            }
             var result: [1024]u8 = undefined;
             var writer: zmt.tl.Writer = .{ .output = &result };
             if (index == 0 or (self.mode == .recovery and index == 2)) {
@@ -1227,7 +1295,16 @@ const RestoredServer = struct {
                         .error_code = 48,
                         .new_server_salt = salt,
                     } }, &result, .{});
-                    try sendReply(&loop, peer, deadline, restored_session.?, now.unix_seconds, reply_index, correction);
+                    try sendReply(
+                        &loop,
+                        peer,
+                        deadline,
+                        restored_session.?,
+                        now.unix_seconds,
+                        reply_index,
+                        correction,
+                        salt,
+                    );
                     reply_index += 1;
                     if (self.mode == .repeated_salt and reply_index == 3) break;
                     stale = false;
@@ -1266,6 +1343,39 @@ const RestoredServer = struct {
                 try std.testing.expectEqual(if (index < 4) @as(i32, 10) else 11, query.pts);
                 if (index == 1) {
                     // No RPC response or cursor advance. Only the safe read may repeat.
+                    if (self.fault != .disconnect) {
+                        const hint = zmt.api.constructor_ids.updatesTooLong;
+                        const rejected = if (self.fault == .ack_salt)
+                            last_ack orelse return error.MissingAck
+                        else
+                            request.header;
+                        const correct = self.fault == .corrected_salt or self.fault == .ack_salt;
+                        const notice: []const u8 = if (correct)
+                            try zmt.mtproto.service.encode(.{ .bad_server_salt = .{
+                                .bad_msg_id = rejected.message_id.value,
+                                .bad_msg_seqno = rejected.sequence_no,
+                                .error_code = 48,
+                                .new_server_salt = salt + 1,
+                            } }, &result, .{})
+                        else
+                            &std.mem.toBytes(std.mem.nativeToLittle(u32, hint));
+                        try sendReply(
+                            &loop,
+                            peer,
+                            deadline,
+                            restored_session.?,
+                            now.unix_seconds,
+                            reply_index,
+                            notice,
+                            salt + 1,
+                        );
+                        // The rejected frame must never be acknowledged on this session.
+                        var byte: [1]u8 = undefined;
+                        _ = try loop.recv(peer, &byte, .{ .deadline = deadline });
+                        var done: [1]mox.types.Completion = undefined;
+                        try std.testing.expectEqual(1, try loop.poll(&done, .{ .until = deadline }));
+                        try std.testing.expectEqual(mox.types.Status.eof, done[0].status);
+                    }
                     try loop.close(peer, .cancel, 0);
                     _ = try completion(&loop, deadline);
                     peer = try acceptClient(&loop, listener, deadline);
@@ -1321,7 +1431,13 @@ const RestoredServer = struct {
                 .result = try writer.written(),
             } }, &body, .{});
             const id = restored_session.?;
-            try sendReply(&loop, peer, deadline, id, now.unix_seconds, reply_index, rpc);
+            const seconds = now.unix_seconds;
+            if (self.fault == .exhausted and index == 2) {
+                // Fail the reconnect identity read with a second mismatched packet.
+                try sendReply(&loop, peer, deadline, id, seconds, reply_index, rpc, salt + 1);
+                break;
+            }
+            try sendReply(&loop, peer, deadline, id, seconds, reply_index, rpc, expected_salt);
             if (self.mode == .stress or self.mode == .final_frame or
                 (self.mode != .business and self.mode != .recovery and index == 0))
                 expected_ack = (@as(u64, now.unix_seconds) << 32) | (1 + 4 * reply_index);
@@ -1335,7 +1451,7 @@ const RestoredServer = struct {
                     try channelMessage(&writer, pts, "hint");
                     for ([_]i32{ pts, 1, 1002 }) |v| try writer.writeInt(i32, v);
                     const frame = try writer.written();
-                    try sendReply(&loop, peer, deadline, id, now.unix_seconds, reply_index, frame);
+                    try sendReply(&loop, peer, deadline, id, seconds, reply_index, frame, salt);
                     reply_index += 1;
                 }
             }
@@ -1350,7 +1466,16 @@ const RestoredServer = struct {
                     try writer.writeString("live");
                     for ([_]i32{ pts, 1, 1005 }) |v| try writer.writeInt(i32, v);
                     const frame = try writer.written();
-                    try sendReply(&loop, peer, deadline, id, now.unix_seconds, reply_index, frame);
+                    try sendReply(
+                        &loop,
+                        peer,
+                        deadline,
+                        id,
+                        seconds,
+                        reply_index,
+                        frame,
+                        expected_salt,
+                    );
                     reply_index += 1;
                 }
             }
@@ -1367,7 +1492,7 @@ const RestoredServer = struct {
                 try writer.writeString("received");
                 for ([_]i32{ pts, 1, 1006 }) |v| try writer.writeInt(i32, v);
                 const push = try writer.written();
-                try sendReply(&loop, peer, deadline, id, now.unix_seconds, reply_index, push);
+                try sendReply(&loop, peer, deadline, id, seconds, reply_index, push, salt);
                 // The baseline and the live push must be acknowledged separately, in order.
                 if (self.mode == .final_frame)
                     push_ack = (@as(u64, now.unix_seconds) << 32) | (1 + 4 * reply_index);
@@ -1382,7 +1507,8 @@ const RestoredServer = struct {
             if (done[0].status == .eof) break;
             if (done[0].status != .ok) return error.UnexpectedIoFailure;
             if (done[0].bytes == 0) break;
-            if (self.mode != .business and self.mode != .recovery and self.mode != .channel)
+            if (self.fault == .exhausted or
+                (self.mode != .business and self.mode != .recovery and self.mode != .channel))
                 return error.UnexpectedClientBytes;
         }
     }
@@ -1559,19 +1685,21 @@ const RestoredServer = struct {
         seconds: u32,
         index: usize,
         body: []const u8,
+        server_salt: u64,
     ) !void {
         var ciphertext: [1280]u8 = undefined;
+        const constructor = zmt.mtproto.service.Constructor;
+        const seq: i32 = switch (std.mem.readInt(u32, body[0..4], .little)) {
+            @backingInt(constructor.bad_server_salt), @backingInt(constructor.pong) => 0,
+            else => @intCast(1 + 2 * index),
+        };
         const encrypted = try zmt.mtproto.encrypted.encode(.{
             .auth_key_id = zmt.crypto.kdf.authKeyId(&auth_key),
             .header = .{
-                .server_salt = salt,
+                .server_salt = server_salt,
                 .session_id = session,
                 .message_id = .{ .value = (@as(u64, seconds) << 32) | (1 + 4 * index) },
-                .sequence_no = if (std.mem.readInt(u32, body[0..4], .little) ==
-                    @backingInt(zmt.mtproto.service.Constructor.bad_server_salt))
-                    0
-                else
-                    @intCast(1 + 2 * index),
+                .sequence_no = seq,
             },
             .body = body,
         }, &auth_key, .server_to_client, &@as([32]u8, @splat(0x88)), &ciphertext);
@@ -1707,6 +1835,16 @@ test "follow restores account identity and repairs gaps without duplicate global
     try runSession(true, .recovery);
 }
 
+test "follow rejects unknown salts and resumes only from verified salt corrections" {
+    try runScenario(false, .recovery, .unknown_salt);
+    try runScenario(false, .recovery, .corrected_salt);
+    try runScenario(true, .recovery, .ack_salt);
+}
+
+test "follow stops on a second mismatch during the last allowed identity restore" {
+    try runScenario(false, .recovery, .exhausted);
+}
+
 test "follow acknowledges a live frame after its text callback crosses the listening deadline" {
     try runSession(false, .final_frame);
 }
@@ -1832,6 +1970,7 @@ fn exerciseFollow(
     session: *TestSession,
     bot: bool,
     metadata: zmt.api.connection.Init,
+    fault: RecoveryFault,
     deadline: u64,
 ) !void {
     const Capture = struct {
@@ -1877,13 +2016,32 @@ fn exerciseFollow(
             .dir = tmp.dir,
         }, deadline));
     }
-    const current = try session.follow(.{
+    var stats: integration.FollowStats = .{ .heartbeats = 99 };
+    const options: integration.FollowOptions = .{
         .dir = tmp.dir,
         .user_init = if (bot) null else metadata,
+        .stats = &stats,
         .max_frames = 3,
         .retry = .{ .max_attempts = 1 },
-    }, deadline);
+    };
+    if (fault == .exhausted) {
+        try std.testing.expectError(error.InvalidSalt, session.follow(options, deadline));
+        try std.testing.expectEqual(1, stats.reconnect_attempts);
+        try std.testing.expectEqual(2, stats.salt_mismatches);
+        try std.testing.expect(stats.last_mismatch == .rpc_result);
+        try std.testing.expect(session.identity() == null);
+        try std.testing.expectEqual(10, (try store.load(binding)).?.pts);
+        try std.testing.expect(capture.pages == 0 and capture.next_id == 11);
+        return;
+    }
+    const current = try session.follow(options, deadline);
     try std.testing.expect(current.pts == 14 and current.seq == 4 and current.date == 1005);
+    try std.testing.expectEqual(integration.FollowStats{
+        .reconnect_attempts = 1,
+        .salt_mismatches = @intFromBool(fault == .unknown_salt),
+        .salt_corrections = @intFromBool(fault == .corrected_salt or fault == .ack_salt),
+        .last_mismatch = if (fault == .unknown_salt) .updates else null,
+    }, stats);
     try std.testing.expectEqualDeep(current, (try store.load(binding)).?);
     try std.testing.expect(capture.pages == 2 and capture.next_id == 15);
     try std.testing.expectEqual(@as(i64, 200), session.identity().?.id());
@@ -1980,9 +2138,14 @@ fn checkSessionDownload(
 }
 
 fn runSession(bot: bool, mode: RunMode) !void {
+    try runScenario(bot, mode, .disconnect);
+}
+
+fn runScenario(bot: bool, mode: RunMode, fault: RecoveryFault) !void {
     var server: RestoredServer = .{
         .scenario = if (bot) .bot else .user,
         .mode = mode,
+        .fault = fault,
     };
     const thread = try std.Thread.spawn(.{}, RestoredServer.entry, .{&server});
     var joined = false;
@@ -2051,7 +2214,7 @@ fn runSession(bot: bool, mode: RunMode) !void {
     }
     if (mode != .business) {
         if (mode == .recovery) {
-            try exerciseFollow(&session, bot, metadata, deadline);
+            try exerciseFollow(&session, bot, metadata, fault, deadline);
         } else if (mode == .final_frame) {
             try exerciseFinalFrame(&session, metadata);
         } else if (mode == .channel or mode == .reject_channel) {
