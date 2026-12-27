@@ -1034,6 +1034,7 @@ pub fn SessionWithClient(comptime Client: type) type {
         /// Drive global and configured channel recovery on the owning thread. No business
         /// operation is retried. After a stream error, close before reusing the session.
         pub fn follow(self: *Self, options: follower.Options, until: u64) !messages.State {
+            if (options.stats) |stats| stats.* = .{};
             const account = try self.ready();
             try options.validate(self.api_id, account == .bot);
             errdefer self.phase = .closing;

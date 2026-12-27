@@ -2016,6 +2016,12 @@ test "session blocks account operations before login and supports reuse after ca
     try std.testing.expectEqualDeep(network, aux.client.network);
     const deadline = session.now() + 10 * std.time.ns_per_s;
     try std.testing.expectError(error.ConnectionNotReady, session.heartbeat());
+    var stats: integration.FollowStats = .{ .salt_rotations = 1 };
+    try std.testing.expectError(error.ConnectionNotReady, session.follow(.{
+        .dir = std.Io.Dir.cwd(),
+        .stats = &stats,
+    }, deadline));
+    try std.testing.expectEqual(integration.FollowStats{}, stats);
     try std.testing.expectError(error.ConnectionNotReady, session.getContacts(&.{}, deadline));
     try std.testing.expectError(error.ConnectionNotReady, session.joinInvite("", deadline));
     try std.testing.expectError(error.ConnectionNotReady, session.editAdmin(.{
@@ -2262,6 +2268,13 @@ fn exerciseFollow(
         }, deadline));
     }
     var stats: integration.FollowStats = .{ .heartbeats = 99 };
+    try std.testing.expectError(error.InvalidPageLimit, session.follow(.{
+        .dir = tmp.dir,
+        .stats = &stats,
+        .max_pages = 0,
+    }, deadline));
+    try std.testing.expectEqual(integration.FollowStats{}, stats);
+    stats.heartbeats = 99;
     const options: integration.FollowOptions = .{
         .dir = tmp.dir,
         .user_init = if (bot) null else metadata,

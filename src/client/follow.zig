@@ -30,7 +30,7 @@ pub const Options = struct {
     /// Required for users. Borrowed for identity verification after reconnect.
     user_init: ?zmt.api.connection.Init = null,
     retry: reconnect.Policy = .{},
-    /// Reset on entry to the follow loop. Read after follow returns, including on error.
+    /// Reset before validation. Read after follow returns, including on error.
     stats: ?*Stats = null,
     max_pages: u16 = 64,
     /// Stop after this many live frames, including service frames. Zero runs
@@ -347,7 +347,6 @@ fn pause(client: anytype, policy: reconnect.Policy, failures: u8, until: u64) !v
 /// Reconnect only within this call. Preserve the verified identity and use
 /// fresh MTProto sessions; do not retain the login password, token or code.
 pub fn run(session: anytype, options: Options, until: u64) !sync.State {
-    if (options.stats) |stats| stats.* = .{};
     const account = session.identity().?;
     const binding: cursors.Binding = .{
         .api_id = session.api_id,
