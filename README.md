@@ -17,9 +17,12 @@ Use Zig 0.17.1. The default core tests need no external dependency or network. E
 Run the [standalone consumer](examples/consumer/consumer.zig) from the repository root.
 It formats a message, creates and destroys an idle runtime and routes a synthetic
 Bot command. It needs no Telegram credentials or network access.
+The [core-only consumer](examples/consumer/core.zig) uses the default SDK options to
+encode a history request and decode a cached result without Mox.
 
 ```sh
 zig build --build-file examples/consumer/build.zig test -Doptimize=safe
+zig build --build-file examples/consumer/build.zig test -Dcore-only=true -Doptimize=safe
 ```
 
 To use the SDK in an existing Zig project, choose a reviewed commit, replace
@@ -303,12 +306,36 @@ try recordProgress(current);
 ```
 
 - Use one private, single-writer directory per account. With no saved cursor, the first successful `updates.getState` establishes a baseline, **not** a history import. Later calls recover from the last saved global pts/qts/date/seq. A different API ID, account or account kind must not reuse that directory. This is not an authorization file or a defense against malicious edits or rollback.
-- Transient transport failures and server salt changes share one reconnect budget. The loop drains the old connection, restores the in-memory authorization on a fresh session, verifies the same identity and requests differences. The first attempt is immediate. Later attempts use capped exponential backoff and jitter. Cancellation, flood waits, migration, failed callbacks and storage errors stop the loop. No business RPC is replayed. After a stream error, close the session and retain storage until cleanup succeeds.
+- Transient transport failures, including a disconnect partway through a TCP
+  frame, and salt changes share one reconnect budget. The first attempt is
+  immediate. Later attempts use capped exponential backoff and jitter. Each
+  attempt drains the old connection, restores the in-memory authorization,
+  verifies the same identity and requests differences. Cancellation, flood
+  waits, migration, failed callbacks and storage errors stop the loop. No
+  business RPC is replayed. After a stream error, close the session and retain
+  storage until cleanup succeeds.
+- By default, `retry.max_attempts` (1–16, default 4) applies to the whole call.
+  To allow recovery from isolated outages during a long run, set
+  `.retry = .{ .reset_after_ns = 5 * std.time.ns_per_min }`. The minimum is
+  one minute. The interval starts after initial catch-up on each connection.
+  A failure after that interval gets a fresh budget and immediate first retry.
+  Failed identity checks and incomplete initial catch-up never replenish it.
 - At the first 30-second heartbeat, the client requests up to three server salt windows with [`get_future_salts`](https://core.telegram.org/mtproto/service_messages#request-for-several-future-salts). Short calls on the same connection share this timer. A refresh is due within five minutes of the last expiry, with at least one minute between requests on that connection. Only one request can be outstanding. Its 15-second timeout also applies during difference recovery.
-- The client keeps the verified schedule in memory for this session. It sends with the newest salt valid at the message timestamp and accepts either advertised salt during an overlap. A delayed packet cannot roll back the outgoing salt. A fresh session starts from the last verified salt and obtains its own schedule.
+- The client sends with the newest salt valid at the message timestamp and
+  accepts either advertised salt during an overlap. After a consistent refresh
+  it may retain one expired window for delayed packets sent within that window
+  and at most five minutes old. These packets cannot change the schedule or
+  repair the session. A fresh session starts from the last verified salt and
+  obtains its own schedule.
 - An unexpected salt causes the whole packet to be discarded before delivery, ACK or cursor advancement. A correlated `bad_server_salt` for a service send or current sync read supplies a verified replacement. When the reconnect budget runs out, `follow` returns `InvalidSalt` for a mismatch, `ServerSaltChanged` for this correction or `SaltScheduleExpired` when no scheduled salt covers a send.
 - Pass a caller-owned `zmtproto_mox.FollowStats` in `.stats`. Each call resets it
-  before connection and option checks. Inspect it after return for heartbeats, reconnect attempts, salt requests,
+  before connection and option checks. `reconnect_attempts` counts attempts
+  across all budgets. `recoveries` counts those that completed verification
+  and catch-up. `last_failure` records the latest retryable failure stage,
+  even when the budget is exhausted. `timeouts` and `last_timeout` track
+  timeout failures separately. These stages describe the operation that
+  failed and cannot identify the underlying network cause.
+  Other counters cover heartbeats, salt requests,
   schedules received, rotations, corrections, mismatches and the last mismatched
   frame type. `salt_rotations` counts changes to a later advertised window within
   a connection. Initial schedules, explicit corrections and revisiting a window
@@ -331,7 +358,11 @@ On startup, reconnect, global recovery or a newer channel hint, `follow` queries
 
 #### Read-only user example
 
-[examples/user_follow.zig](examples/user_follow.zig) restores an existing SDK user authorization and calls `Session.follow`. It prints only incoming text and edit counts, not message contents or account IDs. With no arguments it stays offline.
+[examples/user_follow.zig](examples/user_follow.zig) restores an existing SDK user
+authorization and calls `Session.follow` with a five-minute retry reset interval.
+It prints incoming text and edit counts, connection statistics and failure
+stages. Message contents and account IDs stay private. With no arguments it
+stays offline.
 
 ```sh
 zig build build-user-follow -Dwith-mox=true -Doptimize=safe
@@ -902,13 +933,20 @@ Configure credentials in the process environment:
 | `ZMTPROTO_ALLOWED_USER_ID` | Positive numeric user ID allowed to receive echoes; required by `--echo`, not read for `--echo-first` |
 | `ZMTPROTO_STATE_DIR` | Explicit directory for the encrypted authorization, cursor and reply checkpoint; may also be passed with `--state-dir` |
 
-Keep credentials out of source files and arguments. The example reads only process environment variables and does not load an env file automatically. A local env file can be kept under the ignored `out/` directory and loaded by your shell. Logs contain connection state, numeric error codes, and confirmation IDs; message text, reply bodies and credentials are omitted.
+Export credentials privately in the process environment before starting the example.
+Keep them out of source files, command arguments and shell history. The example
+does not load an env file. Logs include connection state, numeric error codes
+and confirmation counts.
 
-Export those variables in your shell before starting the example. Store an env file under the ignored `out/` directory and source it with your shell, for example `set -a; . out/bot-test.env; set +a` on POSIX or a small `Get-Content` loop on Windows; the file must contain literal `NAME=value` lines and is never executed as code. Always pass an explicit state directory with `--state-dir` or `ZMTPROTO_STATE_DIR` so long-lived application data stays separate from build and test output.
+Use a private directory outside the checkout. Each checkpoint binds the Bot,
+echo mode and allowed user. Changing these settings on an existing directory
+can return `CheckpointConfigMismatch`. Keep the original checkpoint for
+reconciliation. These POSIX examples use separate directories for each mode.
 
 ```sh
-ZMTPROTO_API_ID=42 ZMTPROTO_API_HASH=... ZMTPROTO_BOT_TOKEN=... ZMTPROTO_ALLOWED_USER_ID=123 \
-  zig build run-bot-echo -Dwith-mox=true -Doptimize=safe -- --echo --state-dir /path/to/state
+umask 077
+state="$HOME/.local/state/zmtproto"
+mkdir -p "$state"
 ```
 
 Build without connecting:
@@ -920,19 +958,22 @@ zig build build-bot-echo -Dwith-mox=true -Doptimize=safe
 Listen without sending replies:
 
 ```sh
-zig build run-bot-echo -Dwith-mox=true -Doptimize=safe -- --listen
+unset ZMTPROTO_ALLOWED_USER_ID
+zig build run-bot-echo -Dwith-mox=true -Doptimize=safe -- --listen --state-dir "$state/listen"
 ```
 
 For a temporary test Bot, use `--echo-first` without an allowed user ID. It reuses a listener's saved authorization if present, starts at the current update state and leaves the existing checkpoint unchanged. After `Bot ready`, send a new private text. Only the first non-empty incoming private text gets a reply, even if several arrive together. The process exits on confirmation or timeout (120 seconds by default, including when duration is zero). Group and channel messages are ignored.
 
 ```sh
-zig build run-bot-echo -Dwith-mox=true -Doptimize=safe -- --echo-first --state-dir /path/to/state
+zig build run-bot-echo -Dwith-mox=true -Doptimize=safe -- --echo-first --state-dir "$state/listen"
 ```
 
-After setting the allowed user ID, echo that user's incoming private text:
+Only a listener checkpoint created without an allowed user ID works with
+`--echo-first`. Stop the listener first. For regular echo, export
+`ZMTPROTO_ALLOWED_USER_ID` and use a separate directory.
 
 ```sh
-zig build run-bot-echo -Dwith-mox=true -Doptimize=safe -- --echo
+zig build run-bot-echo -Dwith-mox=true -Doptimize=safe -- --echo --state-dir "$state/echo"
 ```
 
 The allowed user must have started the Bot. The example resolves only this user's peer information; full User objects in subsequent updates can refresh its access hash. Hashes from `min` User objects are not cached. Other senders, groups, channels, outgoing messages and edits cannot create replies. Replies contain the original plain text, with webpage previews disabled; text formatting is not copied.
@@ -940,7 +981,7 @@ The allowed user must have started the Bot. The example resolves only this user'
 For a bounded live check, stop after one confirmed reply or two minutes:
 
 ```sh
-zig build run-bot-echo -Dwith-mox=true -Doptimize=safe -- --echo --max-replies 1 --duration 120
+zig build run-bot-echo -Dwith-mox=true -Doptimize=safe -- --echo --state-dir "$state/echo" --max-replies 1 --duration 120
 ```
 
 | Option | Behavior |
@@ -1025,12 +1066,17 @@ Build the optional tool without performing a Telegram action:
 zig build build-file-transfer -Dwith-mox=true -Doptimize=safe
 ```
 
-Initialize the Bot checkpoint first and stop that Bot process. With the same credential environment and allowed user, request a transfer explicitly:
+Initialize the [Bot example](#bot-example) in regular echo mode and stop that
+process. Keep the same credentials and allowed user. Store journals, downloads
+and source images in private directories outside your checkout.
 
 ```sh
-zig build run-file-transfer -Dwith-mox=true -- upload .state/bot .state/photo ./photo.jpg photo "Caption"
-zig build run-file-transfer -Dwith-mox=true -- album .state/bot .state/album ./one.jpg ./two.jpg
-zig build run-file-transfer -Dwith-mox=true -- download .state/bot .state/download 123 ./downloads result.bin
+umask 077
+state="$HOME/.local/state/zmtproto"
+mkdir -p "$state/downloads"
+zig build run-file-transfer -Dwith-mox=true -- upload "$state/echo" "$state/photo" "$state/photo.jpg" photo "Caption"
+zig build run-file-transfer -Dwith-mox=true -- album "$state/echo" "$state/album" "$state/one.jpg" "$state/two.jpg"
+zig build run-file-transfer -Dwith-mox=true -- download "$state/echo" "$state/download" 123 "$state/downloads" result.bin
 ```
 
 CLI downloads currently select document messages. Create the target directory first; existing files are never overwritten. The library accepts other typed file locations, including photos. `ZMTPROTO_TRANSFER_SECONDS` sets a 1–86400 second overall deadline (default 3600).
@@ -1127,14 +1173,23 @@ An explicitly built and invoked probe uploads one deterministic document to the 
 zig build run-media-probe -Dwith-mox=true -Dwith-auth-probe=true -Doptimize=safe
 ```
 
-The target must be a real Telegram user who has already contacted the bot; an unauthorized or unknown ID cannot receive the document. The server's `rpc_result` is the success signal. Supported photo, document and webpage-preview replies expose the sent message ID. The probe reports any remaining response-decoding boundary separately from server acceptance. Re-running `importBotAuthorization` repeatedly triggers Telegram's `HTTP 420 FLOOD_WAIT_*`; wait for the server-supplied cooldown between runs.
+The recipient must have contacted the bot first. A successful `rpc_result` confirms
+server acceptance even when the reply cannot be fully decoded. The probe reports
+progress and errors without printing peer, file or message IDs or server text.
+Repeated `importBotAuthorization` calls can trigger `FLOOD_WAIT_*` (RPC code 420).
+Wait for the server-supplied cooldown between runs.
 
 ### Live channel difference probe (opt-in)
 
 The channel probe subscribes to Bot updates and reports aggregate counts.
-It tries to restore a matching authorization from `ZMTPROTO_STATE_DIR` when supplied.
-If no usable snapshot is loaded, the probe authorizes the Bot with its token.
-Repeated authorizations can trigger a flood wait.
+Export `ZMTPROTO_API_ID`, `ZMTPROTO_API_HASH` and `ZMTPROTO_BOT_TOKEN` in the
+process environment. The probe never loads a local env file. Set `ZMTPROTO_DC`
+to the Bot's main DC for new authorizations (default 5 for this probe).
+To reuse a checkpoint, stop the Bot and set `ZMTPROTO_STATE_DIR` to its directory.
+Use the same `ZMTPROTO_ALLOWED_USER_ID` as the Bot, or leave it unset if the
+listener had no allowed user. The probe holds the directory lock while running.
+A missing, locked or mismatched checkpoint stops the probe. Only omit the
+directory to authorize a fresh session. Repeated logins can trigger a flood wait.
 
 Set `ZMTPROTO_PROBE_CHANNEL` privately to `<channel_id>:<access_hash>` to start
 without waiting for a live push. The probe requests a difference starting at

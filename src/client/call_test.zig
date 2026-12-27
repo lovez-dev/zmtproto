@@ -1301,10 +1301,61 @@ const RunMode = enum {
     reject_middleware,
     transient_gap,
     reject_transient,
+    first_queries,
+    slow_first_queries,
+    wrong_first_bot,
+    reject_first_query,
+    correction_before_identity,
+    correction_after_identity,
+    login_ack_first,
+    login_ack_last,
+    login_import_rejected,
+    login_identity_rejected,
+    restore_queries,
+    reject_restored_query,
+    wrong_restored_bot,
     final_frame,
+    final_difference,
+    final_channel_difference,
 };
+
+fn freshBotLogin(mode: RunMode) bool {
+    return switch (mode) {
+        .login_ack_first, .login_ack_last, .login_import_rejected, .login_identity_rejected => true,
+        else => false,
+    };
+}
+
+fn initialBotRestore(mode: RunMode) bool {
+    return switch (mode) {
+        .first_queries,
+        .slow_first_queries,
+        .wrong_first_bot,
+        .reject_first_query,
+        .correction_before_identity,
+        .correction_after_identity,
+        => true,
+        else => false,
+    };
+}
+
+fn pushesDuringRestore(mode: RunMode) bool {
+    return switch (mode) {
+        .restore_queries, .reject_restored_query, .wrong_restored_bot => true,
+        else => false,
+    };
+}
+
 const stress_count = 256;
-const RecoveryFault = enum { disconnect, unknown_salt, corrected_salt, ack_salt, exhausted };
+const RecoveryFault = enum {
+    disconnect,
+    truncated_frame,
+    unknown_salt,
+    corrected_salt,
+    ack_salt,
+    restore_salt,
+    exhausted,
+};
 const RestoredServer = struct {
     tunnel: ?integration.proxy.Kind = null,
     scenario: enum { migration, user, bot } = .migration,
@@ -1351,23 +1402,38 @@ const RestoredServer = struct {
         const community_index = account_index + accounts.count(bot);
         // Recovery: verify, lose a difference request, re-verify, then return
         // sliced history, a gap, authoritative catch-up and a final live frame.
+        const restore_queries = pushesDuringRestore(self.mode);
+        const initial = initialBotRestore(self.mode);
+        const login = freshBotLogin(self.mode);
         const steps = if (self.scenario == .migration)
             2
         else switch (self.mode) {
             .business => community_index + community.count(bot),
             .recovery => 6,
+            .restore_queries, .final_channel_difference => 4,
+            .reject_restored_query, .wrong_restored_bot => 3,
             .channel => 5,
-            .reject_channel, .reject_middleware => 3,
+            .reject_channel, .reject_middleware, .final_difference => 3,
             .transient_gap => 3,
             .reject_transient => 2,
             .stress => stress_count + 1,
+            .first_queries,
+            .slow_first_queries,
+            .wrong_first_bot,
+            .reject_first_query,
+            .correction_before_identity,
+            .correction_after_identity,
+            => 1,
             .stale_salt, .repeated_salt => 1,
+            .login_import_rejected => 1,
+            .login_ack_first, .login_ack_last, .login_identity_rejected => 2,
             .cancel, .eof, .reject_page, .final_frame => 2,
         };
         var expected_ack: ?u64 = null;
         var push_ack: ?u64 = null;
         var last_ack: ?zmt.mtproto.encrypted.Header = null;
         var stale = self.mode == .stale_salt or self.mode == .repeated_salt;
+        var corrected_session: ?u64 = null;
         var index: usize = 0;
         while (index < steps or expected_ack != null) {
             var prefix: [1]u8 = undefined;
@@ -1380,7 +1446,9 @@ const RestoredServer = struct {
             _ = try completion(&loop, deadline);
             var plaintext: [1024]u8 = undefined;
             const now = try integration.wallTime(std.testing.io);
-            const rotated = (self.fault == .corrected_salt or self.fault == .ack_salt) and index >= 2;
+            const rotated = corrected_session != null or
+                (login and index == 2) or
+                ((self.fault == .corrected_salt or self.fault == .ack_salt) and index >= 2);
             const expected_salt: u64 = if (rotated) salt + 1 else if (stale) salt - 1 else salt;
             const request = try zmt.mtproto.encrypted.decode(packet[0..length], &auth_key, zmt.crypto.kdf.authKeyId(&auth_key), &plaintext, .{
                 .direction = .client_to_server,
@@ -1391,9 +1459,17 @@ const RestoredServer = struct {
             restored_session = request.header.session_id;
             if (expected_ack) |message_id| {
                 const ack = try zmt.mtproto.service.decode(request.body, .{});
-                try std.testing.expect(ack == .msgs_ack and ack.msgs_ack.count() == 1);
+                try std.testing.expect(ack == .msgs_ack and ack.msgs_ack.count() > 0);
                 try std.testing.expectEqual(message_id, ack.msgs_ack.at(0));
-                expected_ack = push_ack;
+                if (login) last_ack = request.header;
+                const verifying = initial or (self.mode == .restore_queries and index == 3);
+                if (verifying and push_ack != null and ack.msgs_ack.count() == 2) {
+                    try std.testing.expectEqual(push_ack.?, ack.msgs_ack.at(1));
+                    expected_ack = null;
+                } else {
+                    try std.testing.expectEqual(1, ack.msgs_ack.count());
+                    expected_ack = push_ack;
+                }
                 push_ack = null;
                 continue;
             }
@@ -1406,28 +1482,37 @@ const RestoredServer = struct {
             }
             var result: [1024]u8 = undefined;
             var writer: zmt.tl.Writer = .{ .output = &result };
-            if (index == 0 or (self.mode == .recovery and index == 2)) {
+            if (login) {
+                try self.answerBotLogin(index, request.body, &writer);
+            } else if (index == 0 or ((self.mode == .recovery or restore_queries) and index == 2)) {
                 if (first_session) |old| try std.testing.expect(old != restored_session.?);
                 var reader: zmt.tl.Reader = .{ .input = request.body };
                 if (self.scenario != .user)
                     try std.testing.expectEqual(@as(u32, 0xbf9459b7), try reader.readInt(u32));
-                try std.testing.expectEqual(@as(u32, 0xda9b0d0d), try reader.readInt(u32));
-                try std.testing.expectEqual(@as(i32, 238), try reader.readInt(i32));
-                try std.testing.expectEqual(@as(u32, 0xc1cd5ea9), try reader.readInt(u32));
-                try std.testing.expectEqual(@as(u32, 0), try reader.readInt(u32));
-                try std.testing.expectEqual(@as(i32, 123), try reader.readInt(i32));
-                for (0..6) |_| _ = try reader.readBytes(256);
+                try expectInit(&reader);
                 const users = try zmt.api.full.UsersGetUsers.decodePrefix(&reader, .{});
                 try reader.finish();
                 try std.testing.expectEqual(@as(u32, 1), users.id.count);
                 var iterator = users.id.iterator();
                 try std.testing.expect((try iterator.next()).? == .inputUserSelf);
-                if (stale or self.mode == .repeated_salt) {
+                if (corrected_session != null and corrected_session == restored_session) {
+                    // The retry proves the correction was accepted before this session failed.
+                    try loop.close(peer, .cancel, 0);
+                    _ = try completion(&loop, deadline);
+                    peer = try self.acceptClient(&loop, listener, deadline);
+                    restored_session = null;
+                    reply_index = 0;
+                    continue;
+                }
+                const correct_restore = self.fault == .restore_salt and index == 2 and
+                    corrected_session == null;
+                if (stale or self.mode == .repeated_salt or correct_restore) {
+                    const new_salt = if (correct_restore) salt + 1 else salt;
                     const correction = try zmt.mtproto.service.encode(.{ .bad_server_salt = .{
                         .bad_msg_id = request.header.message_id.value,
                         .bad_msg_seqno = request.header.sequence_no,
                         .error_code = 48,
-                        .new_server_salt = salt,
+                        .new_server_salt = new_salt,
                     } }, &result, .{});
                     try sendReply(
                         &loop,
@@ -1437,21 +1522,47 @@ const RestoredServer = struct {
                         now.unix_seconds,
                         reply_index,
                         correction,
-                        salt,
+                        new_salt,
                     );
                     reply_index += 1;
                     if (self.mode == .repeated_salt and reply_index == 3) break;
                     stale = false;
+                    if (correct_restore) corrected_session = restored_session;
                     continue;
                 }
                 if (self.scenario != .migration) {
-                    try self.writeSelf(&writer);
+                    if (initial or (restore_queries and index == 2)) {
+                        // A separate frame must survive the next receive but wait for identity.
+                        try botGap(&writer, false);
+                        const push = try writer.written();
+                        try sendReply(
+                            &loop,
+                            peer,
+                            deadline,
+                            restored_session.?,
+                            now.unix_seconds,
+                            reply_index,
+                            push,
+                            salt,
+                        );
+                        if (self.mode == .restore_queries or self.mode == .first_queries or
+                            self.mode == .slow_first_queries)
+                            expected_ack = (@as(u64, now.unix_seconds) << 32) |
+                                (1 + 4 * reply_index);
+                        reply_index += 1;
+                        writer.position = 0;
+                    }
+                    const wrong_bot = self.mode == .wrong_first_bot or
+                        (index == 2 and self.mode == .wrong_restored_bot);
+                    try self.writeSelf(&writer, if (wrong_bot) 201 else 200);
                 } else {
                     try writer.writeInt(u32, 0x2144ca19);
                     try writer.writeInt(i32, 303);
                     try writer.writeString("USER_MIGRATE_3");
                 }
-            } else if (self.mode == .channel or self.mode == .reject_channel) {
+            } else if (self.mode == .channel or self.mode == .reject_channel or
+                self.mode == .final_channel_difference)
+            {
                 try channelAnswer(index, request.body, &writer);
             } else if (self.mode == .transient_gap or self.mode == .reject_transient) {
                 if (index == 1) {
@@ -1464,7 +1575,9 @@ const RestoredServer = struct {
                     try std.testing.expectEqual(1000, query.date);
                     try recoveryPage(&writer, 5);
                 }
-            } else if (self.mode == .reject_page or self.mode == .reject_middleware) {
+            } else if (self.mode == .reject_page or self.mode == .reject_middleware or
+                self.mode == .final_difference)
+            {
                 const query = try zmt.api.full.UpdatesGetDifference.decode(request.body, .{});
                 try std.testing.expectEqual(if (index == 1) @as(i32, 10) else 11, query.pts);
                 try recoveryPage(&writer, if (index == 1) 3 else 5);
@@ -1483,12 +1596,18 @@ const RestoredServer = struct {
                 }
                 try writer.writeInt(u32, 0xa56c2a3e);
                 for ([_]i32{ @intCast(index), 0, 1000, 2, 0 }) |v| try writer.writeInt(i32, v);
-            } else if (self.mode == .recovery) {
+            } else if (self.mode == .recovery or restore_queries) {
                 const query = try zmt.api.full.UpdatesGetDifference.decode(request.body, .{});
-                try std.testing.expectEqual(if (index < 4) @as(i32, 10) else 11, query.pts);
+                const expected_pts: i32 = if (restore_queries or index >= 4) 11 else 10;
+                try std.testing.expectEqual(expected_pts, query.pts);
                 if (index == 1) {
                     // No RPC response or cursor advance. Only the safe read may repeat.
-                    if (self.fault != .disconnect) {
+                    if (self.fault == .truncated_frame) {
+                        // Advertise 32 words on the abridged transport, then close mid-payload.
+                        const partial = &[_]u8{ 0x20, 1, 2 };
+                        _ = try loop.sendAll(peer, partial, .{ .deadline = deadline });
+                        _ = try completion(&loop, deadline);
+                    } else if (self.fault != .disconnect and self.fault != .restore_salt) {
                         const hint = zmt.api.constructor_ids.updatesTooLong;
                         const rejected = if (self.fault == .ack_salt)
                             last_ack orelse return error.MissingAck
@@ -1530,7 +1649,7 @@ const RestoredServer = struct {
                     index += 1;
                     continue;
                 }
-                try recoveryPage(&writer, index);
+                try recoveryPage(&writer, if (restore_queries) 5 else index);
             } else if (self.scenario != .migration) {
                 if (index < query_index) {
                     try self.answerRead(index, request.body, &writer);
@@ -1600,12 +1719,67 @@ const RestoredServer = struct {
                 try sendReply(&loop, peer, deadline, id, seconds, reply_index, rpc, salt + 1);
                 break;
             }
+            if (self.mode == .login_import_rejected or
+                (self.mode == .login_identity_rejected and index == 1))
+            {
+                const rejection = try zmt.mtproto.service.encode(.{ .bad_server_salt = .{
+                    .bad_msg_id = request.header.message_id.value,
+                    .bad_msg_seqno = request.header.sequence_no,
+                    .error_code = 48,
+                    .new_server_salt = salt + 1,
+                } }, &result, .{});
+                try sendReply(&loop, peer, deadline, id, seconds, reply_index, rejection, salt);
+                break; // Require EOF without any retry.
+            }
+            if (login and index == 1) {
+                const first = self.mode == .login_ack_first;
+                writer.position = 0;
+                const mixed = try identityWithCorrection(
+                    &writer,
+                    last_ack orelse return error.MissingAck,
+                    rpc,
+                    seconds,
+                    first,
+                );
+                try sendReply(&loop, peer, deadline, id, seconds, reply_index + 2, mixed, salt);
+                expected_ack = (@as(u64, seconds) << 32) | @as(u64, if (first) 9 else 5);
+                index += 1;
+                continue;
+            }
+            if (self.mode == .correction_before_identity or
+                self.mode == .correction_after_identity)
+            {
+                writer.position = 0;
+                const conflict = try identityWithCorrection(
+                    &writer,
+                    request.header,
+                    rpc,
+                    seconds,
+                    self.mode == .correction_before_identity,
+                );
+                try sendReply(
+                    &loop,
+                    peer,
+                    deadline,
+                    id,
+                    seconds,
+                    reply_index + 2,
+                    conflict,
+                    salt,
+                );
+                break;
+            }
             try sendReply(&loop, peer, deadline, id, seconds, reply_index, rpc, expected_salt);
+            if (initial and self.mode != .first_queries and self.mode != .slow_first_queries) break;
             if (self.mode == .stress or self.mode == .final_frame or
+                self.mode == .final_difference or self.mode == .final_channel_difference or
                 self.mode == .transient_gap or self.mode == .reject_transient or
+                (self.mode == .restore_queries and index == 3) or
                 (self.mode == .reject_middleware and index == 1) or
-                (self.mode != .business and self.mode != .recovery and index == 0))
+                (!initial and self.mode != .business and self.mode != .recovery and index == 0))
                 expected_ack = (@as(u64, now.unix_seconds) << 32) | (1 + 4 * reply_index);
+            if (initial or (self.mode == .restore_queries and index == 2))
+                push_ack = (@as(u64, now.unix_seconds) << 32) | (1 + 4 * reply_index);
             reply_index += 1;
             if ((self.mode == .transient_gap or self.mode == .reject_transient) and index == 1) {
                 writer.position = 0;
@@ -1656,9 +1830,14 @@ const RestoredServer = struct {
             }
             index += 1;
             if (index == steps and self.scenario != .migration and
-                (self.mode == .business or self.mode == .final_frame))
+                (self.mode == .business or self.mode == .final_frame or
+                    self.mode == .restore_queries))
             {
-                const pts: i32 = if (self.mode == .final_frame) 2 else 19;
+                const pts: i32 = switch (self.mode) {
+                    .final_frame => 2,
+                    .restore_queries => 13, // A duplicate live frame ends the one-frame poll.
+                    else => 19,
+                };
                 writer.position = 0;
                 try writer.writeInt(u32, 0x313bc7f8); // updateShortMessage
                 try writer.writeInt(u32, 0);
@@ -1668,8 +1847,8 @@ const RestoredServer = struct {
                 for ([_]i32{ pts, 1, 1006 }) |v| try writer.writeInt(i32, v);
                 const push = try writer.written();
                 try sendReply(&loop, peer, deadline, id, seconds, reply_index, push, salt);
-                // The baseline and the live push must be acknowledged separately, in order.
-                if (self.mode == .final_frame)
+                // The RPC result and the final live push need distinct ACKs, in order.
+                if (self.mode == .final_frame or self.mode == .restore_queries)
                     push_ack = (@as(u64, now.unix_seconds) << 32) | (1 + 4 * reply_index);
             }
         }
@@ -1774,6 +1953,73 @@ const RestoredServer = struct {
         for (0..3) |_| try w.writeVectorHeader(0);
     }
 
+    fn expectInit(reader: *zmt.tl.Reader) !void {
+        try std.testing.expectEqual(@as(u32, 0xda9b0d0d), try reader.readInt(u32));
+        try std.testing.expectEqual(@as(i32, 238), try reader.readInt(i32));
+        try std.testing.expectEqual(@as(u32, 0xc1cd5ea9), try reader.readInt(u32));
+        try std.testing.expectEqual(@as(u32, 0), try reader.readInt(u32));
+        try std.testing.expectEqual(@as(i32, 123), try reader.readInt(i32));
+        for (0..6) |_| _ = try reader.readBytes(256);
+    }
+
+    fn answerBotLogin(
+        self: *const RestoredServer,
+        index: usize,
+        body: []const u8,
+        writer: *zmt.tl.Writer,
+    ) !void {
+        var reader: zmt.tl.Reader = .{ .input = body };
+        try std.testing.expectEqual(@as(u32, 0xbf9459b7), try reader.readInt(u32));
+        if (index == 1) return self.answerRead(index, body[reader.position..], writer);
+
+        try expectInit(&reader);
+        const login = try zmt.api.full.AuthImportBotAuthorization.decodePrefix(&reader, .{});
+        try reader.finish();
+        try std.testing.expectEqual(123, login.api_id);
+        try std.testing.expectEqualStrings("200:fixture", login.bot_auth_token);
+        try (zmt.api.full.AuthAuthorization{ .authorization = .{
+            .flags = 0,
+            .user = .{ .user = .{
+                .flags = 1 << 14,
+                .flags2 = 0,
+                .id = 200,
+                .bot = true,
+                .bot_info_version = 1,
+            } },
+        } }).encode(writer);
+    }
+
+    fn identityWithCorrection(
+        writer: *zmt.tl.Writer,
+        request: zmt.mtproto.encrypted.Header,
+        rpc: []const u8,
+        seconds: u32,
+        correction_first: bool,
+    ) ![]const u8 {
+        const service = zmt.mtproto.service;
+        var storage: [28]u8 = undefined;
+        const correction = try service.encode(.{ .bad_server_salt = .{
+            .bad_msg_id = request.message_id.value,
+            .bad_msg_seqno = request.sequence_no,
+            .error_code = 48,
+            .new_server_salt = salt + 1,
+        } }, &storage, .{});
+        try writer.writeInt(u32, @backingInt(service.Constructor.msg_container));
+        try writer.writeInt(i32, 2);
+        // The first reply or pending query already used message ID suffix 1 and sequence 1.
+        for (0..2) |index| {
+            const repair = (index == 0) == correction_first;
+            const part = if (repair) correction else rpc;
+            const correction_seq: i32 = if (correction_first) 2 else 4;
+            try writer.writeInt(u64, (@as(u64, seconds) << 32) | (5 + 4 * index));
+            try writer.writeInt(i32, if (repair) correction_seq else 3);
+            try writer.writeInt(i32, @intCast(part.len));
+            @memcpy(writer.output[writer.position..][0..part.len], part);
+            writer.position += part.len;
+        }
+        return writer.written();
+    }
+
     fn botGap(writer: *zmt.tl.Writer, skip_seq: bool) !void {
         const full = zmt.api.full;
         // Start from pts=11, seq=2 and skip one step in exactly one counter.
@@ -1844,13 +2090,13 @@ const RestoredServer = struct {
         const state: [5]i32 = if (slice) .{ 11, 0, 1001, 0, 0 } else .{ 13, 0, 1004, 4, 0 };
         for (state) |v| try w.writeInt(i32, v);
     }
-    fn writeSelf(self: *const RestoredServer, writer: *zmt.tl.Writer) !void {
+    fn writeSelf(self: *const RestoredServer, writer: *zmt.tl.Writer, id: i64) !void {
         try writer.writeVectorHeader(1);
         try writer.writeInt(u32, 0xb1b8cc83); // user
         const bot_flag: u32 = if (self.scenario == .bot) 1 << 14 else 0;
         try writer.writeInt(u32, (1 << 10) | (1 << 1) | bot_flag);
         try writer.writeInt(u32, 0);
-        try writer.writeInt(i64, 200);
+        try writer.writeInt(i64, id);
         try writer.writeString("Fixture");
         if (self.scenario == .bot) try writer.writeInt(i32, 1); // bot_info_version
     }
@@ -1868,7 +2114,7 @@ const RestoredServer = struct {
                 try std.testing.expectEqual(@as(u32, 1), query.id.count);
                 var it = query.id.iterator();
                 try std.testing.expect((try it.next()).? == .inputUserSelf);
-                try self.writeSelf(w);
+                try self.writeSelf(w, 200);
             },
             2 => {
                 const query = try full.ContactsResolveUsername.decode(body, .{});
@@ -1949,6 +2195,7 @@ const RestoredServer = struct {
         const constructor = zmt.mtproto.service.Constructor;
         const seq: i32 = switch (std.mem.readInt(u32, body[0..4], .little)) {
             @backingInt(constructor.bad_server_salt), @backingInt(constructor.pong) => 0,
+            @backingInt(constructor.msg_container) => 4,
             else => @intCast(1 + 2 * index),
         };
         const encrypted = try zmt.mtproto.encrypted.encode(.{
@@ -2090,7 +2337,7 @@ test "session blocks account operations before login and supports reuse after ca
         .dir = std.Io.Dir.cwd(),
         .stats = &stats,
     }, deadline));
-    try std.testing.expectEqual(integration.FollowStats{}, stats);
+    try expectFollowStats(.{}, stats);
     try std.testing.expectError(error.ConnectionNotReady, session.getContacts(&.{}, deadline));
     try std.testing.expectError(error.ConnectionNotReady, session.joinInvite("", deadline));
     try std.testing.expectError(error.ConnectionNotReady, session.editAdmin(.{
@@ -2150,6 +2397,10 @@ test "follow restores account identity and repairs gaps without duplicate global
     try runSession(true, .recovery);
 }
 
+test "follow resumes from its committed cursor after EOF mid-frame" {
+    try runScenario(false, .recovery, .truncated_frame);
+}
+
 test "follow negotiates the configured proxy before each encrypted connection" {
     try runVia(false, .recovery, .disconnect, .socks5);
     try runVia(true, .recovery, .disconnect, .http_connect);
@@ -2161,6 +2412,10 @@ test "follow rejects unknown salts and resumes only from verified salt correctio
     try runScenario(true, .recovery, .ack_salt);
 }
 
+test "follow carries a verified salt into the next reconnect after identity retry disconnects" {
+    try runScenario(false, .recovery, .restore_salt);
+}
+
 test "follow stops on a second mismatch during the last allowed identity restore" {
     try runScenario(false, .recovery, .exhausted);
 }
@@ -2169,36 +2424,88 @@ test "follow acknowledges a live frame after its text callback crosses the liste
     try runSession(false, .final_frame);
 }
 
-fn exerciseFinalFrame(session: *TestSession, metadata: zmt.api.connection.Init) !void {
+test "follow ACKs global difference after its text callback crosses the listening deadline" {
+    try runSession(false, .final_difference);
+}
+
+test "follow ACKs channel difference after its text callback crosses the listening deadline" {
+    try runSession(false, .final_channel_difference);
+}
+
+fn exerciseFinalFrame(
+    session: *TestSession,
+    metadata: zmt.api.connection.Init,
+    mode: RunMode,
+) !void {
     const Delay = struct {
         client: *Client,
         until: u64,
-        seen: bool = false,
+        remaining: []const i32,
 
         fn text(raw: ?*anyopaque, value: integration.events.Text) !void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
-            try std.testing.expect(!self.seen and self.client.now() < self.until);
-            try std.testing.expectEqual(52, value.id);
+            try std.testing.expect(self.remaining.len != 0 and self.client.now() < self.until);
+            try std.testing.expectEqual(self.remaining[0], value.id);
+            self.remaining = self.remaining[1..];
+            if (self.remaining.len != 0) return;
             try waitForDeadline(self.client, self.until);
             // The slow handler still owns the frame when the receive window closes.
             try std.testing.expectEqual(1, self.client.rpc.?.session.ackIds().len);
-            self.seen = true;
         }
     };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const previous = session.handlers;
     defer session.handlers = previous;
-    var delay: Delay = .{ .client = &session.client, .until = session.now() + std.time.ns_per_s };
+    const account: integration.cursor_store.Binding = .{
+        .api_id = 123,
+        .account_id = 200,
+        .bot = false,
+    };
+    const store: integration.cursor_store.Store = .{ .io = std.testing.io, .dir = tmp.dir };
+    if (mode != .final_frame)
+        try store.save(account, .{ .pts = 10, .qts = 0, .date = 1000, .seq = 2, .unread_count = 0 });
+    var delay: Delay = .{
+        .client = &session.client,
+        .until = session.now() + std.time.ns_per_s,
+        .remaining = switch (mode) {
+            .final_frame => &.{52},
+            .final_difference => &.{ 11, 12, 13 },
+            .final_channel_difference => &.{ 21, 22 },
+            else => unreachable,
+        },
+    };
     session.handlers = .{ .context = &delay, .on_text = Delay.text };
-    const current = try session.follow(.{ .dir = tmp.dir, .user_init = metadata }, delay.until);
-    try std.testing.expect(delay.seen and session.now() >= delay.until);
+    const current = try session.follow(.{
+        .dir = tmp.dir,
+        .user_init = metadata,
+        .channels = if (mode == .final_channel_difference) &.{.{
+            .peer = .{ .channel = .{ .id = 77, .access_hash = -71 } },
+            .initial_pts = 20,
+        }} else &.{},
+    }, delay.until);
+    try std.testing.expect(delay.remaining.len == 0 and session.now() >= delay.until);
+    try std.testing.expect(session.now() < delay.until + std.time.ns_per_s);
     try std.testing.expect(!session.client.broken);
     try std.testing.expectEqual(0, session.client.rpc.?.session.ackIds().len);
-    try std.testing.expectEqual(2, current.pts);
-    const store: integration.cursor_store.Store = .{ .io = std.testing.io, .dir = tmp.dir };
-    const saved = try store.load(.{ .api_id = 123, .account_id = 200, .bot = false });
-    try std.testing.expectEqualDeep(current, saved.?);
+    try std.testing.expectEqual(0, session.client.rpc.?.pendingCount());
+    try std.testing.expectEqualDeep(current, (try store.load(account)).?);
+    switch (mode) {
+        .final_frame => try std.testing.expectEqual(2, current.pts),
+        .final_difference => try std.testing.expectEqual(13, current.pts),
+        .final_channel_difference => {
+            try std.testing.expect(current.pts == 10 and current.seq == 3);
+            const channels: integration.channel_store.Store = .{
+                .io = std.testing.io,
+                .dir = tmp.dir,
+            };
+            try std.testing.expectEqual(22, (try channels.load(.{
+                .account = account,
+                .channel_id = 77,
+            })).?);
+        },
+        else => unreachable,
+    }
 }
 
 test "follow recovers a channel gap from saved pts without duplicate texts or global pts changes" {
@@ -2286,6 +2593,22 @@ fn exerciseChannels(
         try std.testing.expectEqual(24, (try store.load(binding)).?);
     }
 }
+
+fn expectFollowStats(expected: integration.FollowStats, actual: integration.FollowStats) !void {
+    try std.testing.expectEqual(expected.heartbeats, actual.heartbeats);
+    try std.testing.expectEqual(expected.salt_requests, actual.salt_requests);
+    try std.testing.expectEqual(expected.salt_schedules, actual.salt_schedules);
+    try std.testing.expectEqual(expected.salt_rotations, actual.salt_rotations);
+    try std.testing.expectEqual(expected.reconnect_attempts, actual.reconnect_attempts);
+    try std.testing.expectEqual(expected.recoveries, actual.recoveries);
+    try std.testing.expectEqual(expected.timeouts, actual.timeouts);
+    try std.testing.expectEqual(expected.last_timeout, actual.last_timeout);
+    try std.testing.expectEqual(expected.last_failure, actual.last_failure);
+    try std.testing.expectEqual(expected.salt_mismatches, actual.salt_mismatches);
+    try std.testing.expectEqual(expected.salt_corrections, actual.salt_corrections);
+    try std.testing.expectEqual(expected.last_mismatch, actual.last_mismatch);
+}
+
 fn exerciseFollow(
     session: *TestSession,
     bot: bool,
@@ -2342,18 +2665,23 @@ fn exerciseFollow(
         .stats = &stats,
         .max_pages = 0,
     }, deadline));
-    try std.testing.expectEqual(integration.FollowStats{}, stats);
+    try expectFollowStats(.{}, stats);
     stats.heartbeats = 99;
     const options: integration.FollowOptions = .{
         .dir = tmp.dir,
         .user_init = if (bot) null else metadata,
         .stats = &stats,
         .max_frames = 3,
-        .retry = .{ .max_attempts = 1 },
+        .retry = .{
+            .max_attempts = if (fault == .restore_salt) 2 else 1,
+            .initial_delay_ns = std.time.ns_per_ms,
+        },
     };
     if (fault == .exhausted) {
         try std.testing.expectError(error.InvalidSalt, session.follow(options, deadline));
         try std.testing.expectEqual(1, stats.reconnect_attempts);
+        try std.testing.expectEqual(0, stats.recoveries);
+        try std.testing.expect(stats.last_failure == .identity);
         try std.testing.expectEqual(2, stats.salt_mismatches);
         try std.testing.expect(stats.last_mismatch == .rpc_result);
         try std.testing.expect(session.identity() == null);
@@ -2363,8 +2691,10 @@ fn exerciseFollow(
     }
     const current = try session.follow(options, deadline);
     try std.testing.expect(current.pts == 14 and current.seq == 4 and current.date == 1005);
-    try std.testing.expectEqual(integration.FollowStats{
-        .reconnect_attempts = 1,
+    try expectFollowStats(.{
+        .reconnect_attempts = options.retry.max_attempts,
+        .recoveries = 1,
+        .last_failure = if (fault == .restore_salt) .identity else .difference,
         .salt_mismatches = @intFromBool(fault == .unknown_salt),
         .salt_corrections = @intFromBool(fault == .corrected_salt or fault == .ack_salt),
         .last_mismatch = if (fault == .unknown_salt) .updates else null,
@@ -2541,6 +2871,19 @@ fn runVia(bot: bool, mode: RunMode, fault: RecoveryFault, tunnel: ?integration.p
         .system_version = "test",
     };
     try std.testing.expect(session.identity() == null);
+    if (initialBotRestore(mode) or freshBotLogin(mode)) {
+        if (freshBotLogin(mode)) {
+            try session.client.openSaved(&saved.authorization);
+            try exerciseBotLogin(&session.client, mode, deadline);
+        } else {
+            try exerciseFirstRestore(&session, &saved.authorization, mode, deadline);
+        }
+        try session.close();
+        thread.join();
+        joined = true;
+        if (server.failure) |failure| return failure;
+        return;
+    }
     if (bot) {
         try session.restoreBot(&saved.authorization, 123, 200, deadline);
         try std.testing.expectEqual(@as(i64, 200), session.identity().?.bot);
@@ -2563,10 +2906,14 @@ fn runVia(bot: bool, mode: RunMode, fault: RecoveryFault, tunnel: ?integration.p
     if (mode != .business) {
         if (mode == .recovery) {
             try exerciseFollow(&session, bot, metadata, fault, deadline);
-        } else if (mode == .transient_gap or mode == .reject_transient) {
-            try exerciseBotGap(&session, mode == .reject_transient, deadline);
-        } else if (mode == .final_frame) {
-            try exerciseFinalFrame(&session, metadata);
+        } else if (mode == .transient_gap or mode == .reject_transient or
+            pushesDuringRestore(mode))
+        {
+            try exerciseBotGap(&session, mode, deadline);
+        } else if (mode == .final_frame or mode == .final_difference or
+            mode == .final_channel_difference)
+        {
+            try exerciseFinalFrame(&session, metadata, mode);
         } else if (mode == .channel or mode == .reject_channel) {
             try exerciseChannels(&session, metadata, mode == .reject_channel, deadline);
         } else {
@@ -2723,6 +3070,147 @@ test "follow routes the first page and stops before ACK or reconnect on middlewa
     try runSession(true, .reject_middleware);
 }
 
+test "authorizeBotWithQueries accepts identity alongside a correction for the import ACK" {
+    try runSession(true, .login_ack_first);
+    try runSession(true, .login_ack_last);
+}
+
+test "authorizeBotWithQueries does not resend a rejected import or identity request" {
+    try runSession(true, .login_import_rejected);
+    try runSession(true, .login_identity_rejected);
+}
+
+fn exerciseBotLogin(client: *Client, mode: RunMode, deadline: u64) !void {
+    var storage: [256]u8 = undefined;
+    var pending: integration.events.RestoreQueries = .{
+        .handlers = .{},
+        .writer = .{ .output = &storage },
+    };
+    const result = client.authorizeBotWithQueries(.{
+        .api_id = 123,
+        .api_hash = &@as([32]u8, @splat('0')),
+        .bot_token = "200:fixture",
+    }, deadline, &pending);
+    if (mode == .login_import_rejected or mode == .login_identity_rejected) {
+        try std.testing.expectError(error.ServerRejectedRequest, result);
+        try std.testing.expect(client.account_id == null);
+    } else {
+        try std.testing.expectEqual(200, try result);
+        try std.testing.expectEqual(200, client.account_id.?);
+    }
+    try std.testing.expectEqual(salt + 1, client.rpc.?.session.salt);
+    try std.testing.expectEqual(0, client.rpc.?.pendingCount());
+    try std.testing.expectEqual(0, client.rpc.?.session.ackIds().len);
+}
+
+test "restoreBot delivers pending queries in order after the first identity check" {
+    try runSession(true, .first_queries);
+}
+
+test "restoreBot flushes held ACKs after a query callback crosses the verification deadline" {
+    try runSession(true, .slow_first_queries);
+}
+
+test "restoreBot rejects a different bot without delivering or acknowledging pending queries" {
+    try runSession(true, .wrong_first_bot);
+}
+
+test "restoreBot does not acknowledge pending queries when a handler fails" {
+    try runSession(true, .reject_first_query);
+}
+
+test "restoreBot rejects conflicting salt and identity replies without delivery or ACK" {
+    try runSession(true, .correction_before_identity);
+    try runSession(true, .correction_after_identity);
+}
+
+fn exerciseFirstRestore(
+    session: *TestSession,
+    saved: *const zmt.auth.saved.Authorization,
+    mode: RunMode,
+    deadline: u64,
+) !void {
+    const Capture = struct {
+        session: *TestSession,
+        reject: bool,
+        wait_until: ?u64 = null,
+        count: usize = 0,
+
+        fn check(self: *@This(), expected: usize) !void {
+            try std.testing.expectEqual(expected, self.count);
+            const identity = self.session.identity() orelse return error.MissingBotIdentity;
+            try std.testing.expectEqual(200, identity.bot);
+            try std.testing.expectError(error.NotificationReentry, self.session.close());
+            try std.testing.expectError(error.NotificationReentry, self.session.poll(0));
+            try std.testing.expectEqual(2, self.session.client.rpc.?.session.ackIds().len);
+            self.count += 1;
+        }
+
+        fn button(raw: ?*anyopaque, value: integration.events.Callback) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try self.check(0);
+            try std.testing.expectEqual(501, value.query_id);
+            try std.testing.expectEqualStrings("button", value.data.?);
+        }
+
+        fn lookup(raw: ?*anyopaque, value: integration.events.InlineQuery) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try self.check(1);
+            try std.testing.expectEqual(502, value.query_id);
+            try std.testing.expectEqualStrings("lookup", value.query);
+            if (self.reject) return error.HandlerRejected;
+            if (self.wait_until) |until| {
+                try std.testing.expect(self.session.now() < until);
+                try waitForDeadline(&self.session.client, until);
+                try std.testing.expectEqual(2, self.session.client.rpc.?.session.ackIds().len);
+            }
+        }
+    };
+    var capture: Capture = .{ .session = session, .reject = mode == .reject_first_query };
+    const previous = session.handlers;
+    defer session.handlers = previous;
+    session.handlers = .{
+        .context = &capture,
+        .on_callback = Capture.button,
+        .on_inline_query = Capture.lookup,
+    };
+
+    if (mode == .slow_first_queries) capture.wait_until = session.now() + std.time.ns_per_s;
+    const result = session.restoreBot(saved, 123, 200, capture.wait_until orelse deadline);
+    if (mode == .first_queries or mode == .slow_first_queries) {
+        try result;
+        if (capture.wait_until) |until| try std.testing.expect(session.now() < until + std.time.ns_per_s);
+        try std.testing.expectEqual(200, session.identity().?.bot);
+        try std.testing.expectEqual(2, capture.count);
+        try std.testing.expectEqual(0, session.client.rpc.?.session.ackIds().len);
+    } else {
+        const expected = switch (mode) {
+            .wrong_first_bot => error.UnexpectedBotIdentity,
+            .reject_first_query => error.HandlerRejected,
+            .correction_before_identity,
+            .correction_after_identity,
+            => error.ConflictingBotVerification,
+            else => unreachable,
+        };
+        try std.testing.expectError(expected, result);
+        try std.testing.expect(session.identity() == null);
+        try std.testing.expectEqual(@as(usize, if (capture.reject) 2 else 0), capture.count);
+    }
+    try std.testing.expectEqual(0, session.client.rpc.?.pendingCount());
+}
+
+test "follow restores bot queries in order before fetching the missed messages" {
+    try runSession(true, .restore_queries);
+}
+
+test "follow restores bot queries without ACK or another reconnect after handler failure" {
+    try runSession(true, .reject_restored_query);
+}
+
+test "follow restores bot queries only after the expected bot identity is verified" {
+    try runSession(true, .wrong_restored_bot);
+}
+
 test "follow delivers transient bot queries across a pts gap and recovers texts by difference" {
     try runSession(true, .transient_gap);
 }
@@ -2731,14 +3219,18 @@ test "follow stops on transient bot query failure across a seq gap without ACK o
     try runSession(true, .reject_transient);
 }
 
-fn exerciseBotGap(session: *TestSession, reject: bool, deadline: u64) !void {
+fn exerciseBotGap(session: *TestSession, mode: RunMode, deadline: u64) !void {
     const Capture = struct {
+        session: *TestSession,
         reject: bool,
         queries: usize = 0,
         next_text: i32 = 12,
 
         fn button(raw: ?*anyopaque, value: integration.events.Callback) !void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const account = self.session.identity() orelse return error.MissingVerifiedIdentity;
+            try std.testing.expectEqual(200, account.bot);
+            try std.testing.expectError(error.NotificationReentry, self.session.close());
             try std.testing.expectEqual(0, self.queries);
             try std.testing.expectEqual(501, value.query_id);
             try std.testing.expectEqualStrings("button", value.data.?);
@@ -2768,7 +3260,9 @@ fn exerciseBotGap(session: *TestSession, reject: bool, deadline: u64) !void {
     const store: integration.cursor_store.Store = .{ .io = std.testing.io, .dir = tmp.dir };
     const previous = session.handlers;
     defer session.handlers = previous;
-    var capture: Capture = .{ .reject = reject };
+    const restoring = pushesDuringRestore(mode);
+    const reject = mode == .reject_transient or mode == .reject_restored_query;
+    var capture: Capture = .{ .session = session, .reject = reject };
     session.handlers = .{
         .context = &capture,
         .on_callback = Capture.button,
@@ -2776,20 +3270,42 @@ fn exerciseBotGap(session: *TestSession, reject: bool, deadline: u64) !void {
         .on_text = Capture.text,
     };
 
+    const binding: integration.cursor_store.Binding = .{
+        .api_id = 123,
+        .account_id = 200,
+        .bot = true,
+    };
+    const baseline: zmt.api.messages.State = .{
+        .pts = 11,
+        .qts = 0,
+        .date = 1000,
+        .seq = 2,
+        .unread_count = 0,
+    };
+    if (restoring) try store.save(binding, baseline);
+
     var stats: integration.FollowStats = .{};
-    const result = session.follow(.{ .dir = tmp.dir, .stats = &stats, .max_frames = 1 }, deadline);
-    const saved = (try store.load(.{ .api_id = 123, .account_id = 200, .bot = true })).?;
+    const result = session.follow(.{
+        .dir = tmp.dir,
+        .stats = &stats,
+        .max_frames = 1,
+        .retry = .{ .max_attempts = 2, .initial_delay_ns = std.time.ns_per_ms },
+    }, deadline);
+    const saved = (try store.load(binding)).?;
+    try std.testing.expectEqual(@intFromBool(restoring), stats.reconnect_attempts);
+    if (mode == .wrong_restored_bot) {
+        try std.testing.expectError(error.UnexpectedBotIdentity, result);
+        try std.testing.expect(session.identity() == null);
+        try std.testing.expectEqualDeep(baseline, saved);
+        try std.testing.expectEqual(0, capture.queries);
+        try std.testing.expectEqual(12, capture.next_text);
+        return;
+    }
     if (reject) {
         try std.testing.expectError(error.ConnectionClosed, result);
         try std.testing.expect(session.client.broken);
         try std.testing.expectEqual(12, capture.next_text);
-        try std.testing.expectEqualDeep(zmt.api.messages.State{
-            .pts = 11,
-            .qts = 0,
-            .date = 1000,
-            .seq = 2,
-            .unread_count = 0,
-        }, saved);
+        try std.testing.expectEqualDeep(baseline, saved);
     } else {
         try std.testing.expectEqualDeep(try result, saved);
         try std.testing.expectEqual(13, saved.pts);
@@ -2797,7 +3313,6 @@ fn exerciseBotGap(session: *TestSession, reject: bool, deadline: u64) !void {
         try std.testing.expectEqual(14, capture.next_text);
     }
     try std.testing.expectEqual(2, capture.queries);
-    try std.testing.expectEqual(0, stats.reconnect_attempts);
 }
 
 const RoutedTexts = struct {

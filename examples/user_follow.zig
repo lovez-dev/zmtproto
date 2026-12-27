@@ -182,12 +182,17 @@ fn run(io: std.Io, env: *const Environment, options: Options, counts: *Counts) !
     std.debug.print("User authorization restored. Following updates.\n", .{});
     var stats: sdk.FollowStats = .{};
     defer std.debug.print(
-        "Heartbeats {d}, reconnect attempts {d}, salt requests {d}, " ++
+        "Heartbeats {d}, reconnect attempts {d}, recoveries {d}, last failure {s}, " ++
+            "timeouts {d}, last timeout {s}, salt requests {d}, " ++
             "schedules received {d}, scheduled rotations {d}, salt corrections {d}, " ++
             "salt mismatches {d}, last mismatch {s}.\n",
         .{
             stats.heartbeats,
             stats.reconnect_attempts,
+            stats.recoveries,
+            if (stats.last_failure) |stage| @tagName(stage) else "none",
+            stats.timeouts,
+            if (stats.last_timeout) |stage| @tagName(stage) else "none",
             stats.salt_requests,
             stats.salt_schedules,
             stats.salt_rotations,
@@ -201,6 +206,7 @@ fn run(io: std.Io, env: *const Environment, options: Options, counts: *Counts) !
     _ = try session.follow(.{
         .dir = cursor,
         .user_init = metadata,
+        .retry = .{ .reset_after_ns = 5 * std.time.ns_per_min },
         .stats = &stats,
     }, session.now() +| options.seconds * std.time.ns_per_s);
 }

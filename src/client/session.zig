@@ -190,6 +190,25 @@ pub fn SessionWithClient(comptime Client: type) type {
             self.client.on_notification = dispatch;
         }
 
+        fn publishBot(
+            self: *Self,
+            api_id: i32,
+            bot_id: i64,
+            queries: *events.RestoreQueries,
+            until: u64,
+        ) !void {
+            self.api_id = api_id;
+            try self.publish(.{ .bot = bot_id });
+            if (queries.writer.position == 0) return;
+            errdefer self.client.broken = true;
+            {
+                self.client.notification_active = true;
+                defer self.client.notification_active = false;
+                try queries.deliver();
+            }
+            try self.client.acknowledgeUntil(until +| std.time.ns_per_s);
+        }
+
         /// Only close is valid after terminal authorization or transport failure.
         pub fn connectBot(self: *Self, dc: i32, credentials: auth.bot.Credentials, until: u64) !void {
             try self.idle(until);
@@ -197,9 +216,13 @@ pub fn SessionWithClient(comptime Client: type) type {
             self.client.open_deadline = until;
             defer self.client.open_deadline = null;
             try self.client.open(dc);
-            const id = try self.client.authorizeBotUntil(credentials, until);
-            self.api_id = credentials.api_id;
-            try self.publish(.{ .bot = id });
+            var queries: events.RestoreQueries = .{
+                .handlers = self.handlers,
+                .writer = .{ .output = &self.scratch },
+            };
+            defer std.crypto.secureZero(u8, &self.scratch);
+            const id = try self.client.authorizeBotWithQueries(credentials, until, &queries);
+            try self.publishBot(credentials.api_id, id, &queries, until);
         }
 
         pub fn restoreBot(
@@ -207,6 +230,18 @@ pub fn SessionWithClient(comptime Client: type) type {
             saved: *const auth.saved.Authorization,
             api_id: i32,
             bot_id: i64,
+            until: u64,
+        ) !void {
+            try self.resumeBot(saved, api_id, bot_id, null, null, until);
+        }
+
+        fn resumeBot(
+            self: *Self,
+            saved: *const auth.saved.Authorization,
+            api_id: i32,
+            bot_id: i64,
+            previous: ?messages.State,
+            failed: ?*bool,
             until: u64,
         ) !void {
             if (api_id <= 0 or bot_id <= 0) {
@@ -218,9 +253,15 @@ pub fn SessionWithClient(comptime Client: type) type {
             self.client.open_deadline = until;
             defer self.client.open_deadline = null;
             try self.client.openSaved(saved);
-            try self.client.verifyBotUntil(api_id, bot_id, until);
-            self.api_id = api_id;
-            try self.publish(.{ .bot = bot_id });
+            var queries: events.RestoreQueries = .{
+                .handlers = self.handlers,
+                .previous = previous,
+                .failed = failed,
+                .writer = .{ .output = &self.scratch },
+            };
+            defer std.crypto.secureZero(u8, &self.scratch);
+            try self.client.verifyBotWithQueries(api_id, bot_id, until, &queries);
+            try self.publishBot(api_id, bot_id, &queries, until);
         }
 
         pub fn botSnapshot(self: *const Self) !auth.saved.Authorization {
@@ -1038,7 +1079,7 @@ pub fn SessionWithClient(comptime Client: type) type {
             const account = try self.ready();
             try options.validate(self.api_id, account == .bot);
             errdefer self.phase = .closing;
-            return follower.run(self, options, until);
+            return follower.run(self, options, until, resumeBot);
         }
 
         /// Consume one frame; null means no frame arrived by the deadline.

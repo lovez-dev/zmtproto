@@ -455,6 +455,58 @@ test "short messages distinguish the private dialog from the group sender" {
 
 const ids = @import("zmtproto").api.constructor_ids;
 
+/// During Bot verification each receive overwrites the previous wire views.
+/// Keep only subscribed queries that cannot be recovered from a difference.
+pub const RestoreQueries = struct {
+    const tl = @import("zmtproto").tl;
+    handlers: Handlers,
+    previous: ?sync.State = null,
+    failed: ?*bool = null,
+    writer: tl.Writer,
+
+    pub fn collect(self: *RestoreQueries, value: updates.Updates) !void {
+        if (self.handlers.on_callback == null and self.handlers.on_inline_query == null) return;
+        // A failed verification must never expose the prefix that happened to fit.
+        errdefer self.writer.position = 0;
+        switch (value) {
+            .short => |*short| try self.append(&short.update),
+            .updates, .combined => |batch| {
+                if (self.previous) |state| {
+                    if (try sync.beginEnvelope(state, value) == .duplicate) return;
+                }
+                var items = batch.updates.iterator();
+                while (try items.next()) |*item| try self.append(item);
+            },
+            else => {},
+        }
+    }
+
+    fn append(self: *RestoreQueries, item: *const updates.Update) !void {
+        if (item.* != .other) return;
+        var reader: tl.Reader = .{ .input = item.other.bytes };
+        switch (try reader.readInt(u32)) {
+            ids.updateBotInlineQuery => if (self.handlers.on_inline_query == null) return,
+            ids.updateBotCallbackQuery,
+            ids.updateInlineBotCallbackQuery,
+            => if (self.handlers.on_callback == null) return,
+            else => return,
+        }
+        try self.writer.writeBytes(item.other.bytes);
+    }
+
+    pub fn deliver(self: *RestoreQueries) !void {
+        errdefer if (self.failed) |failed| {
+            failed.* = true;
+        };
+        var reader: tl.Reader = .{ .input = try self.writer.written() };
+        while (reader.position < reader.input.len) {
+            const bytes = try reader.readBytes(reader.input.len);
+            const item: updates.Update = .{ .other = .{ .bytes = bytes, .limits = .{} } };
+            try self.handlers.emitUpdate(&item, &.{});
+        }
+    }
+};
+
 fn mixedUpdates(storage: []u8, tag: u32) !updates.Updates {
     var writer: @import("zmtproto").tl.Writer = .{ .output = storage };
     try writer.writeInt(u32, tag);
@@ -611,6 +663,33 @@ fn updateBatch(storage: []u8, items: []const full.Update) !updates.Updates {
     try writer.writeInt(i32, 1000);
     try writer.writeInt(i32, 2);
     return updates.Updates.decode(try writer.written(), .{});
+}
+
+test "bot verification discards all held queries if a later batch exceeds storage" {
+    const Log = struct {
+        fn unexpected(_: ?*anyopaque, _: InlineQuery) !void {
+            return error.PartialDelivery;
+        }
+    };
+    var storage: [256]u8 = undefined;
+    const batch = try updateBatch(&storage, &.{.{ .updateBotInlineQuery = .{
+        .flags = 0,
+        .query_id = 7,
+        .user_id = 3,
+        .query = "query",
+        .offset = "",
+    } }});
+    var staging: [128]u8 = undefined;
+    var pending: RestoreQueries = .{
+        .handlers = .{ .on_inline_query = Log.unexpected },
+        .writer = .{ .output = &staging },
+    };
+    try pending.collect(batch);
+    try std.testing.expect(pending.writer.position > 0);
+    pending.writer.output = staging[0 .. 2 * pending.writer.position - 1];
+    try std.testing.expectError(error.NoSpace, pending.collect(batch));
+    try std.testing.expectEqual(0, pending.writer.position);
+    try pending.deliver();
 }
 
 test "inline callback failure stops delivery before a later poll vote" {

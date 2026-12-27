@@ -6,12 +6,24 @@ pub const Policy = struct {
     max_attempts: u8 = 4,
     initial_delay_ns: u64 = std.time.ns_per_s,
     max_delay_ns: u64 = 30 * std.time.ns_per_s,
+    /// Optional stable listening interval after a successful catch-up. By
+    /// default max_attempts applies to the entire follow call.
+    reset_after_ns: ?u64 = null,
 
     /// Allow 1 to 16 attempts and positive delays of at most five minutes.
     pub fn validate(self: Policy) !void {
+        if (self.reset_after_ns) |interval| {
+            if (interval < std.time.ns_per_min) return error.InvalidReconnectPolicy;
+        }
         if (self.max_attempts == 0 or self.max_attempts > 16 or
             self.initial_delay_ns == 0 or self.initial_delay_ns > self.max_delay_ns or
             self.max_delay_ns > 300 * std.time.ns_per_s) return error.InvalidReconnectPolicy;
+    }
+
+    pub fn remainingFailures(self: Policy, used: u8, listening_since: ?u64, now: u64) u8 {
+        const interval = self.reset_after_ns orelse return used;
+        const start = listening_since orelse return used;
+        return if (now -| start >= interval) 0 else used;
     }
 
     /// Zero failures means no wait. Each failure doubles the base starting at
@@ -29,6 +41,7 @@ pub const Policy = struct {
 pub fn retryable(err: anyerror) bool {
     return switch (err) {
         error.ConnectionClosed,
+        error.TruncatedFrame,
         error.ConnectionResetByPeer,
         error.ConnectionRefused,
         error.NetworkUnreachable,
@@ -64,13 +77,26 @@ test "reconnection rejects empty or excessive budgets and invalid delay bounds" 
         .{ .initial_delay_ns = 0 },
         .{ .initial_delay_ns = 2, .max_delay_ns = 1 },
         .{ .max_delay_ns = 300 * std.time.ns_per_s + 1 },
+        .{ .reset_after_ns = std.time.ns_per_min - 1 },
     }) |policy| {
         try std.testing.expectError(error.InvalidReconnectPolicy, policy.validate());
     }
 }
 
+test "only a sustained listening interval replenishes an opt-in retry budget" {
+    const interval = 5 * std.time.ns_per_min;
+    const policy: Policy = .{ .reset_after_ns = interval };
+    try policy.validate();
+    try std.testing.expectEqual(4, (Policy{}).remainingFailures(4, 1, interval + 1));
+    try std.testing.expectEqual(4, policy.remainingFailures(4, null, interval + 1));
+    try std.testing.expectEqual(4, policy.remainingFailures(4, 1, interval));
+    try std.testing.expectEqual(0, policy.remainingFailures(4, 1, interval + 1));
+    try std.testing.expectEqual(4, policy.remainingFailures(4, interval, 1));
+}
+
 test "reconnection only retries transient driver failures" {
     try std.testing.expect(retryable(error.ConnectionClosed));
+    try std.testing.expect(retryable(error.TruncatedFrame));
     try std.testing.expect(retryable(error.RpcTimeout));
     try std.testing.expect(retryable(error.PingTimeout));
     try std.testing.expect(retryable(error.ReceiveFailed));
@@ -83,6 +109,9 @@ test "reconnection only retries transient driver failures" {
         error.DcMigration,
         error.RemoteTransportError,
         error.ServerRejectedRequest,
+        error.InvalidLength,
+        error.LengthLimit,
+        error.Replay,
         error.UnknownFlags,
         error.UnexpectedFailure,
     }) |err| {

@@ -8,6 +8,7 @@ const events = @import("events.zig");
 const cursors = @import("cursor_store.zig");
 const channel = @import("channel_follow.zig");
 const reconnect = @import("reconnect.zig");
+const Stage = @import("mox.zig").FollowStage;
 const timeout_ns = 15 * std.time.ns_per_s;
 
 /// Per-call counters and the last rejected outer frame type. No account data.
@@ -16,7 +17,11 @@ pub const Stats = struct {
     salt_requests: u32 = 0,
     salt_schedules: u32 = 0,
     salt_rotations: u32 = 0,
-    reconnect_attempts: u8 = 0,
+    reconnect_attempts: u32 = 0,
+    recoveries: u32 = 0,
+    timeouts: u32 = 0,
+    last_timeout: ?Stage = null,
+    last_failure: ?Stage = null,
     salt_corrections: u32 = 0,
     salt_mismatches: u32 = 0,
     last_mismatch: ?@import("mox.zig").SaltFrame = null,
@@ -122,6 +127,8 @@ const Tracker = struct {
     // even if the application returns an error named ConnectionClosed.
     failed: bool = false,
     frames: u32 = 0,
+    stage: Stage = .identity,
+    listening_since: ?u64 = null,
 
     fn commit(self: *Tracker, next: sync.State) !void {
         try sync.validate(next);
@@ -218,6 +225,7 @@ const Tracker = struct {
             self.dirty = false;
             const deadline = @min(until, session.now() +| timeout_ns);
             const request: sync.GetDifference = .{ .state = self.state.? };
+            self.stage = .difference;
             const final = try session.client.callSync(request, self, deadline);
             if (final and !self.dirty) {
                 self.recovering = false;
@@ -249,6 +257,7 @@ const Tracker = struct {
                 .failed = &self.failed,
             };
             const deadline = @min(until, session.now() +| timeout_ns);
+            self.stage = .channel_difference;
             _ = try session.client.callSync(self.channels.request(i), receiver, deadline);
         }
     }
@@ -270,6 +279,7 @@ const Tracker = struct {
             client.notification_context = context;
         }
         if (self.state == null) {
+            self.stage = .baseline;
             const deadline = @min(until, session.now() +| timeout_ns);
             _ = try client.callSync(zmt.api.messages.GetState{}, self, deadline);
             session.subscribed = true;
@@ -278,6 +288,10 @@ const Tracker = struct {
         }
         self.channels.refresh();
         try self.drain(session, options, until);
+        self.listening_since = session.now();
+        if (options.stats) |stats| {
+            if (stats.reconnect_attempts != 0) stats.recoveries +|= 1;
+        }
         // Consecutive short follow calls share a heartbeat and salt refresh clock.
         const interval = 30 * std.time.ns_per_s;
         if (client.follow_heartbeat_at == null) {
@@ -286,10 +300,12 @@ const Tracker = struct {
         while (session.now() < until) {
             if (options.max_frames != 0 and self.frames >= options.max_frames) break;
             if (session.now() >= client.follow_heartbeat_at.?) {
+                self.stage = .salt_request;
                 if (try client.refreshSaltsUntil(until)) {
                     if (options.stats) |stats| stats.salt_requests +|= 1;
                 }
                 if (client.ping == null) {
+                    self.stage = .heartbeat;
                     try client.heartbeatUntil(until);
                     if (options.stats) |stats| stats.heartbeats +|= 1;
                 }
@@ -297,6 +313,7 @@ const Tracker = struct {
             }
             // Stop receiving at the requested deadline. Give the last accepted
             // frame a bounded ACK grace period, never another receive window.
+            self.stage = .receive;
             const frame = client.pollUpdatesUntil(
                 @min(client.follow_heartbeat_at.?, until),
                 until +| std.time.ns_per_s,
@@ -316,7 +333,7 @@ const Tracker = struct {
 
 // A mismatched packet cannot supply a salt. Only authenticated corrections
 // already committed by the session can change the next connection's snapshot.
-fn canReconnect(client: anytype, options: Options, attempts: u8, err: anyerror) bool {
+fn canReconnect(client: anytype, options: Options, attempts: u8, err: anyerror, stage: Stage) bool {
     switch (err) {
         error.SaltScheduleExpired => {},
         error.InvalidSalt => if (options.stats) |stats| {
@@ -328,7 +345,36 @@ fn canReconnect(client: anytype, options: Options, attempts: u8, err: anyerror) 
         },
         else => if (!reconnect.retryable(err)) return false,
     }
+    if (options.stats) |stats| {
+        stats.last_failure = client.failed_stage orelse stage;
+        switch (err) {
+            error.OperationTimeout, error.RpcTimeout, error.PingTimeout, error.HandshakeTimeout => {
+                stats.timeouts +|= 1;
+                stats.last_timeout = stats.last_failure;
+            },
+            else => {},
+        }
+    }
     return attempts < options.retry.max_attempts;
+}
+
+test "follow retains the timeout stage when later attempts fail for another reason" {
+    var stats: Stats = .{};
+    const options: Options = .{ .dir = std.Io.Dir.cwd(), .stats = &stats };
+    var client = struct {
+        failed_stage: ?Stage = .connect,
+        salt_mismatch: ?@import("mox.zig").SaltFrame = null,
+    }{};
+    try std.testing.expect(canReconnect(&client, options, 1, error.OperationTimeout, .identity));
+    try std.testing.expect(stats.last_timeout == .connect);
+    client.failed_stage = .ack;
+    try std.testing.expect(canReconnect(&client, options, 2, error.OperationTimeout, .difference));
+    try std.testing.expect(stats.last_timeout == .ack);
+    client.failed_stage = null;
+    try std.testing.expect(canReconnect(&client, options, 3, error.RpcTimeout, .identity));
+    try std.testing.expect(!canReconnect(&client, options, 4, error.TruncatedFrame, .receive));
+    try std.testing.expect(stats.last_failure == .receive and stats.last_timeout == .identity);
+    try std.testing.expectEqual(3, stats.timeouts);
 }
 
 fn pause(client: anytype, policy: reconnect.Policy, failures: u8, until: u64) !void {
@@ -347,7 +393,7 @@ fn pause(client: anytype, policy: reconnect.Policy, failures: u8, until: u64) !v
 
 /// Reconnect only within this call. Preserve the verified identity and use
 /// fresh MTProto sessions; do not retain the login password, token or code.
-pub fn run(session: anytype, options: Options, until: u64) !sync.State {
+pub fn run(session: anytype, options: Options, until: u64, comptime restoreBot: anytype) !sync.State {
     const account = session.identity().?;
     const binding: cursors.Binding = .{
         .api_id = session.api_id,
@@ -368,20 +414,40 @@ pub fn run(session: anytype, options: Options, until: u64) !sync.State {
     defer saved.clear();
     var attempts: u8 = 0;
     while (true) {
+        client.failed_stage = null;
         if (attempts != 0) {
             try session.close();
             client.endpoint = endpoint;
             try pause(client, options.retry, attempts - 1, until);
-            if (options.stats) |stats| stats.reconnect_attempts = attempts;
+            if (options.stats) |stats| stats.reconnect_attempts +|= 1;
             const deadline = @min(until, session.now() +| timeout_ns);
-            restore(session, binding, &saved, options, deadline) catch |err| {
-                if (!canReconnect(client, options, attempts, err)) return err;
+            const restored = if (binding.bot)
+                restoreBot(
+                    session,
+                    &saved,
+                    binding.api_id,
+                    binding.account_id,
+                    tracker.state,
+                    &tracker.failed,
+                    deadline,
+                )
+            else
+                restoreUser(session, binding, &saved, options, deadline);
+            restored catch |err| {
+                if (tracker.failed or !canReconnect(client, options, attempts, err, .identity))
+                    return err;
+                // A failed verification can still have committed a correlated
+                // salt correction before the transport broke on the next read.
+                if (client.savedAuthorization()) |current| saved = current;
                 attempts += 1;
                 continue;
             };
         }
+        tracker.listening_since = null;
         return tracker.connected(session, options, until) catch |err| {
-            if (tracker.failed or !canReconnect(client, options, attempts, err)) return err;
+            attempts = options.retry.remainingFailures(attempts, tracker.listening_since, session.now());
+            if (tracker.failed or !canReconnect(client, options, attempts, err, tracker.stage))
+                return err;
             if (client.savedAuthorization()) |current| saved = current;
             attempts += 1;
             continue;
@@ -389,14 +455,13 @@ pub fn run(session: anytype, options: Options, until: u64) !sync.State {
     }
 }
 
-fn restore(
+fn restoreUser(
     session: anytype,
     binding: cursors.Binding,
     saved: *const zmt.auth.saved.Authorization,
     options: Options,
     deadline: u64,
 ) !void {
-    if (binding.bot) return session.restoreBot(saved, binding.api_id, binding.account_id, deadline);
     var snapshot: zmt.auth.user_store.Snapshot = .{
         .api_id = binding.api_id,
         .user_id = binding.account_id,

@@ -48,6 +48,7 @@ pub const channel_store = @import("client/channel_store.zig");
 pub const ChannelWatch = @import("client/channel_follow.zig").Watch;
 pub const FollowOptions = @import("client/follow.zig").Options;
 pub const FollowStats = @import("client/follow.zig").Stats;
+pub const FollowStage = @import("client/mox.zig").FollowStage;
 const session = @import("client/session.zig");
 pub const Session = session.Session;
 pub const Runtime = @import("client/runtime.zig").Runtime;

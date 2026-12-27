@@ -7,6 +7,7 @@ const zmt = @import("zmtproto");
 const tcp = @import("../transport/mox_tcp.zig");
 const proxy = @import("proxy.zig");
 const invites = @import("invites.zig");
+const RestoreQueries = @import("events.zig").RestoreQueries;
 const RpcError = zmt.mtproto.rpc.RpcError;
 
 pub const RpcFailure = @import("rpc_failure.zig").RpcFailure;
@@ -63,6 +64,21 @@ pub const Network = struct {
         };
         return .ipv4(hosts[index], 443);
     }
+};
+
+/// Operations that can fail during a follow window or its identity check.
+pub const FollowStage = enum {
+    connect,
+    proxy,
+    transport_marker,
+    identity,
+    baseline,
+    difference,
+    channel_difference,
+    receive,
+    ack,
+    heartbeat,
+    salt_request,
 };
 
 /// Outer frame type only. Never retain the rejected payload, salt or identifiers.
@@ -173,8 +189,10 @@ const CloseLoop = struct {
     trailing: []const mox.types.Completion = &.{},
     state: enum { open, queued, released } = .open,
 
-    fn now(_: *const CloseLoop) u64 {
-        return 0;
+    ticks: u64 = 0,
+
+    fn now(self: *const CloseLoop) u64 {
+        return self.ticks;
     }
 
     fn close(self: *CloseLoop, target: mox.types.Handle, mode: mox.types.CloseMode, _: usize) !void {
@@ -196,6 +214,24 @@ const CloseLoop = struct {
         return 1 + self.trailing.len;
     }
 };
+
+test "bot salt retry retires an expired identity check without losing other waits" {
+    const SmallClient = ClientWithLimits(CloseLoop, 4096, 8192);
+    var loop: CloseLoop = .{};
+    var client: SmallClient = undefined;
+    try client.init(std.testing.io, &loop, null);
+    defer client.close() catch @panic("client cleanup failed");
+    const wall: zmt.mtproto.client_session.Time = .{ .unix_seconds = 1000, .nanoseconds = 0 };
+    client.rpc = try SmallClient.Rpc.init(1, 2, 1000, wall);
+    const rpc = &client.rpc.?;
+    const first = try rpc.allocateRequest(wall, 0, 5);
+    const other = try rpc.allocateRequest(wall, 0, 10);
+    loop.ticks = 5;
+    try std.testing.expectError(error.RpcTimeout, client.finishRejectedCheck(first.message_id.value, 5));
+    try std.testing.expectEqual(1, rpc.pendingCount());
+    try client.finishRejectedCheck(other.message_id.value, 10);
+    try std.testing.expectEqual(0, rpc.pendingCount());
+}
 
 test "client close polls a queued native retry but propagates admission errors" {
     var loop: CloseLoop = .{ .submit_error = error.WrongThread };
@@ -241,6 +277,75 @@ test "client close drains cancellations after a failed close in the same batch" 
     try std.testing.expectEqual(0, client.tx[0]);
 }
 
+test "client wait reports the same timeout before and after Mox delivers completion" {
+    const SmallClient = ClientWithLimits(mox.DefaultLoop, 4096, 8192);
+    for ([_]bool{ false, true }) |deadline_first| {
+        var loop: mox.DefaultLoop = undefined;
+        try loop.init(mox.mem.PageAllocator.allocator(), .{
+            .operations = 16,
+            .resources = 4,
+            .events = 16,
+            .inbox = 16,
+            .file_threads = 0,
+        });
+        defer loop.deinit() catch @panic("loop cleanup failed");
+        var client: SmallClient = undefined;
+        try client.init(std.testing.io, &loop, null);
+        errdefer client.close() catch @panic("client cleanup failed");
+
+        // Mox expires queued requests before native submission. Only the driver's
+        // wait deadline varies, so neither ordering depends on network timing.
+        const target = mox.types.Address.ipv4(.{ 127, 0, 0, 1 }, 1);
+        client.handle = try loop.openTcp(target.family);
+        const expired = loop.now();
+        const id = try loop.connect(client.handle.?, target, .{ .deadline = expired });
+        client.pending = .{ .id = id, .kind = .connect, .bytes = 0 };
+        const until = if (deadline_first) expired else expired + operation_timeout;
+
+        try std.testing.expectError(error.OperationTimeout, client.wait(until));
+        try std.testing.expectEqual(deadline_first, client.pending != null);
+        try std.testing.expect(client.terminal == null);
+        if (deadline_first) {
+            try std.testing.expectError(error.ConnectionNotReady, client.requireTx());
+            try loop.pump(.none);
+            try std.testing.expectEqual(1, loop.stats().completions_queued);
+        }
+
+        try client.close();
+        try std.testing.expect(client.pending == null and client.terminal == null);
+        try std.testing.expect(client.handle == null);
+        const stats = loop.stats();
+        try std.testing.expectEqual(1, stats.timed_out);
+        try std.testing.expectEqual(0, stats.active_operations);
+        try std.testing.expectEqual(0, stats.active_resources);
+        try std.testing.expectEqual(0, stats.completions_queued);
+        try std.testing.expectEqual(0, stats.timers_active);
+    }
+}
+
+test "client wait preserves non-timeout results delivered at the deadline" {
+    var loop: CloseLoop = .{};
+    var client: ClientWithLimits(CloseLoop, 4096, 8192) = undefined;
+    try client.init(std.testing.io, &loop, null);
+    defer client.close() catch @panic("client cleanup failed");
+
+    for ([_]mox.types.Status{ .ok, .failed, .canceled, .eof }) |status| {
+        client.terminal = .{
+            .id = .{ .index = 1, .generation = 1 },
+            .handle = CloseLoop.handle,
+            .kind = .recv,
+            .status = status,
+            .bytes = 1,
+        };
+        if (status == .ok) {
+            try std.testing.expectEqual(1, try client.waitCompletion(loop.now()));
+        } else {
+            try std.testing.expectError(error.OperationFailed, client.waitCompletion(loop.now()));
+        }
+        try std.testing.expect(client.terminal == null);
+    }
+}
+
 pub fn wallTime(io: std.Io) !zmt.mtproto.message_id.Time {
     const nanos = std.Io.Clock.real.now(io).nanoseconds;
     if (nanos < 0 or @divTrunc(nanos, std.time.ns_per_s) > std.math.maxInt(u32)) return error.ClockOutOfRange;
@@ -280,6 +385,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         salt_refresh_after: u64 = 0,
         salt_schedules: u32 = 0,
         follow_heartbeat_at: ?u64 = null,
+        failed_stage: ?FollowStage = null,
         last_rpc_error: ?i32 = null,
         migration_dc: ?i32 = null,
         retry_after_seconds: ?u32 = null,
@@ -547,7 +653,13 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                 // before any subsequent receive can replace plaintext storage.
                 // A correlated RPC rejection takes priority over service notices
                 // in either order, but only after callbacks and the ACK succeed.
-                try self.acknowledgeUntil(until);
+                // A committed sync page gets the same final ACK window as a live
+                // frame. Do not extend the deadline for another receive or RPC.
+                const ack_until = if (mode == .sync_page and result != null)
+                    until +| std.time.ns_per_s
+                else
+                    until;
+                try self.acknowledgeUntil(ack_until);
                 if (rejection) |rpc_failure| {
                     self.captureRpcFailure(rpc_failure);
                     if (self.migration != null) return error.DcMigration;
@@ -752,8 +864,11 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             }
             const completion = self.terminal.?;
             self.terminal = null;
-            if (completion.status != .ok) return error.OperationFailed;
-            return completion.bytes;
+            return switch (completion.status) {
+                .ok => completion.bytes,
+                .timed_out => error.OperationTimeout,
+                .failed, .canceled, .eof => error.OperationFailed,
+            };
         }
 
         fn wait(self: *Self, until: u64) !void {
@@ -857,6 +972,8 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         };
 
         fn connect(self: *Self, dc: i32) !void {
+            var stage: FollowStage = .connect;
+            errdefer self.failed_stage = stage;
             if (self.handle != null) return error.ConnectionNotReady;
             if (dc <= 0) return error.InvalidDc;
             if (self.stopped()) return error.Canceled;
@@ -878,10 +995,12 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             self.pending = .{ .id = id, .kind = .connect, .bytes = 0 };
             try self.wait(until);
             if (self.network.tunnel) |config| {
+                stage = .proxy;
                 const tunnel = Tunnel{ .client = self };
                 try proxy.negotiate(tunnel, config, target, until);
                 try tunnel.check(until);
             }
+            stage = .transport_marker;
             self.tx[0] = 0xef;
             const marker = try self.loop.sendAll(self.handle.?, self.tx[0..1], .{ .deadline = until });
             self.pending = .{ .id = marker, .kind = .send, .bytes = 1 };
@@ -983,6 +1102,18 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         }
 
         pub fn verifyBotUntil(self: *Self, api_id: i32, expected_bot_id: i64, until: u64) !void {
+            return self.verifyBotWithQueries(api_id, expected_bot_id, until, null);
+        }
+
+        /// If subscribed queries arrive during verification, the caller must
+        /// deliver them after publishing identity and then flush the held ACKs.
+        pub fn verifyBotWithQueries(
+            self: *Self,
+            api_id: i32,
+            expected_bot_id: i64,
+            until: u64,
+            queries: ?*RestoreQueries,
+        ) !void {
             self.clearRpcFailure();
             const Query = struct {
                 api_id: i32,
@@ -1008,11 +1139,22 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                     const events = (try self.next(until)) orelse return error.RpcTimeout;
                     for (events) |event| {
                         if (event.message.message == .bad_server_salt) {
-                            rejected = true;
+                            const notice = event.message.message.bad_server_salt;
+                            if (notice.bad_msg_id == request_id) rejected = true;
                             continue;
                         }
-                        if (event.message.message == .bad_msg_notification) return error.ServerRejectedRequest;
-                        if (event.message.message == .updates) try self.notify(event.message.message.updates);
+                        if (event.message.message == .bad_msg_notification) {
+                            const notice = event.message.message.bad_msg_notification;
+                            if (notice.bad_msg_id == request_id) return error.ServerRejectedRequest;
+                            continue;
+                        }
+                        if (event.message.message == .updates) {
+                            const value = event.message.message.updates;
+                            if (queries) |pending| {
+                                self.notifications_pending = true;
+                                try pending.collect(value);
+                            } else try self.notify(value);
+                        }
                         if (event.response) |response| {
                             if (response == .unmatched) continue;
                             if (event.message.message.rpc_result.request_message_id != request_id) return error.UnexpectedReply;
@@ -1030,18 +1172,28 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                             const user = (try it.next()).?;
                             if (user != .user or !user.user.bot or !user.user.self or user.user.id != expected_bot_id) return error.UnexpectedBotIdentity;
                             verified = true;
-                            self.account_id = expected_bot_id;
                         }
                     }
-                    try self.acknowledgeUntil(until);
+                    // ACKs cover the whole queue. Hold them across receives and
+                    // correlated salt retries until the expected Bot is verified.
+                    if (verified and rejected) return error.ConflictingBotVerification;
+                    if (queries == null or queries.?.writer.position == 0)
+                        try self.acknowledgeUntil(until);
+                    if (verified) {
+                        self.account_id = expected_bot_id;
+                        return;
+                    }
                     if (rejected) break;
-                    if (verified) return;
                 }
-                if (verified) return;
                 if (!rejected) return error.AuthorizationMessageLimit;
-                try self.rpc.?.cancel(request_id, self.loop.now());
+                try self.finishRejectedCheck(request_id, until);
             }
             return error.ServerRejectedRequest;
+        }
+
+        fn finishRejectedCheck(self: *Self, request_id: u64, until: u64) !void {
+            self.retireRequest(request_id);
+            if (self.now() >= until) return error.RpcTimeout;
         }
 
         // Cancel only the local wait. An accepted send may still borrow tx until close.
@@ -1185,6 +1337,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         }
 
         pub fn acknowledgeUntil(self: *Self, until: u64) !void {
+            errdefer self.failed_stage = .ack;
             try self.requireActiveKey();
             const rpc = if (self.rpc) |*value| value else return error.ConnectionNotReady;
             const count = rpc.session.ackIds().len;
@@ -1273,6 +1426,16 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             credentials: zmt.auth.bot.Credentials,
             deadline_ns: u64,
         ) !i64 {
+            return self.authorizeBotWithQueries(credentials, deadline_ns, null);
+        }
+
+        /// As with verifyBotWithQueries, leave ACKs pending for buffered queries.
+        pub fn authorizeBotWithQueries(
+            self: *Self,
+            credentials: zmt.auth.bot.Credentials,
+            deadline_ns: u64,
+            queries: ?*RestoreQueries,
+        ) !i64 {
             self.clearRpcFailure();
             var flow: zmt.auth.bot.Flow = .authorize;
             var bot_id: i64 = 0;
@@ -1292,7 +1455,17 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                     packets += 1;
                     const events = (try self.next(until)) orelse return error.RpcTimeout;
                     for (events) |event| {
-                        if (event.message.message == .bad_server_salt or event.message.message == .bad_msg_notification) return error.ServerRejectedRequest;
+                        // A correction for the first step's ACK can accompany
+                        // a valid identity reply. Never retry a rejected login.
+                        switch (event.message.message) {
+                            .bad_server_salt => |notice| {
+                                if (notice.bad_msg_id == request_id) return error.ServerRejectedRequest;
+                            },
+                            .bad_msg_notification => |notice| {
+                                if (notice.bad_msg_id == request_id) return error.ServerRejectedRequest;
+                            },
+                            else => {},
+                        }
                         if (event.response) |response| switch (response) {
                             .completed => |outcome| {
                                 if (event.message.message.rpc_result.request_message_id != request_id) return error.UnexpectedReply;
@@ -1305,9 +1478,16 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                             },
                             .unmatched => {},
                         };
-                        if (event.message.message == .updates) try self.notify(event.message.message.updates);
+                        if (event.message.message == .updates) {
+                            const value = event.message.message.updates;
+                            if (queries) |pending| {
+                                self.notifications_pending = true;
+                                try pending.collect(value);
+                            } else try self.notify(value);
+                        }
                     }
-                    try self.acknowledgeUntil(until);
+                    if (queries == null or queries.?.writer.position == 0)
+                        try self.acknowledgeUntil(until);
                 }
             }
             if (flow != .done) return error.IncompleteAuthorization;
