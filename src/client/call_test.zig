@@ -3,6 +3,7 @@ const std = @import("std");
 const mox = @import("mox_io");
 const zmt = @import("zmtproto");
 const integration = @import("zmtproto_mox");
+const queries = @import("query_fixture.zig");
 const writes = @import("message_fixture.zig");
 const transfers = @import("media_fixture.zig");
 const social = @import("social_fixture.zig");
@@ -1322,7 +1323,8 @@ const RestoredServer = struct {
         var first_session: ?u64 = null;
         var reply_index: usize = 0;
         var restored_session: ?u64 = null;
-        const state_index: usize = if (self.scenario == .bot) 4 else 6;
+        const query_index: usize = if (self.scenario == .bot) 4 else 6;
+        const state_index = query_index + queries.count(self.scenario == .bot);
         const media_index = state_index + 2 + writes.count;
         const download_index = media_index + transfers.count;
         const social_index = download_index + 1;
@@ -1496,8 +1498,10 @@ const RestoredServer = struct {
                 }
                 try recoveryPage(&writer, index);
             } else if (self.scenario != .migration) {
-                if (index < state_index) {
+                if (index < query_index) {
                     try self.answerRead(index, request.body, &writer);
+                } else if (index < state_index) {
+                    try queries.answer(index - query_index, request.body, &writer);
                 } else if (index == state_index) {
                     _ = try zmt.api.messages.GetState.decode(request.body, .{});
                     try writer.writeInt(u32, 0xa56c2a3e);
@@ -2196,6 +2200,7 @@ fn checkSessionReads(session: *TestSession, bot: bool, deadline: u64) !void {
         const last = try session.getHistory(page.next.?, &output, deadline);
         try std.testing.expect(last.messages.count == 0 and last.next == null);
     }
+    try queries.exercise(session, bot, peer, deadline);
     // A subsequent receive must not invalidate the caller's separate profile data.
     try std.testing.expectEqualStrings("Fixture", me.first_name.?);
     try std.testing.expectError(error.UpdatesNotStarted, session.poll(deadline));

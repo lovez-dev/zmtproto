@@ -7,6 +7,7 @@ const events = @import("events.zig");
 const peers = @import("peers.zig");
 const dialogs = @import("dialogs.zig");
 const history = @import("history.zig");
+const lookup = @import("lookup.zig");
 const edit = @import("edit.zig");
 const forward = @import("forward.zig");
 const delete = @import("delete.zig");
@@ -503,6 +504,48 @@ pub fn SessionWithClient(comptime Client: type) type {
             const user_id = try self.requireUser();
             const body = try self.callResult(try options.request(), output, until);
             return history.Page.decode(body, options, user_id);
+        }
+
+        /// Read 1..100 distinct IDs as a Bot or user. The server can return a
+        /// subset in any order. Keep IDs disjoint from the borrowed result buffer.
+        pub fn getMessages(
+            self: *Self,
+            request: lookup.Request,
+            output: []u8,
+            until: u64,
+        ) !lookup.Result {
+            _ = try self.ready();
+            if (zmt.mtproto.incoming.overlaps(std.mem.sliceAsBytes(request.ids), output))
+                return error.AliasedBuffers;
+            const body = try self.callResult(request, output, until);
+            return lookup.decode(body, request);
+        }
+
+        /// User-only dialog search. Keep the original query alive across pages
+        /// and separate from output, which backs the returned vectors.
+        pub fn searchMessages(
+            self: *Self,
+            options: history.Search,
+            output: []u8,
+            until: u64,
+        ) !history.SearchPage {
+            const user_id = try self.requireUser();
+            if (zmt.mtproto.incoming.overlaps(options.query, output)) return error.AliasedBuffers;
+            const body = try self.callResult(try options.request(), output, until);
+            return history.SearchPage.decode(body, options, user_id);
+        }
+
+        /// User-only thread pagination. Set discussion_id for comments stored
+        /// in a linked group. The returned vectors borrow output.
+        pub fn getReplies(
+            self: *Self,
+            options: history.Replies,
+            output: []u8,
+            until: u64,
+        ) !history.RepliesPage {
+            const user_id = try self.requireUser();
+            const body = try self.callResult(try options.request(), output, until);
+            return history.RepliesPage.decode(body, options, user_id);
         }
 
         /// Start live delivery on this connection. The baseline is not a cursor

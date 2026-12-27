@@ -291,6 +291,75 @@ if (page.next) |older| {
 
 `getDialogs(.{ .limit = 25 }, output, until)` returns dialogs, top messages and peer tables. On the first page Telegram may include pinned entries in addition to the requested limit. Set `.exclude_pinned = true` for a strict row limit; continuation requests do so automatically. For another page, set `options.offset` to the non-null result of `try page.nextOffset()` and keep the folder selection unchanged. Both list methods accept limits from 1 to 100 and never commit update cursors. History continuation moves toward older messages using an exclusive message ID; it does not reconstruct deleted content.
 
+#### Message lookup, search and replies
+
+These reads work before `startUpdates`. They leave read receipts and update cursors alone.
+Each result borrows `output`. Consume the messages and side tables before the next call
+that reuses that buffer.
+
+| Session method | Accounts | Scope |
+| --- | --- | --- |
+| `getMessages` | Bot and user | 1–100 distinct positive IDs in one ID space |
+| `searchMessages` | User | One dialog, optionally narrowed by sender, thread, content type or date |
+| `getReplies` | User | One thread or a broadcast post's linked discussion |
+
+For private chats and basic groups, use `session.getMessages(.{ .ids = ids }, output, until)`.
+The default `.account` scope spans all non-channel dialogs. Use the channel ID and access
+hash for a channel or supergroup. Keep the ID slice unchanged and separate from `output`
+until the call returns. Match results by ID. Telegram can omit entries, return them in a
+different order or supply `messageEmpty` placeholders.
+
+This example reads a channel post and then its comments as a user. Here `channel` is
+the `.channel` payload of a resolved `InputPeer`. The thread identifiers are copied
+before the call reuses the post buffer.
+
+```zig
+const posts = try session.getMessages(.{
+    .scope = .{ .channel = .{ .id = channel.id, .access_hash = channel.access_hash } },
+    .ids = &.{post_id},
+}, output, session.now() + timeout_ns);
+var items = posts.messages.iterator();
+if (try items.next()) |post| {
+    if (post == .message) {
+        if (post.message.replies) |info| {
+            const replies = try session.getReplies(.{
+                .peer = .{ .channel = channel },
+                .message_id = post.message.id,
+                .discussion_id = info.channel_id,
+            }, output, session.now() + timeout_ns);
+            try consumePage(replies);
+        }
+    }
+}
+```
+
+For a thread in the same dialog, omit `discussion_id`. For broadcast comments, use the
+post's `replies.channel_id` so each page is checked against the linked group. The request
+continues to target the original post.
+
+Search accepts a UTF-8 `query` of up to 16,384 bytes. Omit the text for a filter-only
+search. See [history.Filter](src/client/history.zig) for the available content types.
+Optional `from` and `top_msg_id` narrow the sender and thread. The `min_date` and
+`max_date` bounds use exclusive Unix timestamps in seconds. Keep the query text alive and separate from
+`output` across all pages.
+
+```zig
+const matches = try session.searchMessages(.{
+    .peer = peer,
+    .query = "release",
+    .filter = .documents,
+    .limit = 25,
+}, output, session.now() + timeout_ns);
+try consumePage(matches);
+if (matches.next) |older| {
+    try consumePage(try session.searchMessages(older, output, session.now() + timeout_ns));
+}
+```
+
+Search and replies use a limit of 1–100 (default 50) and exclusive ID bounds.
+Pass `page.next` back to the same method when present, even after a short page.
+The continuation keeps the original filters and moves to older IDs.
+
 #### Contacts, membership and permissions
 
 Use account-local peers from `resolveUsername` or the side tables returned by a read. As with history, consume or copy all borrowed results before reusing `output`.
