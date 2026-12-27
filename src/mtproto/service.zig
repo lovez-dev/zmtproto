@@ -12,6 +12,8 @@ pub const Constructor = enum(u32) {
     new_session_created = 0x9ec20908,
     bad_msg_notification = 0xa7eff811,
     bad_server_salt = 0xedab447b,
+    get_future_salts = 0xb921bd04,
+    future_salts = 0xae500895,
     msg_container = 0x73f1f8dc,
     rpc_result = 0xf35c6d01,
 };
@@ -30,6 +32,31 @@ pub const Ids = struct {
         return std.mem.readInt(u64, self.bytes[index * 8 ..][0..8], .little);
     }
 };
+pub const max_future_salts: u32 = 64;
+pub const FutureSalt = struct { valid_since: u32, valid_until: u32, salt: u64 };
+
+/// The vector and its entries are bare. Only the entries borrow the input bytes.
+pub const FutureSalts = struct {
+    req_msg_id: u64,
+    now: u32,
+    bytes: []const u8,
+
+    const entry_size = 16;
+
+    pub fn count(self: FutureSalts) usize {
+        return self.bytes.len / entry_size;
+    }
+
+    pub fn at(self: FutureSalts, index: usize) FutureSalt {
+        const entry = self.bytes[index * entry_size ..][0..entry_size];
+        return .{
+            .valid_since = std.mem.readInt(u32, entry[0..4], .little),
+            .valid_until = std.mem.readInt(u32, entry[4..8], .little),
+            .salt = std.mem.readInt(u64, entry[8..16], .little),
+        };
+    }
+};
+
 pub const Inner = struct { message_id: u64, sequence_no: i32, body: []const u8 };
 pub const Container = struct {
     bytes: []const u8,
@@ -63,6 +90,8 @@ pub const Message = union(Constructor) {
     new_session_created: NewSession,
     bad_msg_notification: BadMessage,
     bad_server_salt: BadSalt,
+    get_future_salts: u32,
+    future_salts: FutureSalts,
     msg_container: Container,
     rpc_result: RpcResult,
 };
@@ -75,6 +104,18 @@ pub fn decode(body: []const u8, limits: Limits) Error!Message {
 /// caller must decode every child before accepting a packet containing API data.
 pub fn decodeEnvelope(body: []const u8, limits: Limits) Error!Message {
     return decodeObject(body, limits, false, false);
+}
+
+fn checkSaltCount(count: usize) Error!void {
+    if (count == 0) return error.InvalidLength;
+    if (count > max_future_salts) return error.LengthLimit;
+}
+
+fn readSaltCount(reader: *tl.Reader) Error!u32 {
+    const count = try reader.readInt(i32);
+    if (count < 0) return error.InvalidLength;
+    try checkSaltCount(@intCast(count));
+    return @intCast(count);
 }
 
 fn decodeObject(body: []const u8, limits: Limits, inner: bool, validate_children: bool) Error!Message {
@@ -95,6 +136,21 @@ fn decodeObject(body: []const u8, limits: Limits, inner: bool, validate_children
         .new_session_created => .{ .new_session_created = .{ .first_msg_id = try r.readInt(u64), .unique_id = try r.readInt(u64), .server_salt = try r.readInt(u64) } },
         .bad_msg_notification => .{ .bad_msg_notification = .{ .bad_msg_id = try r.readInt(u64), .bad_msg_seqno = try r.readInt(i32), .error_code = try r.readInt(i32) } },
         .bad_server_salt => .{ .bad_server_salt = .{ .bad_msg_id = try r.readInt(u64), .bad_msg_seqno = try r.readInt(i32), .error_code = try r.readInt(i32), .new_server_salt = try r.readInt(u64) } },
+        .get_future_salts => .{ .get_future_salts = try readSaltCount(&r) },
+        .future_salts => blk: {
+            const req_msg_id = try r.readInt(u64);
+            const now = try r.readInt(u32);
+            const count = try readSaltCount(&r);
+            const length = count * FutureSalts.entry_size;
+            if (length > body.len - r.position) return error.EndOfInput;
+            const bytes = body[r.position..][0..length];
+            r.position += length;
+            break :blk .{ .future_salts = .{
+                .req_msg_id = req_msg_id,
+                .now = now,
+                .bytes = bytes,
+            } };
+        },
         .rpc_result => blk: {
             const request_message_id = try r.readInt(u64);
             const result = body[r.position..];
@@ -133,6 +189,7 @@ fn overlaps(a: []const u8, b: []const u8) bool {
 pub fn encode(message: Message, output: []u8, limits: Limits) Error![]const u8 {
     const borrowed: []const u8 = switch (message) {
         .msgs_ack => |ids| ids.bytes,
+        .future_salts => |salts| salts.bytes,
         .msg_container => |container| container.bytes,
         .rpc_result => |rpc| rpc.result,
         else => &.{},
@@ -142,6 +199,15 @@ pub fn encode(message: Message, output: []u8, limits: Limits) Error![]const u8 {
         .ping => 12,
         .pong, .bad_msg_notification => 20,
         .new_session_created, .bad_server_salt => 28,
+        .get_future_salts => |num| blk: {
+            try checkSaltCount(num);
+            break :blk 8;
+        },
+        .future_salts => |salts| blk: {
+            if (salts.bytes.len % FutureSalts.entry_size != 0) return error.InvalidLength;
+            try checkSaltCount(salts.count());
+            break :blk 20 + salts.bytes.len;
+        },
         .msgs_ack => |ids| blk: {
             if (ids.bytes.len % 8 != 0) return error.InvalidLength;
             if (ids.count() > limits.max_ack_ids or ids.count() > std.math.maxInt(i32)) return error.LengthLimit;
@@ -189,6 +255,13 @@ pub fn encode(message: Message, output: []u8, limits: Limits) Error![]const u8 {
             try w.writeInt(i32, b.bad_msg_seqno);
             try w.writeInt(i32, b.error_code);
             try w.writeInt(u64, b.new_server_salt);
+        },
+        .get_future_salts => |num| try w.writeInt(u32, num),
+        .future_salts => |salts| {
+            try w.writeInt(u64, salts.req_msg_id);
+            try w.writeInt(u32, salts.now);
+            try w.writeInt(u32, @intCast(salts.count()));
+            @memcpy(output[w.position..length], salts.bytes);
         },
         .msg_container => |c| {
             try w.writeInt(u32, c.count);

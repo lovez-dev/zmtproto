@@ -20,6 +20,8 @@ pub const Message = union(enum) {
     new_session_created: service.NewSession,
     bad_msg_notification: service.BadMessage,
     bad_server_salt: service.BadSalt,
+    get_future_salts: u32,
+    future_salts: service.FutureSalts,
     msg_container: service.Container,
     rpc_result: service.RpcResult,
     updates: api.updates.Updates,

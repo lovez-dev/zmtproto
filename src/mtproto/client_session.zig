@@ -19,9 +19,59 @@ pub const Error = incoming.Error || ids.Error || error{
     InvalidAckCount,
     UncorrelatedRepair,
     InvalidRepair,
+    SaltRequestPending,
+    SaltScheduleExpired,
     ClockResetRequired,
 };
-pub const Sent = struct { message_id: u64, sequence_no: i32 };
+pub const Sent = struct {
+    message_id: u64,
+    sequence_no: i32,
+};
+
+pub const salt_request_count = 3;
+
+// Keep only the windows requested on this session. No borrowed wire bytes
+// survive the receive call, including when an RPC shares the same container.
+const Schedule = struct {
+    entries: [salt_request_count]service.FutureSalt = @splat(.{
+        .valid_since = 0,
+        .valid_until = 0,
+        .salt = 0,
+    }),
+    len: usize = 0,
+
+    fn parse(reply: service.FutureSalts, seconds: u32) Error!Schedule {
+        if (reply.count() > salt_request_count) return error.InvalidRepair;
+        if (reply.now > seconds +| 30 or reply.now +| 300 < seconds) return error.InvalidRepair;
+        var result: Schedule = .{};
+        for (0..reply.count()) |i| {
+            const item = reply.at(i);
+            if (item.valid_since >= item.valid_until) return error.InvalidRepair;
+            if (i > 0) {
+                const prev = result.entries[i - 1];
+                if (item.valid_since <= prev.valid_since or item.valid_since > prev.valid_until or
+                    item.valid_until <= prev.valid_until) return error.InvalidRepair;
+            }
+            result.entries[i] = item;
+            result.len += 1;
+        }
+        if (result.select(reply.now, null) == null) return error.InvalidRepair;
+        if (result.select(seconds, null) == null) return error.SaltScheduleExpired;
+        return result;
+    }
+
+    // During overlap accept either advertised salt and send with the newest.
+    fn select(self: *const Schedule, seconds: u32, match: ?u64) ?u64 {
+        var i = self.len;
+        while (i > 0) {
+            i -= 1;
+            const entry = self.entries[i];
+            if (entry.valid_since <= seconds and seconds < entry.valid_until and
+                (match == null or match.? == entry.salt)) return entry.salt;
+        }
+        return null;
+    }
+};
 pub const Repair = union(enum) {
     salt: struct { sent: Sent, server_salt: u64 },
     time: struct { sent: Sent, offset_ns: i64 },
@@ -42,6 +92,8 @@ pub fn State(comptime replay_capacity: usize, comptime sent_capacity: usize, com
         const Self = @This();
         session_id: u64,
         salt: u64,
+        schedule: Schedule = .{},
+        salt_request: ?Sent = null,
         offset_ns: i64,
         generator: ids.Generator = .{},
         sequence: session.SequenceCounter = .{},
@@ -77,12 +129,32 @@ pub fn State(comptime replay_capacity: usize, comptime sent_capacity: usize, com
             // Keep the old state so the caller can establish a fresh session explicitly.
             if ((id.value >> 32) > @as(u64, server_now.unix_seconds) + 30) return error.ClockResetRequired;
             const seq = try sequence.next(content);
+            if (self.schedule.len != 0) {
+                self.salt = self.schedule.select(@intCast(id.value >> 32), null) orelse
+                    return error.SaltScheduleExpired;
+            }
             self.generator = generator;
             self.sequence = sequence;
             self.sent[self.sent_next] = .{ .message_id = id.value, .sequence_no = seq };
             self.sent_next = (self.sent_next + 1) % sent_capacity;
             self.sent_len = @min(self.sent_len + 1, sent_capacity);
             return .{ .server_salt = self.salt, .session_id = self.session_id, .message_id = id, .sequence_no = seq };
+        }
+        /// Reserve exactly one get_future_salts request. Send salt_request_count
+        /// as its argument and abandon this session if transmission fails.
+        pub fn allocateSaltRequest(self: *Self, now: Time) Error!encrypted.Header {
+            if (self.salt_request != null) return error.SaltRequestPending;
+            const slot = self.sent_next;
+            const header = try self.allocateSend(now, false);
+            self.salt_request = self.sent[slot];
+            return header;
+        }
+
+        pub fn needsSalts(self: *const Self, now: Time) Error!bool {
+            if (self.salt_request != null) return false;
+            if (self.schedule.len == 0) return true;
+            const end = self.schedule.entries[self.schedule.len - 1].valid_until;
+            return (try self.serverNow(now)).unix_seconds +| 300 >= end;
         }
         pub fn ackIds(self: *const Self) []const u64 {
             return self.acks[0..self.ack_len];
@@ -94,6 +166,10 @@ pub fn State(comptime replay_capacity: usize, comptime sent_capacity: usize, com
             self.ack_len -= count;
         }
         fn knownSent(self: *const Self, id: u64, seq: ?i32) ?Sent {
+            if (self.salt_request) |pending| {
+                if (pending.message_id == id and (seq == null or pending.sequence_no == seq.?))
+                    return pending;
+            }
             for (self.sent[0..self.sent_len]) |s| if (s.message_id == id and (seq == null or s.sequence_no == seq.?)) return s;
             return null;
         }
@@ -139,6 +215,7 @@ pub fn State(comptime replay_capacity: usize, comptime sent_capacity: usize, com
             const content = seq & 1 != 0;
             switch (message) {
                 .new_session_created => if (!content) return error.InvalidSequence,
+                .get_future_salts => return error.UnsupportedConstructor,
                 .rpc_result => {
                     if (!content) return error.InvalidSequence;
                     if (id & 3 != 1) return error.InvalidMessageId;
@@ -150,7 +227,7 @@ pub fn State(comptime replay_capacity: usize, comptime sent_capacity: usize, com
                     // Both server residues are valid; RPC correlation stays separate.
                 },
                 .ping, .msgs_ack, .msg_container, .bad_msg_notification, .bad_server_salt => if (content) return error.InvalidSequence,
-                .pong => {
+                .pong, .future_salts => {
                     if (content) return error.InvalidSequence;
                     if (id & 3 != 1) return error.InvalidMessageId;
                 },
@@ -238,8 +315,41 @@ pub fn State(comptime replay_capacity: usize, comptime sent_capacity: usize, com
                     next.applyTimeRepair(action);
                 },
             }
-            if (view.header.server_salt != self.salt and view.header.server_salt != replacement_salt) return error.InvalidSalt;
-            if (replacement_salt) |replacement| next.salt = replacement;
+            // A reply cannot authorize its own enclosing packet. Consult only
+            // previously committed windows and correlated repair notifications.
+            const seconds: u32 = @intCast(outer_id >> 32);
+            const wire_salt = view.header.server_salt;
+            const trusted = if (self.schedule.len == 0)
+                wire_salt == self.salt
+            else
+                self.schedule.select(seconds, wire_salt) != null;
+            if (!trusted and wire_salt != replacement_salt) return error.InvalidSalt;
+            var refreshed = false;
+            var rejected = false;
+            for (events[0..count]) |event| switch (event.message) {
+                .future_salts => |reply| {
+                    const request = next.salt_request orelse return error.UncorrelatedRepair;
+                    if (reply.req_msg_id != request.message_id) return error.UncorrelatedRepair;
+                    next.schedule = try Schedule.parse(reply, server_now.unix_seconds);
+                    next.salt_request = null;
+                    refreshed = true;
+                },
+                .bad_server_salt => |notice| if (self.salt_request) |request| {
+                    if (notice.bad_msg_id == request.message_id) rejected = true;
+                },
+                else => {},
+            };
+            if (rejected) next.salt_request = null;
+            if (replacement_salt) |replacement| {
+                // The server can correct an earlier send alongside a valid
+                // schedule. A query cannot both succeed and be rejected.
+                if (refreshed and (rejected or next.schedule.select(seconds, replacement) == null))
+                    return error.InvalidRepair;
+                next.salt = replacement;
+                if (!refreshed) next.schedule = .{};
+            } else if (next.schedule.select(server_now.unix_seconds, null)) |active| {
+                next.salt = active;
+            }
             if (message == .msg_container) {
                 for (events[0..count]) |event| next.insertReplay(event.message_id);
             }

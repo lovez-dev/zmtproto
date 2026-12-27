@@ -15,6 +15,113 @@ fn view(message_id: u64, sequence_no: i32, salt: u64, body: []const u8) encrypte
 const S = client.State(3, 4, 4);
 const t0 = ids.Time{ .unix_seconds = 1000, .nanoseconds = 125_000_000 };
 
+fn atSecond(seconds: u32) ids.Time {
+    return .{ .unix_seconds = seconds, .nanoseconds = t0.nanoseconds };
+}
+
+fn scheduleReply(request_id: u64, output: *[52]u8) ![]const u8 {
+    var entries: [32]u8 = undefined;
+    std.mem.writeInt(u32, entries[0..4], 950, .little);
+    std.mem.writeInt(u32, entries[4..8], 1100, .little);
+    std.mem.writeInt(u64, entries[8..16], 7, .little);
+    std.mem.writeInt(u32, entries[16..20], 1050, .little);
+    std.mem.writeInt(u32, entries[20..24], 1500, .little);
+    std.mem.writeInt(u64, entries[24..32], 8, .little);
+    return service.encode(.{ .future_salts = .{
+        .req_msg_id = request_id,
+        .now = 1000,
+        .bytes = &entries,
+    } }, output, .{});
+}
+
+test "future salts rotate by server time and delayed packets never roll back the send salt" {
+    var state = try S.init(9, 7, 1000, t0);
+    const request = try state.allocateSaltRequest(t0);
+    try std.testing.expectError(error.SaltRequestPending, state.allocateSaltRequest(t0));
+    try std.testing.expect(!try state.needsSalts(t0));
+    var wire: [52]u8 = undefined;
+    const body = try scheduleReply(request.message_id.value, &wire);
+    var events: [1]client.Event = undefined;
+    const id = (@as(u64, 1000) << 32) | 1;
+    _ = try state.receiveAuthenticated(view(id, 0, 7, body), t0, &events);
+    try std.testing.expectEqual(0, state.ackIds().len);
+    try std.testing.expectError(
+        error.UncorrelatedRepair,
+        state.receiveAuthenticated(view(id + 4, 0, 7, body), t0, &events),
+    );
+    @memset(&wire, 0);
+    try std.testing.expectEqual(7, (try state.allocateSend(atSecond(1049), false)).server_salt);
+    try std.testing.expectEqual(8, (try state.allocateSend(atSecond(1050), true)).server_salt);
+
+    var ping: [12]u8 = undefined;
+    const bytes = pingBytes(&ping, 5);
+    const early = view((@as(u64, 1049) << 32) | 1, 0, 8, bytes);
+    try std.testing.expectError(
+        error.InvalidSalt,
+        state.receiveAuthenticated(early, atSecond(1100), &events),
+    );
+    const late = view((@as(u64, 1099) << 32) | 1, 0, 7, bytes);
+    _ = try state.receiveAuthenticated(late, atSecond(1100), &events);
+    try std.testing.expectEqual(8, state.salt);
+    const expired = view((@as(u64, 1100) << 32) | 1, 0, 7, bytes);
+    try std.testing.expectError(
+        error.InvalidSalt,
+        state.receiveAuthenticated(expired, atSecond(1100), &events),
+    );
+    try std.testing.expect(!try state.needsSalts(atSecond(1199)));
+    try std.testing.expect(try state.needsSalts(atSecond(1200)));
+    const last = try state.allocateSend(atSecond(1499), false);
+    try std.testing.expectError(
+        error.SaltScheduleExpired,
+        state.allocateSend(atSecond(1500), true),
+    );
+    try std.testing.expectEqual(last.message_id.value, state.generator.last.?.value);
+    try std.testing.expectEqual(1, state.sequence.content_count);
+}
+
+test "future salts reject malformed schedules without consuming the pending request" {
+    var state = try S.init(9, 7, 1000, t0);
+    const request = try state.allocateSaltRequest(t0);
+    var wire: [52]u8 = undefined;
+    var events: [1]client.Event = undefined;
+    const id = (@as(u64, 1000) << 32) | 1;
+    const body = try scheduleReply(request.message_id.value, &wire);
+    try std.testing.expectError(
+        error.InvalidSalt,
+        state.receiveAuthenticated(view(id, 0, 8, body), t0, &events),
+    );
+    for ([_]struct { offset: usize, value: u32 }{
+        .{ .offset = 12, .value = 1031 },
+        .{ .offset = 20, .value = 1001 },
+        .{ .offset = 24, .value = 950 },
+        .{ .offset = 36, .value = 1101 },
+        .{ .offset = 36, .value = 950 },
+        .{ .offset = 40, .value = 1099 },
+    }) |invalid| {
+        var malformed = wire;
+        std.mem.writeInt(u32, malformed[invalid.offset..][0..4], invalid.value, .little);
+        try std.testing.expectError(
+            error.InvalidRepair,
+            state.receiveAuthenticated(view(id, 0, 7, &malformed), t0, &events),
+        );
+        try std.testing.expectEqual(0, state.replay_len);
+        try std.testing.expectEqual(0, state.ackIds().len);
+    }
+    _ = try state.receiveAuthenticated(view(id, 0, 7, body), t0, &events);
+
+    const sent = try state.allocateSend(t0, false);
+    var buffer: [28]u8 = undefined;
+    const repair = try service.encode(.{ .bad_server_salt = .{
+        .bad_msg_id = sent.message_id.value,
+        .bad_msg_seqno = sent.sequence_no,
+        .error_code = 48,
+        .new_server_salt = 9,
+    } }, &buffer, .{});
+    _ = try state.receiveAuthenticated(view(id + 4, 0, 9, repair), t0, &events);
+    try std.testing.expect(try state.needsSalts(t0));
+    try std.testing.expectEqual(9, (try state.allocateSend(atSecond(1050), false)).server_salt);
+}
+
 test "receive rejects overlapping expansion storage before modifying session state" {
     var state = try S.init(9, 7, 1000, t0);
     // Deep comparisons must not read unused undefined capacity slots.
@@ -171,6 +278,45 @@ fn appendEntry(output: []u8, id: u64, seq: i32, body: []const u8) usize {
     std.mem.writeInt(i32, output[12..16], @intCast(body.len), .little);
     @memcpy(output[16..][0..body.len], body);
     return 16 + body.len;
+}
+
+test "future salts and an earlier ACK correction commit together only when consistent" {
+    var state = try S.init(9, 6, 1000, t0);
+    const ack = try state.allocateSend(t0, false);
+    const request = try state.allocateSaltRequest(t0);
+    var schedule: [52]u8 = undefined;
+    const reply = try scheduleReply(request.message_id.value, &schedule);
+    var repair: [28]u8 = undefined;
+    _ = try service.encode(.{ .bad_server_salt = .{
+        .bad_msg_id = ack.message_id.value,
+        .bad_msg_seqno = ack.sequence_no,
+        .error_code = 48,
+        .new_server_salt = 7,
+    } }, &repair, .{});
+    var wire: [120]u8 = undefined;
+    const base = @as(u64, 1000) << 32;
+    std.mem.writeInt(u32, wire[0..4], 0x73f1f8dc, .little);
+    std.mem.writeInt(i32, wire[4..8], 2, .little);
+    const second = 8 + appendEntry(wire[8..], base + 1, 0, reply);
+    var events: [2]client.Event = undefined;
+    const outer = view(base + 9, 0, 6, &wire);
+    for ([_]u64{ request.message_id.value, ack.message_id.value }) |rejected| {
+        std.mem.writeInt(u64, repair[4..12], rejected, .little);
+        const replacement: u64 = if (rejected == ack.message_id.value) 9 else 7;
+        std.mem.writeInt(u64, repair[20..28], replacement, .little);
+        _ = appendEntry(wire[second..], base + 5, 0, &repair);
+        try std.testing.expectError(
+            error.InvalidRepair,
+            state.receiveAuthenticated(outer, t0, &events),
+        );
+        try std.testing.expectEqual(0, state.replay_len);
+        try std.testing.expectEqual(6, state.salt);
+    }
+    std.mem.writeInt(u64, repair[20..28], 7, .little);
+    _ = appendEntry(wire[second..], base + 5, 0, &repair);
+    _ = try state.receiveAuthenticated(outer, t0, &events);
+    try std.testing.expectEqual(7, state.salt);
+    try std.testing.expectEqual(8, (try state.allocateSend(atSecond(1050), true)).server_salt);
 }
 
 test "container replay checks use the same window for every sibling" {
