@@ -6,6 +6,8 @@ const driver = @import("mox.zig");
 const events = @import("events.zig");
 const peers = @import("peers.zig");
 const dialogs = @import("dialogs.zig");
+const read_state = @import("read_state.zig");
+const notifications = @import("notifications.zig");
 const history = @import("history.zig");
 const lookup = @import("lookup.zig");
 const reactions = @import("reactions.zig");
@@ -269,6 +271,12 @@ pub fn SessionWithClient(comptime Client: type) type {
             return self.client.call(query, output, until) catch |err| return self.rpcFailed(err);
         }
 
+        fn boolResult(self: *Self, query: anytype, until: u64) !bool {
+            var output: [4]u8 = undefined;
+            const body = try self.callResult(query, &output, until);
+            return @import("receipts.zig").boolean(body);
+        }
+
         /// All profile slices borrow output, not session storage. A mismatched
         /// self result invalidates the connection rather than switching accounts.
         pub fn getMe(self: *Self, output: []u8, until: u64) !peers.Profile {
@@ -495,6 +503,96 @@ pub fn SessionWithClient(comptime Client: type) type {
             return dialogs.Page.decode(body, options);
         }
 
+        /// Mark incoming messages through a positive, inclusive message ID as read.
+        /// A user account receives account pts or a channel Bool, never a cursor commit.
+        pub fn readHistory(
+            self: *Self,
+            peer: InputPeer,
+            max_id: i32,
+            until: u64,
+        ) !read_state.HistoryResult {
+            _ = try self.requireUser();
+            const request: read_state.History = .{ .peer = peer, .max_id = max_id };
+            var output: [12]u8 = undefined;
+            const body = try self.callResult(request, &output, until);
+            return request.decode(body);
+        }
+
+        /// Read a single thread through max_id. For channel comments use the
+        /// linked discussion group and the thread root ID in that group.
+        pub fn readDiscussion(
+            self: *Self,
+            peer: InputPeer,
+            root_id: i32,
+            max_id: i32,
+            until: u64,
+        ) !bool {
+            _ = try self.requireUser();
+            const query = try read_state.discussionRequest(peer, root_id, max_id);
+            return self.boolResult(query, until);
+        }
+
+        /// Set or clear the manual unread marker independently of the read boundary.
+        pub fn markDialogUnread(
+            self: *Self,
+            peer: InputPeer,
+            unread: bool,
+            until: u64,
+        ) !bool {
+            _ = try self.requireUser();
+            return self.boolResult(try read_state.unreadRequest(peer, unread), until);
+        }
+
+        fn affectedHistory(self: *Self, query: anytype, until: u64) !full.MessagesAffectedHistory {
+            var output: [16]u8 = undefined;
+            const body = try self.callResult(query, &output, until);
+            return read_state.decodeAffected(body);
+        }
+
+        /// Mark mentions in one dialog or forum topic. A positive offset means work remains.
+        pub fn readMentions(
+            self: *Self,
+            scope: read_state.Scope,
+            until: u64,
+        ) !full.MessagesAffectedHistory {
+            _ = try self.requireUser();
+            return self.affectedHistory(try scope.mentions(), until);
+        }
+
+        /// Mark reactions as seen without changing the selection. One RPC per call.
+        pub fn readReactions(
+            self: *Self,
+            scope: read_state.Scope,
+            until: u64,
+        ) !full.MessagesAffectedHistory {
+            _ = try self.requireUser();
+            return self.affectedHistory(try scope.reactions(), until);
+        }
+
+        /// Read notification overrides for a dialog or forum topic. Sound strings borrow output.
+        pub fn getNotifySettings(
+            self: *Self,
+            target: notifications.Target,
+            output: []u8,
+            until: u64,
+        ) !full.PeerNotifySettings {
+            _ = try self.requireUser();
+            const body = try self.callResult(try target.request(), output, until);
+            return notifications.decode(body);
+        }
+
+        /// Send one settings object. No implicit fetch, merge or retry.
+        pub fn updateNotifySettings(
+            self: *Self,
+            target: notifications.Target,
+            settings: notifications.Settings,
+            until: u64,
+        ) !bool {
+            _ = try self.requireUser();
+            const query = try notifications.updateRequest(target, settings);
+            return self.boolResult(query, until);
+        }
+
         /// Fetch older messages without changing the live update cursor. The
         /// returned vectors borrow output; page.next is independent of it.
         pub fn getHistory(
@@ -672,9 +770,7 @@ pub fn SessionWithClient(comptime Client: type) type {
         /// Send one transient status and return Telegram's Bool. No automatic refresh.
         pub fn sendChatAction(self: *Self, options: activity.ChatAction, until: u64) !bool {
             _ = try self.ready();
-            var output: [4]u8 = undefined;
-            const body = try self.callResult(try options.request(), &output, until);
-            return activity.decodeResult(body);
+            return self.boolResult(try options.request(), until);
         }
 
         /// Confirm the edit by dialog and message ID, not just RPC success.

@@ -54,12 +54,7 @@ pub const Request = struct {
 
 /// Returns update metadata, not a count of deleted messages. The caller must
 /// reconcile it with the appropriate update stream before advancing any cursor.
-pub fn decode(body: []const u8) !api.full.MessagesAffectedMessages {
-    const result = try api.full.MessagesAffectedMessages.decode(body, .{});
-    if (result.pts < 0 or result.pts_count < 0 or result.pts_count > result.pts)
-        return error.InvalidAffectedPts;
-    return result;
-}
+pub const decode = @import("receipts.zig").affectedMessages;
 
 const testing = std.testing;
 

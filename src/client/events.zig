@@ -78,6 +78,80 @@ pub fn advanceLiveItem(
     };
 }
 
+/// An inclusive read boundary. Inbox refers to incoming messages read by this
+/// account. Outbox is the server's read boundary for outgoing messages.
+pub const Read = struct {
+    peer: updates.Peer,
+    direction: enum { inbox, outbox },
+    max_id: i32,
+    still_unread_count: ?i32 = null,
+    top_msg_id: ?i32 = null,
+    saved_peer_id: ?updates.Peer = null,
+
+    pub fn fromUpdate(item: *const updates.Update) !?Read {
+        switch (item.*) {
+            .read_history_inbox => |v| return .{
+                .peer = v.peer,
+                .direction = .inbox,
+                .max_id = v.max_id,
+                .still_unread_count = v.still_unread_count,
+                .top_msg_id = v.top_msg_id,
+            },
+            .read_history_outbox => |v| return .{
+                .peer = v.peer,
+                .direction = .outbox,
+                .max_id = v.max_id,
+            },
+            .other => |object| {
+                // Skip unrelated generated updates without decoding their payloads again.
+                var reader: @import("zmtproto").tl.Reader = .{ .input = object.bytes };
+                switch (try reader.readInt(u32)) {
+                    ids.updateReadChannelInbox,
+                    ids.updateReadChannelOutbox,
+                    ids.updateReadChannelDiscussionInbox,
+                    ids.updateReadChannelDiscussionOutbox,
+                    ids.updateReadMonoForumInbox,
+                    ids.updateReadMonoForumOutbox,
+                    => return channelRead(try object.value()),
+                    else => return null,
+                }
+            },
+            else => return null,
+        }
+    }
+
+    fn channelRead(value: @import("zmtproto").api.full.Update) ?Read {
+        return switch (value) {
+            .updateReadChannelInbox => |v| .{
+                .peer = .{ .channel = v.channel_id },
+                .direction = .inbox,
+                .max_id = v.max_id,
+                .still_unread_count = v.still_unread_count,
+            },
+            .updateReadChannelOutbox => |v| .{
+                .peer = .{ .channel = v.channel_id },
+                .direction = .outbox,
+                .max_id = v.max_id,
+            },
+            inline .updateReadChannelDiscussionInbox,
+            .updateReadChannelDiscussionOutbox,
+            => |v, tag| .{
+                .peer = .{ .channel = v.channel_id },
+                .direction = if (tag == .updateReadChannelDiscussionInbox) .inbox else .outbox,
+                .max_id = v.read_max_id,
+                .top_msg_id = v.top_msg_id,
+            },
+            inline .updateReadMonoForumInbox, .updateReadMonoForumOutbox => |v, tag| .{
+                .peer = .{ .channel = v.channel_id },
+                .direction = if (tag == .updateReadMonoForumInbox) .inbox else .outbox,
+                .max_id = v.read_max_id,
+                .saved_peer_id = updates.Peer.fromTl(v.saved_peer_id),
+            },
+            else => null,
+        };
+    }
+};
+
 pub const Handlers = struct {
     context: ?*anyopaque = null,
     on_updates: ?*const fn (?*anyopaque, updates.Updates) anyerror!void = null,
@@ -89,6 +163,8 @@ pub const Handlers = struct {
     /// Reaction events have no channel pts. Even for watched channels they can
     /// arrive on the live stream or in the account difference.
     on_reaction: ?*const fn (?*anyopaque, Reaction) anyerror!void = null,
+    /// Read boundaries can repeat across push and recovery. No implicit read RPC.
+    on_read: ?*const fn (?*anyopaque, Read) anyerror!void = null,
 
     /// Deliver the original envelope once, then typed events in wire order. The first
     /// error stops dispatch. All slices borrow the input; copy them before retaining them.
@@ -113,7 +189,7 @@ pub const Handlers = struct {
         watched: []const i64,
     ) !void {
         if (self.on_updates) |callback| try callback(self.context, value);
-        if (self.on_text == null and self.on_reaction == null) return;
+        if (self.on_text == null and self.on_reaction == null and self.on_read == null) return;
         switch (value) {
             .short_message, .short_chat_message => |short| {
                 const on_text = self.on_text orelse return;
@@ -169,6 +245,9 @@ pub const Handlers = struct {
     }
 
     fn emitUpdate(self: Handlers, item: *const updates.Update, watched: []const i64) !void {
+        if (self.on_read) |callback| {
+            if (try Read.fromUpdate(item)) |event| return callback(self.context, event);
+        }
         if (self.on_reaction) |callback| {
             if (Reaction.fromUpdate(item)) |event| return callback(self.context, event);
         }
@@ -183,7 +262,7 @@ pub const Handlers = struct {
     }
 
     fn pageEvents(self: Handlers, page: anytype, watched: []const i64) !void {
-        if (self.on_text == null and self.on_reaction == null) return;
+        if (self.on_text == null and self.on_reaction == null and self.on_read == null) return;
         if (self.on_text != null) {
             var messages = page.new_messages.iterator();
             while (try messages.next()) |*message| {
@@ -411,6 +490,105 @@ test "dispatch stops at the first rejected envelope or text" {
     try std.testing.expectEqual(1, record.envelopes);
     try std.testing.expectEqual(2, record.count);
     try std.testing.expectEqual(3, record.texts[1].id);
+}
+
+test "read-only listeners receive inbox, outbox and topic boundaries in order" {
+    const zmt = @import("zmtproto");
+    const Log = struct {
+        items: [8]Read = undefined,
+        count: usize = 0,
+
+        fn receive(raw: ?*anyopaque, value: Read) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.count == self.items.len) return error.UnexpectedRead;
+            self.items[self.count] = value;
+            self.count += 1;
+        }
+    };
+
+    const user: zmt.api.full.Peer = .{ .peerUser = .{ .user_id = 41 } };
+    const items = [_]zmt.api.full.Update{
+        .{ .updateReadHistoryInbox = .{
+            .flags = 2,
+            .peer = user,
+            .top_msg_id = 3,
+            .max_id = 11,
+            .still_unread_count = 0,
+            .pts = 10,
+            .pts_count = 1,
+        } },
+        .{ .updateReadHistoryOutbox = .{ .peer = user, .max_id = 12, .pts = 11, .pts_count = 1 } },
+        .{ .updateReadChannelInbox = .{
+            .flags = 0,
+            .channel_id = 77,
+            .max_id = 13,
+            .still_unread_count = 5,
+            .pts = 55,
+        } },
+        .{ .updateReadChannelOutbox = .{ .channel_id = 77, .max_id = 14 } },
+        .{ .updateReadChannelDiscussionInbox = .{
+            .flags = 0,
+            .channel_id = 77,
+            .top_msg_id = 4,
+            .read_max_id = 15,
+        } },
+        .{ .updateReadChannelDiscussionOutbox = .{
+            .channel_id = 77,
+            .top_msg_id = 4,
+            .read_max_id = 16,
+        } },
+        .{ .updateReadMonoForumInbox = .{
+            .channel_id = 78,
+            .saved_peer_id = user,
+            .read_max_id = 17,
+        } },
+        .{ .updateReadMonoForumOutbox = .{
+            .channel_id = 78,
+            .saved_peer_id = user,
+            .read_max_id = 18,
+        } },
+        .{ .updateReadFeaturedStickers = .{} },
+    };
+    var storage: [512]u8 = undefined;
+    var writer: zmt.tl.Writer = .{ .output = &storage };
+    try writer.writeInt(u32, ids.updates);
+    try writer.writeVectorHeader(items.len);
+    for (items) |item| try item.encode(&writer);
+    try writer.writeVectorHeader(0);
+    try writer.writeVectorHeader(0);
+    try writer.writeInt(i32, 1000);
+    try writer.writeInt(i32, 2);
+    const value = try updates.Updates.decode(try writer.written(), .{});
+    var log: Log = .{};
+    const handlers: Handlers = .{ .context = &log, .on_read = Log.receive };
+    try handlers.dispatchEnvelope(value, null, &.{77});
+    try std.testing.expectEqual(8, log.count);
+    for (log.items, 0..) |event, index| {
+        try std.testing.expectEqual(@as(i32, @intCast(11 + index)), event.max_id);
+        try std.testing.expectEqual(index % 2 == 0, event.direction == .inbox);
+        if (index < 2) {
+            try std.testing.expectEqual(41, event.peer.user);
+        } else {
+            try std.testing.expectEqual(@as(i64, if (index < 6) 77 else 78), event.peer.channel);
+        }
+    }
+    try std.testing.expectEqual(0, log.items[0].still_unread_count.?);
+    try std.testing.expectEqual(3, log.items[0].top_msg_id.?);
+    try std.testing.expect(log.items[1].still_unread_count == null);
+    try std.testing.expectEqual(5, log.items[2].still_unread_count.?);
+    for (log.items[4..6]) |event| try std.testing.expectEqual(4, event.top_msg_id.?);
+    for (log.items[6..]) |event| try std.testing.expectEqual(41, event.saved_peer_id.?.user);
+
+    log.count = 0;
+    try handlers.dispatchEnvelope(value, .{
+        .pts = 10,
+        .qts = 0,
+        .seq = 2,
+        .date = 1000,
+        .unread_count = 0,
+    }, &.{77});
+    try std.testing.expectEqual(1, log.count);
+    try std.testing.expectEqual(12, log.items[0].max_id);
 }
 
 test "watched channel reactions retain wire order and use account qts independently of seq" {

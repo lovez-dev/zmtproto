@@ -105,6 +105,17 @@ pub fn validate(peer: InputPeer) !void {
     }
 }
 
+/// A topic can belong to a supergroup or a bot with threaded mode enabled.
+/// Telegram checks the actual forum capability for the selected peer.
+pub fn validateTopic(peer: InputPeer, top_msg_id: i32) !void {
+    if (top_msg_id <= 0) return error.InvalidMessageId;
+    switch (peer) {
+        .user => _ = try inputUser(peer),
+        .channel => _ = try inputChannel(peer),
+        else => return error.InvalidPeer,
+    }
+}
+
 /// Byte bound for a UTF-8 message. Telegram enforces its own per-method text limits.
 pub fn validateText(message: []const u8) !void {
     if (message.len == 0 or message.len > 16384) return error.InvalidLength;

@@ -5,6 +5,7 @@ const api = @import("zmtproto").api;
 const sync = api.channel_sync;
 const disk = @import("channel_store.zig");
 const Handlers = @import("events.zig").Handlers;
+const Read = @import("events.zig").Read;
 const Account = @import("cursor_store.zig").Binding;
 const peers = @import("peers.zig");
 
@@ -150,10 +151,7 @@ pub const Receiver = struct {
         if (!final and pts == self.entry.pts) return error.StalledChannelDifference;
         switch (result) {
             .complete, .slice => |page| {
-                if (pts == self.entry.pts and
-                    (page.new_messages.count != 0 or page.other_updates.count != 0))
-                    return error.StalledChannelDifference;
-                try checkPage(page, self.binding.channel_id);
+                try checkPage(page, self.binding.channel_id, self.entry.pts);
                 try self.handlers.dispatchChannel(self.binding.channel_id, page);
             },
             else => {},
@@ -165,7 +163,11 @@ pub const Receiver = struct {
     }
 };
 
-fn checkPage(page: sync.Difference.Page, id: i64) !void {
+fn checkPage(page: sync.Difference.Page, id: i64, previous_pts: i32) !void {
+    // A final page may only report read boundaries without advancing channel pts.
+    // Slices still require progress, and no new message can use this exception.
+    const unchanged = page.pts == previous_pts;
+    if (unchanged and page.new_messages.count != 0) return error.StalledChannelDifference;
     var messages = page.new_messages.iterator();
     while (try messages.next()) |message| {
         const peer = switch (message) {
@@ -176,6 +178,12 @@ fn checkPage(page: sync.Difference.Page, id: i64) !void {
     }
     var updates = page.other_updates.iterator();
     while (try updates.next()) |item| {
+        const read = try Read.fromUpdate(&item);
+        if (read) |boundary| {
+            // Outbox and topic updates have no channel pts carrying the peer ID.
+            if (boundary.peer != .channel or boundary.peer.channel != id)
+                return error.UnexpectedChannel;
+        } else if (unchanged) return error.StalledChannelDifference;
         switch (item) {
             .channel_too_long => return error.ChannelDifferenceTooLong,
             .new_message, .edit_message => return error.UnexpectedChannel,
@@ -188,6 +196,13 @@ fn checkPage(page: sync.Difference.Page, id: i64) !void {
             else => {},
         }
         const cursor = try item.cursor();
+        if (unchanged) switch (cursor) {
+            .none => {},
+            .channel => |v| {
+                if (v.pts != page.pts or v.count != 0) return error.StalledChannelDifference;
+            },
+            else => return error.StalledChannelDifference,
+        };
         if (cursor == .channel) {
             const v = cursor.channel;
             if (v.id != id or v.pts > page.pts or v.pts < 0 or v.count < 0)
@@ -220,6 +235,77 @@ fn empty(bytes: []u8, pts: i32, final: bool) ![]const u8 {
     try w.writeInt(u32, @intFromBool(final));
     try w.writeInt(i32, pts);
     return w.written();
+}
+
+test "channel read callbacks reject foreign topics and commit only after success" {
+    const Capture = struct {
+        calls: usize = 0,
+
+        fn receive(raw: ?*anyopaque, read: Read) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            try std.testing.expectEqual(77, read.peer.channel);
+            try std.testing.expectEqual(31, read.top_msg_id.?);
+            try std.testing.expectEqual(42, read.max_id);
+            if (self.calls == 1) return error.ReadRejected;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var entry: Entry = .{ .pts = 20 };
+    var failed = false;
+    var capture: Capture = .{};
+    const receiver: Receiver = .{
+        .entry = &entry,
+        .target = 21,
+        .binding = .{ .account = test_account, .channel_id = 77 },
+        .store = .{ .io = std.testing.io, .dir = tmp.dir },
+        .handlers = .{ .context = &capture, .on_read = Capture.receive },
+        .failed = &failed,
+    };
+    try receiver.store.save(receiver.binding, entry.pts);
+
+    var bytes: [96]u8 = undefined;
+    for ([_]i64{ 78, 77 }) |id| {
+        var w: @import("zmtproto").tl.Writer = .{ .output = &bytes };
+        try w.writeInt(u32, api.constructor_ids.@"updates.channelDifference");
+        try w.writeInt(u32, 1);
+        try w.writeInt(i32, 21);
+        try w.writeVectorHeader(0);
+        try w.writeVectorHeader(1);
+        try (api.full.Update{ .updateReadChannelDiscussionOutbox = .{
+            .channel_id = id,
+            .top_msg_id = 31,
+            .read_max_id = 42,
+        } }).encode(&w);
+        try w.writeVectorHeader(0);
+        try w.writeVectorHeader(0);
+        const body = try w.written();
+        failed = false;
+        const expected = if (id == 78) error.UnexpectedChannel else error.ReadRejected;
+        try std.testing.expectError(expected, receiver.difference(body));
+        try std.testing.expect(failed and entry.pts == 20);
+        try std.testing.expectEqual(20, (try receiver.store.load(receiver.binding)).?);
+        if (id == 78) {
+            try std.testing.expectEqual(0, capture.calls);
+            continue;
+        }
+        failed = false;
+        try std.testing.expect(try receiver.difference(body));
+        try std.testing.expect(!failed and entry.pts == 21);
+        try std.testing.expectEqual(21, (try receiver.store.load(receiver.binding)).?);
+        try std.testing.expectEqual(2, capture.calls);
+
+        // Reconnection can deliver another read-only final page at the same pts.
+        try std.testing.expect(try receiver.difference(body));
+        try std.testing.expectEqual(3, capture.calls);
+        try std.testing.expectEqual(21, (try receiver.store.load(receiver.binding)).?);
+
+        // The same payload must never allow a stalled non-final page.
+        std.mem.writeInt(u32, bytes[4..8], 0, .little);
+        try std.testing.expectError(error.StalledChannelDifference, receiver.difference(body));
+        try std.testing.expectEqual(3, capture.calls);
+    }
 }
 
 test "late channel hints survive final replies and are bounded independently" {

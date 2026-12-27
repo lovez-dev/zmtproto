@@ -115,12 +115,7 @@ pub const ChatAction = struct {
 };
 
 /// Preserve both Telegram Bool results and require the entire response to match.
-pub fn decodeResult(body: []const u8) !bool {
-    var reader: zmt.tl.Reader = .{ .input = body };
-    const result = try full.readValue(full.MessagesSetTyping.Result, &reader, .{});
-    try reader.finish();
-    return result;
-}
+pub const decodeResult = @import("receipts.zig").boolean;
 
 const testing = std.testing;
 const user: InputPeer = .{ .user = .{ .id = 9, .access_hash = -72 } };

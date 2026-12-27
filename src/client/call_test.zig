@@ -8,6 +8,7 @@ const writes = @import("message_fixture.zig");
 const transfers = @import("media_fixture.zig");
 const social = @import("social_fixture.zig");
 const interactions = @import("interaction_fixture.zig");
+const dialog_state = @import("dialog_state_fixture.zig");
 const Loop = mox.DefaultLoop;
 const Client = integration.ClientWithLimits(Loop, 4096, 8192);
 const auth_key: [256]u8 = @splat(0x5a);
@@ -1329,7 +1330,8 @@ const RestoredServer = struct {
         const media_index = state_index + 2 + writes.count;
         const download_index = media_index + transfers.count;
         const social_index = download_index + 1;
-        const interaction_index = social_index + social.count(self.scenario == .bot);
+        const dialog_index = social_index + social.count(self.scenario == .bot);
+        const interaction_index = dialog_index + dialog_state.count(self.scenario == .bot);
         // Recovery: verify, lose a difference request, re-verify, then return
         // sliced history, a gap, authoritative catch-up and a final live frame.
         const steps = if (self.scenario == .migration)
@@ -1530,8 +1532,10 @@ const RestoredServer = struct {
                         .mtime = 0,
                         .bytes = "loopback document",
                     } }).encode(&writer);
-                } else if (index < interaction_index) {
+                } else if (index < dialog_index) {
                     try social.answer(index - social_index, request.body, &writer);
+                } else if (index < interaction_index) {
+                    try dialog_state.answer(index - dialog_index, request.body, &writer);
                 } else {
                     const step = index - interaction_index;
                     if (try interactions.answer(step, request.body, &writer) == .withhold) {
@@ -2398,6 +2402,9 @@ fn runScenario(bot: bool, mode: RunMode, fault: RecoveryFault) !void {
     try std.testing.expectEqual(@as(usize, if (bot) 4 else 7), capture.batch_updates.?);
 
     capture.batch_updates = 0;
+    try dialog_state.exercise(&session, bot, deadline);
+    try std.testing.expectEqual(0, capture.batch_updates.?);
+    try std.testing.expectEqual(0, session.client.rpc.?.pendingCount());
     try interactions.exercise(&session, bot, deadline);
     try std.testing.expectEqual(@as(usize, if (bot) 4 else 5), capture.batch_updates.?);
     try std.testing.expectEqual(@as(usize, if (bot) 2 else 3), capture.reactions);

@@ -196,7 +196,7 @@ _ = try session.poll(session.now() + std.time.ns_per_s);
 
 For an existing user, replace `connectBot` with `connectUser(dc, start, until)` and pass the returned `.code` or `.password` challenge to the UI. Submit input through `signIn(code, until)` or `checkPassword(password, until)` until `.authorized`. A failed attempt is retryable only while `session.login.state` still holds that challenge. `identity()` reports a verified `.bot` or `.user`. Clear copies from `botSnapshot()` or `userSnapshot()` after protected storage. `restoreBot` and `restoreUser` verify the expected account on a fresh connection. `close()` disconnects without logging out; a successful close permits reuse. `logOutUser` revokes user authorization; remove the stored snapshot only on confirmed success, then close even on failure.
 
-`startUpdates` obtains a baseline. Drive `poll` and `heartbeat()` from the owner. Each `poll` processes one frame and returns the number of update envelopes, zero for a service frame, or null on idle timeout. An RPC can also deliver events. For each envelope, `on_updates` runs first, then `on_text` and `on_reaction` run in wire order. `on_text` covers new and edited plain text. Check `outgoing` before responding. Copy borrowed data before returning and queue follow-up work outside the callback. A callback failure stops the batch before ACK and requires closing the connection. When polling manually, handle deduplication, cursor persistence and gap recovery, including notifications received before identity verification.
+`startUpdates` obtains a baseline. Drive `poll` and `heartbeat()` from the owner. Each `poll` processes one frame and returns the number of update envelopes, zero for a service frame, or null on idle timeout. An RPC can also deliver events. For each envelope, `on_updates` runs first, then `on_text`, `on_reaction` and `on_read` run in wire order. `on_text` covers new and edited plain text. Check `outgoing` before responding. Copy borrowed data before returning and queue follow-up work outside the callback. A callback failure stops the batch before ACK and requires closing the connection. When polling manually, handle deduplication, cursor persistence and gap recovery, including notifications received before identity verification.
 
 `sendText` requires one nonzero random ID per logical send. Persist the intent before sending if restart recovery matters. An uncorrelated result, timeout or callback failure can leave delivery uncertain; the session never retries a send. Use `session.client.retry_after_seconds` and `session.client.migration` for server-directed waits and redirects.
 
@@ -349,6 +349,54 @@ if (page.next) |older| {
 ```
 
 `getDialogs(.{ .limit = 25 }, output, until)` returns dialogs, top messages and peer tables. On the first page Telegram may include pinned entries in addition to the requested limit. Set `.exclude_pinned = true` for a strict row limit; continuation requests do so automatically. For another page, set `options.offset` to the non-null result of `try page.nextOffset()` and keep the folder selection unchanged. Both list methods accept limits from 1 to 100 and never commit update cursors. History continuation moves toward older messages using an exclusive message ID; it does not reconstruct deleted content.
+
+#### Read boundaries, unread markers and notifications
+
+These seven methods require a user account. Bot calls fail locally with
+`UserAccountRequired`. Fetching history and receiving events leave read status
+unchanged. Each explicit call sends at most one RPC and leaves the local
+`follow` cursor untouched. Reconcile an uncertain write before repeating it.
+
+- `readHistory(peer, max_id, until)` marks incoming messages through a positive
+  ID, inclusive. Inspect `.account` for update metadata in private chats and
+  basic groups, or `.channel` for Telegram's Bool in supergroups and channels.
+- `readDiscussion(peer, root_id, max_id, until)` marks only one thread. For
+  comments, use the linked discussion group and both IDs from that group.
+- `markDialogUnread(peer, true, until)` sets a manual reminder. Pass `false` to
+  clear it. Changing this flag leaves the message read boundary alone.
+- `readMentions(scope, until)` and `readReactions(scope, until)` clear their
+  respective unread indicators. A positive result `offset` means work remains.
+  To continue, issue a new call for the same scope within a bounded budget.
+  Neither method accepts an offset as input.
+
+Use `.{ .peer = peer }` for an entire dialog. Add a positive `top_msg_id` to
+select one forum topic in a supergroup or a private chat with a threaded bot.
+The following example reads notification settings and marks mentions only
+after the application has displayed that topic.
+
+```zig
+const target: zmtproto_mox.notifications.Target = .{ .peer = peer, .top_msg_id = topic_id };
+const settings = try session.getNotifySettings(target, output, until);
+try displayTopic(settings);
+const scope: zmtproto_mox.read_state.Scope = .{ .peer = peer, .top_msg_id = topic_id };
+const receipt = try session.readMentions(scope, until);
+if (receipt.offset > 0) try queueRemainingMentions(scope);
+```
+
+Local sound strings returned by `getNotifySettings` borrow `output`.
+`updateNotifySettings(target, settings, until)` accepts a
+`zmtproto_mox.notifications.Settings` value and returns Telegram's Bool.
+Supply the desired overrides together. The SDK omits null fields and sends
+explicit `false` and zero values. An empty object sends zero flags. There is
+no automatic merge with existing settings. Set `mute_until` to an absolute
+Unix timestamp in seconds or zero to unmute. The RPC deadline uses monotonic
+nanoseconds.
+
+Register `on_read(context, event)` for `zmtproto_mox.events.Read` updates.
+The `.inbox` and `.outbox` directions track incoming and outgoing messages
+respectively. Store `max_id` separately per peer, direction and optional
+`top_msg_id` or `saved_peer_id`. Boundaries can repeat during recovery.
+An absent `still_unread_count` means the server supplied no count.
 
 #### Message lookup, search and replies
 
