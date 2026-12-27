@@ -538,8 +538,6 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                                     result = .requested;
                                     continue;
                                 }
-                                // Preserve the existing wire-order error precedence.
-                                failure = null;
                                 rejection = rpc_failure;
                             },
                         }
@@ -547,9 +545,9 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                 }
                 // All borrowed responses and notifications have been consumed
                 // before any subsequent receive can replace plaintext storage.
-                // Publish a rejection only after callbacks and the ACK succeed.
+                // A correlated RPC rejection takes priority over service notices
+                // in either order, but only after callbacks and the ACK succeed.
                 try self.acknowledgeUntil(until);
-                if (failure) |err| return err;
                 if (rejection) |rpc_failure| {
                     self.captureRpcFailure(rpc_failure);
                     if (self.migration != null) return error.DcMigration;
@@ -557,6 +555,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                     if (rpc_failure.code == 401) return error.AuthorizationExpired;
                     return error.RpcError;
                 }
+                if (failure) |err| return err;
                 if (service_corrected and !salt_rejected) return error.ServerSaltChanged;
                 if (salt_rejected) {
                     if (result != null or salt_retries >= 2) return error.ServerRejectedRequest;

@@ -2789,3 +2789,177 @@ test "opt-in loopback soak repeats RPC stress and both account recoveries" {
         rounds * 2,
     });
 }
+
+const MixedRejection = struct {
+    const Outcome = error{ FloodWait, AuthorizationExpired, NotificationCheckpointFailed, Canceled };
+
+    fixture: *Fixture,
+    ack: zmt.mtproto.encrypted.Header,
+    base_id: u64,
+    correction_first: bool,
+    expected: Outcome,
+    request_id: u64 = 0,
+    callbacks: usize = 0,
+
+    pub fn encodeForMessage(self: *@This(), writer: *zmt.tl.Writer, id: u64) !void {
+        self.request_id = id;
+        try writer.writeInt(u32, 0x12345678);
+        try writer.writeInt(u64, id);
+
+        const service = zmt.mtproto.service;
+        var salt_bytes: [28]u8 = undefined;
+        const expired = self.expected == error.AuthorizationExpired;
+        const correction = if (expired)
+            try service.encode(.{ .bad_msg_notification = .{
+                .bad_msg_id = self.ack.message_id.value,
+                .bad_msg_seqno = self.ack.sequence_no,
+                .error_code = 32,
+            } }, &salt_bytes, .{})
+        else
+            try service.encode(.{ .bad_server_salt = .{
+                .bad_msg_id = self.ack.message_id.value,
+                .bad_msg_seqno = self.ack.sequence_no,
+                .error_code = 48,
+                .new_server_salt = salt + 1,
+            } }, &salt_bytes, .{});
+        var error_bytes: [64]u8 = undefined;
+        var failure: zmt.tl.Writer = .{ .output = &error_bytes };
+        try failure.writeInt(u32, 0x2144ca19);
+        try failure.writeInt(i32, if (expired) 401 else 420);
+        try failure.writeString(if (expired) "AUTH_KEY_UNREGISTERED" else "FLOOD_WAIT_30");
+        var result_bytes: [96]u8 = undefined;
+        const result = try service.encode(.{ .rpc_result = .{
+            .request_message_id = id,
+            .result = try failure.written(),
+        } }, &result_bytes, .{});
+
+        var storage: [256]u8 = undefined;
+        var container: zmt.tl.Writer = .{ .output = &storage };
+        try container.writeInt(u32, @backingInt(service.Constructor.msg_container));
+        try container.writeInt(i32, 3);
+        for (0..2) |index| {
+            const repair = (index == 0) == self.correction_first;
+            const body = if (repair) correction else result;
+            try container.writeInt(u64, self.base_id + 4 + 4 * index);
+            const correction_seq: i32 = if (self.correction_first) 2 else 4;
+            try container.writeInt(i32, if (repair) correction_seq else 3);
+            try container.writeInt(i32, @intCast(body.len));
+            @memcpy(storage[container.position..][0..body.len], body);
+            container.position += body.len;
+        }
+        try container.writeInt(u64, self.base_id + 12);
+        try container.writeInt(i32, 5);
+        try container.writeInt(i32, 4);
+        try container.writeInt(u32, zmt.api.constructor_ids.updatesTooLong);
+        try sendNotificationPacket(self.fixture, try container.written(), self.base_id + 16, 6);
+    }
+
+    fn handle(raw: ?*anyopaque, value: zmt.api.updates.Updates) !void {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        self.callbacks += 1;
+        try std.testing.expect(value == .too_long);
+        try std.testing.expect(self.fixture.client.lastRpcFailure() == null);
+        try self.fixture.readRequest(self.request_id, null);
+        try expectNoClientBytes(self.fixture);
+        switch (self.expected) {
+            error.FloodWait, error.AuthorizationExpired => {},
+            error.NotificationCheckpointFailed => return error.NotificationCheckpointFailed,
+            error.Canceled => self.fixture.stop.store(true, .release),
+        }
+    }
+
+    fn readAck(
+        fixture: *Fixture,
+        expected_salt: u64,
+        ids: []const u64,
+    ) !zmt.mtproto.encrypted.Header {
+        const loop = &fixture.server_loop;
+        const deadline = loop.now() + 5 * std.time.ns_per_s;
+        var prefix: [1]u8 = undefined;
+        _ = try loop.recvExact(fixture.peer, &prefix, .{ .deadline = deadline });
+        _ = try completion(loop, deadline);
+        var packet: [512]u8 = undefined;
+        const length = @as(usize, prefix[0]) * 4;
+        if (prefix[0] >= 0x7f) return error.UnexpectedFrame;
+        _ = try loop.recvExact(fixture.peer, packet[0..length], .{ .deadline = deadline });
+        _ = try completion(loop, deadline);
+        var plaintext: [512]u8 = undefined;
+        const frame = try zmt.mtproto.encrypted.decode(
+            packet[0..length],
+            &auth_key,
+            zmt.crypto.kdf.authKeyId(&auth_key),
+            &plaintext,
+            .{
+                .direction = .client_to_server,
+                .expected_session = session_id,
+                .expected_salt = expected_salt,
+                .server_time = (try integration.wallTime(std.testing.io)).unix_seconds,
+            },
+        );
+        const ack = try zmt.mtproto.service.decode(frame.body, .{});
+        try std.testing.expect(ack == .msgs_ack);
+        try std.testing.expectEqual(ids.len, ack.msgs_ack.count());
+        for (ids, 0..) |id, i| try std.testing.expectEqual(id, ack.msgs_ack.at(i));
+        return frame.header;
+    }
+};
+
+test "mixed RPC rejection and earlier ACK rejection preserve diagnostics in either order" {
+    for ([_]bool{ true, false }) |correction_first| {
+        const outcomes = [_]MixedRejection.Outcome{
+            error.FloodWait,
+            error.AuthorizationExpired,
+            error.NotificationCheckpointFailed,
+            error.Canceled,
+        };
+        for (outcomes) |expected| {
+            var fixture: Fixture = undefined;
+            try fixture.init();
+            defer fixture.close() catch @panic("loopback cleanup failed");
+            const client = &fixture.client;
+            const deadline = client.now() + 5 * std.time.ns_per_s;
+            const seconds = (try integration.wallTime(std.testing.io)).unix_seconds;
+            const base_id = (@as(u64, seconds) << 32) | 1;
+            var update: [4]u8 = undefined;
+            std.mem.writeInt(u32, &update, zmt.api.constructor_ids.updatesTooLong, .little);
+            try sendNotificationPacket(&fixture, &update, base_id, 1);
+            try std.testing.expectEqual(@as(?usize, 1), try client.pollUpdates(deadline));
+
+            var query: MixedRejection = .{
+                .fixture = &fixture,
+                .ack = try MixedRejection.readAck(&fixture, salt, &.{base_id}),
+                .base_id = base_id,
+                .correction_first = correction_first,
+                .expected = expected,
+            };
+            client.on_notification = MixedRejection.handle;
+            client.notification_context = &query;
+            try std.testing.expectError(expected, client.call(&query, &.{}, deadline));
+            try std.testing.expectEqual(1, query.callbacks);
+            try std.testing.expectEqual(0, client.rpc.?.pendingCount());
+            const expired = expected == error.AuthorizationExpired;
+            const current_salt = if (expired) salt else salt + 1;
+            try std.testing.expectEqual(current_salt, client.rpc.?.session.salt);
+            if (expired or expected == error.FloodWait) {
+                const result_id = base_id + @as(u64, if (correction_first) 8 else 4);
+                _ = try MixedRejection.readAck(&fixture, current_salt, &.{ result_id, base_id + 12 });
+                const failure = client.lastRpcFailure().?;
+                if (expired) {
+                    try std.testing.expectEqual(401, failure.code);
+                    try std.testing.expectEqual(.authorization, failure.kind);
+                    try std.testing.expect(failure.retry_after_seconds == null);
+                } else {
+                    try std.testing.expectEqual(420, failure.code);
+                    try std.testing.expectEqual(30, failure.retry_after_seconds.?);
+                }
+                const next = client.call(&query, &.{}, client.now());
+                try std.testing.expectError(error.RpcTimeout, next);
+            } else {
+                try std.testing.expect(client.broken);
+                try std.testing.expectEqual(2, client.rpc.?.session.ackIds().len);
+            }
+            try std.testing.expect(client.lastRpcFailure() == null);
+            try expectNoClientBytes(&fixture);
+        }
+    }
+}
