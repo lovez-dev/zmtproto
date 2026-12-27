@@ -17,6 +17,7 @@ const Scenario = struct {
     initialized: usize = 0,
     fail_close: bool = false,
     fail_media: bool = false,
+    expired_dc: ?i32 = null,
     part_request: [64]u8 = undefined,
     part_request_len: usize = 0,
     stop: ?*std.atomic.Value(bool) = null,
@@ -135,6 +136,10 @@ const Fake = struct {
                 }
             }
             self.scenario.queries += 1;
+            if (self.scenario.expired_dc == self.key.?.dc) {
+                self.last_rpc_error = 401;
+                return error.AuthorizationExpired;
+            }
             if (self.scenario.fail_media and self.key.?.dc == 2) {
                 self.broken = true;
                 return error.OperationFailed;
@@ -429,6 +434,47 @@ test "upload parts follow only explicit FILE_MIGRATE and retain stable file and 
             else => error.DcMigration,
         }, pool.call(1, queries[0], &output, 100));
         try std.testing.expectEqual(@as(usize, 1), scenario.queries);
+    }
+}
+
+test "expired media authorization is rebuilt only on the next explicit request" {
+    const queries = .{
+        Read{},
+        full.UploadSaveFilePart{ .file_id = 81, .file_part = 2, .bytes = "abcd" },
+    };
+    inline for (queries) |query| {
+        var scenario: Scenario = .{};
+        var source = control(&scenario);
+        var pool = try Pool.init(std.testing.allocator, &source, .{
+            .api_id = 123,
+            .max_connections = 1,
+            .session_bound = true,
+        });
+        defer pool.close() catch @panic("cleanup failed");
+        endpoints(&pool);
+        var output: [64]u8 = undefined;
+        _ = try pool.call(2, query, &output, 100);
+
+        scenario.expired_dc = 2;
+        try std.testing.expectError(error.AuthorizationExpired, pool.call(2, query, &output, 100));
+        try std.testing.expectEqual(.authorization, pool.failure.?.kind);
+        try std.testing.expectEqual(401, pool.failure.?.code);
+        try std.testing.expectEqual(2, scenario.queries);
+        try std.testing.expectEqual(1, scenario.opened);
+        try std.testing.expect(pool.control == &source);
+        try std.testing.expect(source.last_rpc_error == null and !source.broken);
+
+        _ = try pool.callControl(full.HelpGetNearestDc{}, &output, 100);
+        try std.testing.expect(pool.failure == null);
+        try std.testing.expectEqual(1, scenario.opened);
+
+        scenario.expired_dc = null;
+        _ = try pool.call(2, query, &output, 100);
+        try std.testing.expectEqual(4, scenario.queries);
+        try std.testing.expectEqual(1, scenario.closed);
+        try std.testing.expectEqual(2, scenario.opened);
+        try std.testing.expectEqual(2, scenario.exports);
+        try std.testing.expectEqual(2, scenario.imports);
     }
 }
 

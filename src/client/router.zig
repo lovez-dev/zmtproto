@@ -426,6 +426,12 @@ pub fn RouterWithBackend(comptime Backend: type, comptime capacity: usize) type 
                 const client = if (slot) |entry| &entry.owned.client else self.control;
                 const initialized = if (slot) |entry| &entry.initialized else &self.control_initialized;
                 const result = self.invoke(client, initialized, query, output, deadline) catch |err| {
+                    if (err == error.AuthorizationExpired) {
+                        // Retire only the affected pool entry on the next acquisition.
+                        // Preserve the rejection and leave retries to the caller.
+                        if (slot) |entry| entry.ready = false;
+                        return err;
+                    }
                     const part_redirect = err == error.DcMigration and client.migration != null and
                         client.migration.?.reason == .file and isFilePart(id);
                     if (!isIdempotent(id) and !part_redirect) return err;
