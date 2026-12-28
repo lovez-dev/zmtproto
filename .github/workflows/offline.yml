@@ -107,6 +107,7 @@ jobs:
             zmtproto/examples/consumer/{build.zig,consumer.zig,core.zig}
           zig fetch --pkg-dir packages --save=zmtproto ./zmtproto.tar.gz
           for sdk in packages/zmtproto-*; do
+            printf 'Archived SDK package hash: %s\n' "${sdk##*/}"
             test -f "$sdk/LICENSE"
             test -f "$sdk/API.md"
             test -f "$sdk/CHANGELOG.md"
