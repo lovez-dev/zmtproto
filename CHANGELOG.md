@@ -10,6 +10,8 @@ hash using the [installation instructions](README.md#installation).
 
 - `FollowOptions.progress` reports transport counters after catch-up and
   each sent heartbeat. The read-only listener enables this with `--progress`.
+  `FollowStats.pongs` counts timely, matched heartbeat replies separately
+  from sent heartbeats.
 - [Member changes and join requests](README.md#member-changes-and-join-requests)
   distinguish the actor from the affected member and individual applications
   from pending queue snapshots.

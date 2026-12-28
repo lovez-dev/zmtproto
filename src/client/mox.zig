@@ -384,6 +384,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
         salt_deadline: ?u64 = null,
         salt_refresh_after: u64 = 0,
         salt_schedules: u32 = 0,
+        pongs: u32 = 0,
         follow_heartbeat_at: ?u64 = null,
         failed_stage: ?FollowStage = null,
         last_rpc_error: ?i32 = null,
@@ -1327,6 +1328,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                     if (self.loop.now() >= ping.deadline) return error.PingTimeout;
                     if (pong.msg_id != ping.message_id or pong.ping_id != ping.ping_id) return error.UnexpectedPong;
                     self.ping = null;
+                    self.pongs +|= 1;
                 },
                 else => {},
             };
@@ -1545,6 +1547,7 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
             self.salt_deadline = null;
             self.salt_refresh_after = 0;
             self.salt_schedules = 0;
+            self.pongs = 0;
             self.follow_heartbeat_at = null;
             self.pending = null;
             self.terminal = null;

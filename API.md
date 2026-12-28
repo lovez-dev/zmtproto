@@ -59,6 +59,8 @@ uncommitted. Close after a stream error. Recovery does not replay business reque
 An optional `FollowOptions.progress` callback receives `progress_context` and
 a copy of `FollowStats` after catch-up and each sent heartbeat. It runs on
 the owner thread and must not call back into the session.
+`heartbeats` counts pings sent by this call. `pongs` counts validated replies
+received during the call, including replies to an earlier pending ping.
 
 ### Event handlers
 

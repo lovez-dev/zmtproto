@@ -14,6 +14,8 @@ const timeout_ns = 15 * std.time.ns_per_s;
 /// Per-call counters and the last rejected outer frame type. No account data.
 pub const Stats = struct {
     heartbeats: u32 = 0,
+    /// Timely matching replies received here, including a ping from an earlier call.
+    pongs: u32 = 0,
     salt_requests: u32 = 0,
     salt_schedules: u32 = 0,
     salt_rotations: u32 = 0,
@@ -26,12 +28,20 @@ pub const Stats = struct {
     salt_mismatches: u32 = 0,
     last_mismatch: ?@import("mox.zig").SaltFrame = null,
 
-    fn withSaltActivity(self: Stats, client: anytype, schedules: u32, rotations: u32) Stats {
+    fn withActivity(self: Stats, client: anytype, start: Activity) Stats {
         var snapshot = self;
-        snapshot.salt_schedules +|= client.salt_schedules -| schedules;
-        snapshot.salt_rotations +|= client.rpc.?.session.salt_rotations -| rotations;
+        snapshot.pongs +|= client.pongs -| start.pongs;
+        snapshot.salt_schedules +|= client.salt_schedules -| start.schedules;
+        snapshot.salt_rotations +|= client.rpc.?.session.salt_rotations -| start.rotations;
         return snapshot;
     }
+};
+
+// The transport counters span consecutive short calls on a single connection.
+const Activity = struct {
+    pongs: u32,
+    schedules: u32,
+    rotations: u32,
 };
 
 pub const Options = struct {
@@ -293,9 +303,9 @@ const Tracker = struct {
         }
     }
 
-    fn report(client: anytype, options: Options, schedules: u32, rotations: u32) void {
+    fn report(client: anytype, options: Options, start: Activity) void {
         const notify = options.progress orelse return;
-        const snapshot = options.stats.?.withSaltActivity(client, schedules, rotations);
+        const snapshot = options.stats.?.withActivity(client, start);
         client.notification_active = true;
         defer client.notification_active = false;
         notify(options.progress_context, snapshot);
@@ -303,10 +313,13 @@ const Tracker = struct {
 
     fn connected(self: *Tracker, session: anytype, options: Options, until: u64) !sync.State {
         const client = &session.client;
-        const schedules = client.salt_schedules;
-        const rotations = client.rpc.?.session.salt_rotations;
+        const start: Activity = .{
+            .pongs = client.pongs,
+            .schedules = client.salt_schedules,
+            .rotations = client.rpc.?.session.salt_rotations,
+        };
         defer if (options.stats) |stats| {
-            stats.* = stats.withSaltActivity(client, schedules, rotations);
+            stats.* = stats.withActivity(client, start);
         };
         const previous = client.on_notification;
         const context = client.notification_context;
@@ -335,7 +348,7 @@ const Tracker = struct {
         if (client.follow_heartbeat_at == null) {
             client.follow_heartbeat_at = session.now() +| interval;
         }
-        report(client, options, schedules, rotations);
+        report(client, options, start);
         while (session.now() < until) {
             if (options.max_frames != 0 and self.frames >= options.max_frames) break;
             if (session.now() >= client.follow_heartbeat_at.?) {
@@ -350,7 +363,7 @@ const Tracker = struct {
                     if (options.stats) |stats| stats.heartbeats +|= 1;
                 }
                 client.follow_heartbeat_at = session.now() +| interval;
-                if (send_ping) report(client, options, schedules, rotations);
+                if (send_ping) report(client, options, start);
                 if (session.now() >= until) break;
             }
             // Stop receiving at the requested deadline. Give the last accepted
@@ -825,6 +838,7 @@ test "the final frame gets a bounded ACK grace without extending receive or reco
         const Receiver = struct {
             clock: u64 = 1,
             notification_active: bool = false,
+            pongs: u32 = 0,
             rpc: ?struct { session: struct { salt_rotations: u32 = 0 } = .{} } = .{},
             salt_schedules: u32 = 0,
             follow_heartbeat_at: ?u64 = null,
@@ -864,6 +878,47 @@ test "the final frame gets a bounded ACK grace without extending receive or reco
     try std.testing.expect(mock.client.on_notification == null);
 }
 
+test "Pong progress snapshots do not recount replies across reconnects" {
+    const Client = struct {
+        rpc: ?struct { session: struct { salt_rotations: u32 = 0 } = .{} } = .{},
+        salt_schedules: u32 = 0,
+        notification_active: bool = false,
+        pongs: u32,
+    };
+    const Capture = struct {
+        values: [4]u32 = undefined,
+        count: usize = 0,
+
+        fn collect(context: ?*anyopaque, stats: Stats) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.values[self.count] = stats.pongs;
+            self.count += 1;
+        }
+    };
+    var stats: Stats = .{};
+    var capture: Capture = .{};
+    const options: Options = .{
+        .dir = std.Io.Dir.cwd(),
+        .stats = &stats,
+        .progress = Capture.collect,
+        .progress_context = &capture,
+    };
+    var client: Client = .{ .pongs = 9 };
+    const first: Activity = .{ .pongs = 7, .schedules = 0, .rotations = 0 };
+    Tracker.report(&client, options, first);
+    Tracker.report(&client, options, first);
+    try std.testing.expectEqual(0, stats.pongs);
+    stats = stats.withActivity(&client, first);
+    const fresh: Activity = .{ .pongs = 0, .schedules = 0, .rotations = 0 };
+    client.pongs = 0;
+    Tracker.report(&client, options, fresh);
+    client.pongs = 1;
+    Tracker.report(&client, options, fresh);
+    stats = stats.withActivity(&client, fresh);
+    try std.testing.expectEqualSlices(u32, &.{ 2, 2, 2, 3 }, &capture.values);
+    try std.testing.expectEqual(3, stats.pongs);
+}
+
 test "short follow windows share the service timer across calls" {
     const Capture = struct {
         samples: [3]Stats = undefined,
@@ -889,6 +944,7 @@ test "short follow windows share the service timer across calls" {
         const Receiver = struct {
             clock: u64 = 0,
             notification_active: bool = false,
+            pongs: u32 = 5,
             rpc: ?struct { session: struct { salt_rotations: u32 = 0 } = .{} } = .{},
             salt_schedules: u32 = 0,
             follow_heartbeat_at: ?u64 = null,
@@ -903,6 +959,7 @@ test "short follow windows share the service timer across calls" {
 
             fn heartbeatUntil(self: *@This(), _: u64) !void {
                 try std.testing.expectEqual(30 * std.time.ns_per_s, self.clock);
+                self.ping = 1;
                 self.salt_schedules += 1;
                 self.rpc.?.session.salt_rotations += 1;
             }
@@ -914,6 +971,11 @@ test "short follow windows share the service timer across calls" {
 
             fn pollUpdatesUntil(self: *@This(), wake_at: u64, _: u64) !?usize {
                 try std.testing.expect(wake_at > self.clock);
+                if (self.ping != null) {
+                    self.pongs += 1;
+                    self.ping = null;
+                    return 0;
+                }
                 self.clock = wake_at;
                 return null;
             }
@@ -945,6 +1007,17 @@ test "short follow windows share the service timer across calls" {
     try std.testing.expectEqual(3, stats.salt_rotations);
     try std.testing.expectEqual(4, stats.salt_schedules);
     try std.testing.expectEqual(1, stats.heartbeats);
+    try std.testing.expectEqual(0, stats.pongs);
+
+    // A later window receives the pending Pong once. No new heartbeat is due.
+    for ([_]u64{ 45, 50 }, 0..) |seconds, i| {
+        var tracker = testTracker(tmp.dir);
+        var window: Stats = .{};
+        const options: Options = .{ .dir = tmp.dir, .stats = &window };
+        _ = try tracker.connected(&mock, options, seconds * std.time.ns_per_s);
+        try std.testing.expectEqual(0, window.heartbeats);
+        try std.testing.expectEqual(@as(u32, @intFromBool(i == 0)), window.pongs);
+    }
 }
 
 test "recovery stops at a page budget even when slices advance" {

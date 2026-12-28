@@ -463,7 +463,10 @@ try recordProgress(current);
   is a cumulative copy for this call, including current salt activity. It
   works even without a separate `.stats` output. The owner thread calls it
   after initial catch-up, after each successful reconnect and catch-up, and
-  after sending a heartbeat. A sent heartbeat does not confirm a Pong.
+  after sending a heartbeat. `heartbeats` counts sends. `pongs` counts replies
+  received during this call that matched both IDs before the deadline.
+  A short call can end with a pending ping whose reply arrives in the next
+  call. No extra request is sent to collect these statistics.
   Keep the callback brief and avoid session calls. No progress callbacks
   run while waiting for a connection. Use `.stats` for final failure details.
 - Other counters cover heartbeats, salt requests,

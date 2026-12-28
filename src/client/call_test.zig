@@ -1023,6 +1023,7 @@ test "future salts match only their request and leave polling usable without an 
 
         try std.testing.expectEqual(@as(?usize, 0), try client.pollUpdates(end));
         try std.testing.expectEqual(1, client.salt_schedules);
+        try std.testing.expectEqual(0, client.pongs);
         try std.testing.expect(client.salt_deadline == null);
         client.salt_refresh_after = 0;
         try std.testing.expect(!try client.refreshSaltsUntil(end));
@@ -1035,6 +1036,7 @@ test "future salts match only their request and leave polling usable without an 
         try sendNotificationPacket(&fixture, pong, id + 4, 0);
         try std.testing.expectEqual(@as(?usize, 0), try client.pollUpdates(end));
         try std.testing.expect(client.ping == null and !client.broken);
+        try std.testing.expectEqual(1, client.pongs);
         try expectNoClientBytes(&fixture);
     }
 }
@@ -1067,6 +1069,45 @@ test "future salts deadline also bounds receives outside polling" {
     try std.testing.expectError(error.RpcTimeout, client.next(end));
     try std.testing.expect(client.broken);
     try std.testing.expectEqual(0, client.salt_schedules);
+}
+
+test "heartbeat counts only timely Pongs matching both pending IDs" {
+    const PongCase = enum { wrong_message, wrong_ping, expired, valid };
+    for ([_]PongCase{ .wrong_message, .wrong_ping, .expired, .valid }) |reply| {
+        var fixture: Fixture = undefined;
+        try fixture.init();
+        defer fixture.close() catch @panic("loopback cleanup failed");
+        const client = &fixture.client;
+        const end = client.now() + 5 * std.time.ns_per_s;
+        try client.heartbeatUntil(end);
+        const pending = client.ping.?;
+        const seconds = (try integration.wallTime(std.testing.io)).unix_seconds;
+        const id = (@as(u64, seconds) << 32) | 1;
+        var bytes: [32]u8 = undefined;
+        const pong = try zmt.mtproto.service.encode(.{ .pong = .{
+            .msg_id = if (reply == .wrong_message) pending.message_id ^ 4 else pending.message_id,
+            .ping_id = if (reply == .wrong_ping) pending.ping_id ^ 1 else pending.ping_id,
+        } }, &bytes, .{});
+        try sendNotificationPacket(&fixture, pong, id, 0);
+        if (reply == .expired) client.ping.?.deadline = client.now();
+        switch (reply) {
+            .wrong_message, .wrong_ping => {
+                try std.testing.expectError(error.UnexpectedPong, client.pollUpdates(end));
+            },
+            .expired => try std.testing.expectError(error.PingTimeout, client.pollUpdates(end)),
+            .valid => {
+                try std.testing.expectEqual(@as(?usize, 0), try client.pollUpdates(end));
+                try std.testing.expectEqual(1, client.pongs);
+                try std.testing.expect(client.ping == null);
+                try sendNotificationPacket(&fixture, pong, id + 4, 0);
+                try std.testing.expectError(error.UnexpectedPong, client.pollUpdates(end));
+            },
+        }
+        try std.testing.expectEqual(@as(u32, @intFromBool(reply == .valid)), client.pongs);
+        try std.testing.expect(client.broken);
+        try client.close();
+        try std.testing.expectEqual(0, client.pongs);
+    }
 }
 
 test "heartbeat distinguishes an unknown Pong salt from a correlated correction" {
@@ -1123,6 +1164,7 @@ test "heartbeat distinguishes an unknown Pong salt from a correlated correction"
             try std.testing.expect(client.salt_mismatch == .pong);
             try std.testing.expectEqual(0, client.rpc.?.session.replay_len);
         }
+        try std.testing.expectEqual(0, client.pongs);
         try std.testing.expect(client.broken);
         try expectNoClientBytes(&fixture);
     }
@@ -3298,6 +3340,7 @@ fn exerciseChannels(
 
 fn expectFollowStats(expected: integration.FollowStats, actual: integration.FollowStats) !void {
     try std.testing.expectEqual(expected.heartbeats, actual.heartbeats);
+    try std.testing.expectEqual(expected.pongs, actual.pongs);
     try std.testing.expectEqual(expected.salt_requests, actual.salt_requests);
     try std.testing.expectEqual(expected.salt_schedules, actual.salt_schedules);
     try std.testing.expectEqual(expected.salt_rotations, actual.salt_rotations);

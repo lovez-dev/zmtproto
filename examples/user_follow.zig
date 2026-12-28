@@ -242,12 +242,14 @@ fn onProgress(_: ?*anyopaque, stats: sdk.FollowStats) void {
 
 fn printStats(comptime prefix: []const u8, stats: sdk.FollowStats) void {
     std.debug.print(
-        prefix ++ "Heartbeats {d}, reconnect attempts {d}, recoveries {d}, last failure {s}, " ++
+        prefix ++ "Heartbeats {d}, matched Pongs {d}, reconnect attempts {d}, " ++
+            "recoveries {d}, last failure {s}, " ++
             "timeouts {d}, last timeout {s}, salt requests {d}, " ++
             "schedules received {d}, scheduled rotations {d}, salt corrections {d}, " ++
             "salt mismatches {d}, last mismatch {s}.\n",
         .{
             stats.heartbeats,
+            stats.pongs,
             stats.reconnect_attempts,
             stats.recoveries,
             if (stats.last_failure) |stage| @tagName(stage) else "none",
