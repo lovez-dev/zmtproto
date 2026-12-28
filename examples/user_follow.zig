@@ -12,7 +12,8 @@ const Environment = std.process.Environ.Map;
 const Dir = std.Io.Dir;
 
 const usage =
-    \\Usage: user-follow (--live-user | --live-profile) [--duration SECONDS] | --help
+    \\Usage: user-follow (--live-user | --live-profile) [--duration SECONDS] [--progress] | --help
+    \\--progress prints anonymous transport counters after catch-up and each heartbeat sent.
     \\Count incoming text, media and service callbacks plus all deletion batches.
     \\Connect to Telegram production only with an explicit live mode. Ctrl+C stops early.
     \\Duration: 1-86400 seconds after restore (default 60). No login prompts or sends.
@@ -26,7 +27,11 @@ const usage =
     \\
 ;
 
-const Options = struct { mode: enum { user, profile }, seconds: u64 = 60 };
+const Options = struct {
+    mode: enum { user, profile },
+    seconds: u64 = 60,
+    progress: bool = false,
+};
 
 fn parse(args: []const [:0]const u8) !?Options {
     if (args.len == 0) return null;
@@ -38,11 +43,20 @@ fn parse(args: []const [:0]const u8) !?Options {
         .profile
     else
         return error.InvalidArgument };
-    if (args.len == 1) return options;
-    if (args.len != 3 or !std.mem.eql(u8, args[1], "--duration")) return error.InvalidArgument;
-    const seconds = std.fmt.parseInt(u64, args[2], 10) catch return error.InvalidDuration;
-    if (seconds == 0 or seconds > 86400) return error.InvalidDuration;
-    options.seconds = seconds;
+    var have_duration = false;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--progress")) {
+            if (options.progress) return error.InvalidArgument;
+            options.progress = true;
+        } else if (std.mem.eql(u8, args[i], "--duration")) {
+            if (have_duration or i + 1 == args.len) return error.InvalidArgument;
+            have_duration = true;
+            i += 1;
+            options.seconds = std.fmt.parseInt(u64, args[i], 10) catch return error.InvalidDuration;
+            if (options.seconds == 0 or options.seconds > 86400) return error.InvalidDuration;
+        } else return error.InvalidArgument;
+    }
     return options;
 }
 
@@ -211,8 +225,24 @@ fn run(io: std.Io, env: *const Environment, options: Options, counts: *Counts) !
     defer if (local == null) cursor.close(io);
     std.debug.print("User authorization restored. Following updates.\n", .{});
     var stats: sdk.FollowStats = .{};
-    defer std.debug.print(
-        "Heartbeats {d}, reconnect attempts {d}, recoveries {d}, last failure {s}, " ++
+    defer printStats("", stats);
+    // Keep the same cursor lock and retry budget for the entire observation.
+    _ = try session.follow(.{
+        .dir = cursor,
+        .user_init = metadata,
+        .retry = .{ .reset_after_ns = 5 * std.time.ns_per_min },
+        .stats = &stats,
+        .progress = if (options.progress) onProgress else null,
+    }, session.now() +| options.seconds * std.time.ns_per_s);
+}
+
+fn onProgress(_: ?*anyopaque, stats: sdk.FollowStats) void {
+    printStats("Progress: ", stats);
+}
+
+fn printStats(comptime prefix: []const u8, stats: sdk.FollowStats) void {
+    std.debug.print(
+        prefix ++ "Heartbeats {d}, reconnect attempts {d}, recoveries {d}, last failure {s}, " ++
             "timeouts {d}, last timeout {s}, salt requests {d}, " ++
             "schedules received {d}, scheduled rotations {d}, salt corrections {d}, " ++
             "salt mismatches {d}, last mismatch {s}.\n",
@@ -231,14 +261,6 @@ fn run(io: std.Io, env: *const Environment, options: Options, counts: *Counts) !
             if (stats.last_mismatch) |kind| @tagName(kind) else "none",
         },
     );
-    // follow establishes the first baseline or catches up from the persisted cursor.
-    // Reuse the same metadata so every reconnect also verifies the saved identity.
-    _ = try session.follow(.{
-        .dir = cursor,
-        .user_init = metadata,
-        .retry = .{ .reset_after_ns = 5 * std.time.ns_per_min },
-        .stats = &stats,
-    }, session.now() +| options.seconds * std.time.ns_per_s);
 }
 
 fn fatal(err: anyerror) noreturn {
@@ -260,6 +282,22 @@ test "user follow stays offline unless explicitly requested with bounded duratio
             "--live-user", "--duration", duration,
         }));
     }
+}
+
+test "progress requires an explicit live mode and accepts either flag order" {
+    try std.testing.expectError(error.InvalidArgument, parse(&.{"--progress"}));
+    try std.testing.expectError(error.InvalidArgument, parse(&.{
+        "--live-user", "--progress", "--progress",
+    }));
+    try std.testing.expectError(error.InvalidArgument, parse(&.{
+        "--live-profile", "--duration", "10", "--duration", "20",
+    }));
+    try std.testing.expectError(error.InvalidArgument, parse(&.{ "--live-user", "--duration" }));
+    const user = try parse(&.{ "--live-user", "--progress", "--duration", "90" });
+    const local = try parse(&.{ "--live-profile", "--duration", "90", "--progress" });
+    try std.testing.expect(user.?.progress and user.?.seconds == 90);
+    try std.testing.expect(local.?.progress and local.?.seconds == 90);
+    try std.testing.expect(!(try parse(&.{"--live-profile"})).?.progress);
 }
 
 test "user follow requires an explicit absolute cursor directory" {

@@ -67,7 +67,7 @@ Use only an account and operations approved for the run. Review the
 [read-only listener](examples/user_follow.zig) and its configuration in the
 [recovery guide](README.md#following-global-and-channel-updates-across-disconnects).
 Run a single listener per profile. Keep the existing login and cursors.
-For a 24-hour observation, pass `--duration 86400` with the appropriate
+For a 24-hour observation, pass `--duration 86400 --progress` with the appropriate
 profile option. Record the binary's source commit before starting.
 
 - Verify restore, heartbeat progress, salt rotations, reconnect attempts,

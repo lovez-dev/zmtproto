@@ -1076,6 +1076,8 @@ pub fn SessionWithClient(comptime Client: type) type {
         /// Drive global and configured channel recovery on the owning thread. No business
         /// operation is retried. After a stream error, close before reusing the session.
         pub fn follow(self: *Self, options: follower.Options, until: u64) !messages.State {
+            // A nested call must not reset the active listener's counters.
+            if (self.client.notification_active) return error.NotificationReentry;
             if (options.stats) |stats| stats.* = .{};
             const account = try self.ready();
             try options.validate(self.api_id, account == .bot);
@@ -1085,7 +1087,10 @@ pub fn SessionWithClient(comptime Client: type) type {
             const writer = try store.lockWriter();
             defer writer.close(store.io);
             errdefer self.phase = .closing;
-            return follower.run(self, options, until, resumeBot);
+            var local_stats: follower.Stats = .{};
+            var active = options;
+            if (active.progress != null and active.stats == null) active.stats = &local_stats;
+            return follower.run(self, active, until, resumeBot);
         }
 
         /// Consume one frame; null means no frame arrived by the deadline.

@@ -56,6 +56,9 @@ the SDK accepts either account type. Telegram still checks access and permission
 For managed recovery, use a private single-writer cursor directory per account. Users
 must supply `user_init`. Keep handlers idempotent. A failed callback leaves its page
 uncommitted. Close after a stream error. Recovery does not replay business requests.
+An optional `FollowOptions.progress` callback receives `progress_context` and
+a copy of `FollowStats` after catch-up and each sent heartbeat. It runs on
+the owner thread and must not call back into the session.
 
 ### Event handlers
 

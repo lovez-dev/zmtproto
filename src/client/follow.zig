@@ -25,6 +25,13 @@ pub const Stats = struct {
     salt_corrections: u32 = 0,
     salt_mismatches: u32 = 0,
     last_mismatch: ?@import("mox.zig").SaltFrame = null,
+
+    fn withSaltActivity(self: Stats, client: anytype, schedules: u32, rotations: u32) Stats {
+        var snapshot = self;
+        snapshot.salt_schedules +|= client.salt_schedules -| schedules;
+        snapshot.salt_rotations +|= client.rpc.?.session.salt_rotations -| rotations;
+        return snapshot;
+    }
 };
 
 pub const Options = struct {
@@ -37,6 +44,10 @@ pub const Options = struct {
     retry: reconnect.Policy = .{},
     /// Reset before validation. Read after follow returns, including on error.
     stats: ?*Stats = null,
+    /// Receives a copy after catch-up and each sent heartbeat on the owner thread.
+    /// Keep this callback short. Do not reenter the session.
+    progress: ?*const fn (?*anyopaque, Stats) void = null,
+    progress_context: ?*anyopaque = null,
     max_pages: u16 = 64,
     /// Stop after this many live frames, including service frames. Zero runs
     /// until the deadline. Finish gap recovery only within the receive budget.
@@ -282,13 +293,20 @@ const Tracker = struct {
         }
     }
 
+    fn report(client: anytype, options: Options, schedules: u32, rotations: u32) void {
+        const notify = options.progress orelse return;
+        const snapshot = options.stats.?.withSaltActivity(client, schedules, rotations);
+        client.notification_active = true;
+        defer client.notification_active = false;
+        notify(options.progress_context, snapshot);
+    }
+
     fn connected(self: *Tracker, session: anytype, options: Options, until: u64) !sync.State {
         const client = &session.client;
         const schedules = client.salt_schedules;
         const rotations = client.rpc.?.session.salt_rotations;
         defer if (options.stats) |stats| {
-            stats.salt_schedules +|= client.salt_schedules -| schedules;
-            stats.salt_rotations +|= client.rpc.?.session.salt_rotations -| rotations;
+            stats.* = stats.withSaltActivity(client, schedules, rotations);
         };
         const previous = client.on_notification;
         const context = client.notification_context;
@@ -317,6 +335,7 @@ const Tracker = struct {
         if (client.follow_heartbeat_at == null) {
             client.follow_heartbeat_at = session.now() +| interval;
         }
+        report(client, options, schedules, rotations);
         while (session.now() < until) {
             if (options.max_frames != 0 and self.frames >= options.max_frames) break;
             if (session.now() >= client.follow_heartbeat_at.?) {
@@ -324,12 +343,15 @@ const Tracker = struct {
                 if (try client.refreshSaltsUntil(until)) {
                     if (options.stats) |stats| stats.salt_requests +|= 1;
                 }
-                if (client.ping == null) {
+                const send_ping = client.ping == null;
+                if (send_ping) {
                     self.stage = .heartbeat;
                     try client.heartbeatUntil(until);
                     if (options.stats) |stats| stats.heartbeats +|= 1;
                 }
                 client.follow_heartbeat_at = session.now() +| interval;
+                if (send_ping) report(client, options, schedules, rotations);
+                if (session.now() >= until) break;
             }
             // Stop receiving at the requested deadline. Give the last accepted
             // frame a bounded ACK grace period, never another receive window.
@@ -712,6 +734,7 @@ test "the final frame gets a bounded ACK grace without extending receive or reco
 
         const Receiver = struct {
             clock: u64 = 1,
+            notification_active: bool = false,
             rpc: ?struct { session: struct { salt_rotations: u32 = 0 } = .{} } = .{},
             salt_schedules: u32 = 0,
             follow_heartbeat_at: ?u64 = null,
@@ -752,6 +775,19 @@ test "the final frame gets a bounded ACK grace without extending receive or reco
 }
 
 test "short follow windows share the service timer across calls" {
+    const Capture = struct {
+        samples: [3]Stats = undefined,
+        count: usize = 0,
+        clock: *u64,
+
+        fn collect(context: ?*anyopaque, stats: Stats) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.samples[self.count] = stats;
+            self.count += 1;
+            // A slow observer must not trigger another receive after the deadline.
+            if (stats.heartbeats == 1) self.clock.* += 11 * std.time.ns_per_s;
+        }
+    };
     const Mock = struct {
         client: Receiver = .{},
         subscribed: bool = true,
@@ -762,6 +798,7 @@ test "short follow windows share the service timer across calls" {
 
         const Receiver = struct {
             clock: u64 = 0,
+            notification_active: bool = false,
             rpc: ?struct { session: struct { salt_rotations: u32 = 0 } = .{} } = .{},
             salt_schedules: u32 = 0,
             follow_heartbeat_at: ?u64 = null,
@@ -776,6 +813,7 @@ test "short follow windows share the service timer across calls" {
 
             fn heartbeatUntil(self: *@This(), _: u64) !void {
                 try std.testing.expectEqual(30 * std.time.ns_per_s, self.clock);
+                self.salt_schedules += 1;
                 self.rpc.?.session.salt_rotations += 1;
             }
 
@@ -794,14 +832,28 @@ test "short follow windows share the service timer across calls" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var mock: Mock = .{};
-    var stats: Stats = .{};
+    var capture: Capture = .{ .clock = &mock.client.clock };
+    var stats: Stats = .{ .salt_schedules = 3, .salt_rotations = 2 };
     for ([_]u64{ 20, 40 }) |seconds| {
         var tracker = testTracker(tmp.dir);
-        const options: Options = .{ .dir = tmp.dir, .stats = &stats };
+        const options: Options = .{
+            .dir = tmp.dir,
+            .stats = &stats,
+            .progress = Capture.collect,
+            .progress_context = &capture,
+        };
         _ = try tracker.connected(&mock, options, seconds * std.time.ns_per_s);
+        try std.testing.expect(!mock.client.notification_active);
     }
+    try std.testing.expectEqual(3, capture.count);
+    try std.testing.expectEqual(41 * std.time.ns_per_s, mock.client.clock);
+    try std.testing.expectEqual(60 * std.time.ns_per_s, mock.client.follow_heartbeat_at.?);
+    try std.testing.expectEqual(0, capture.samples[0].heartbeats);
+    try std.testing.expectEqualDeep(capture.samples[0], capture.samples[1]);
+    try std.testing.expectEqualDeep(stats, capture.samples[2]);
     try std.testing.expectEqual(1, stats.salt_requests);
-    try std.testing.expectEqual(1, stats.salt_rotations);
+    try std.testing.expectEqual(3, stats.salt_rotations);
+    try std.testing.expectEqual(4, stats.salt_schedules);
     try std.testing.expectEqual(1, stats.heartbeats);
 }
 

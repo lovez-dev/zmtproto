@@ -451,13 +451,22 @@ try recordProgress(current);
   obtains its own schedule.
 - An unexpected salt causes the whole packet to be discarded before delivery, ACK or cursor advancement. A correlated `bad_server_salt` for a service send or current sync read supplies a verified replacement. When the reconnect budget runs out, `follow` returns `InvalidSalt` for a mismatch, `ServerSaltChanged` for this correction or `SaltScheduleExpired` when no scheduled salt covers a send.
 - Pass a caller-owned `zmtproto_mox.FollowStats` in `.stats`. Each call resets it
-  before connection and option checks. `reconnect_attempts` counts attempts
+  before connection and option checks. A rejected reentrant call leaves the
+  active listener's counters alone. `reconnect_attempts` counts attempts
   across all budgets. `recoveries` counts those that completed verification
   and catch-up. `last_failure` records the latest retryable failure stage,
   even when the budget is exhausted. `timeouts` and `last_timeout` track
   timeout failures separately. These stages describe the operation that
   failed and cannot identify the underlying network cause.
-  Other counters cover heartbeats, salt requests,
+- Set `FollowOptions.progress` to a function taking `(?*anyopaque, FollowStats)`
+  and returning `void`. The first argument is `progress_context`. The second
+  is a cumulative copy for this call, including current salt activity. It
+  works even without a separate `.stats` output. The owner thread calls it
+  after initial catch-up, after each successful reconnect and catch-up, and
+  after sending a heartbeat. A sent heartbeat does not confirm a Pong.
+  Keep the callback brief and avoid session calls. No progress callbacks
+  run while waiting for a connection. Use `.stats` for final failure details.
+- Other counters cover heartbeats, salt requests,
   schedules received, rotations, corrections, mismatches and the last mismatched
   frame type. `salt_rotations` counts changes to a later advertised window within
   a connection. Initial schedules, explicit corrections and revisiting a window
@@ -510,6 +519,10 @@ On Windows, after `session-probe --live-enroll`, run `./zig-out/bin/user-follow 
 For a portable SDK store, set the same `ZMTPROTO_API_ID`, `ZMTPROTO_USER_ID`, `ZMTPROTO_USER_STORE_DIR` and `ZMTPROTO_USER_STORE_KEY` as for `session-probe --live-user`. Set `ZMTPROTO_CURSOR_DIR` to a separate private directory. Both paths must be absolute and already exist (0700 on POSIX, a private ACL on Windows). Stop any other process using this authorization or cursor first.
 
 Run `./zig-out/bin/user-follow --live-user --duration 120` to listen for two minutes after restore. The default is 60 seconds, maximum 86400. Ctrl+C closes the connection without logging out. Only the global cursor is saved; reuse it for catch-up. Counts reflect callbacks, not unique messages. The example does not subscribe to channel recovery or mark messages read.
+
+Append `--progress` to either live mode to print anonymous transport counters
+after catch-up and each sent heartbeat. This adds no network requests. The
+final summary is printed even when progress output is disabled.
 
 #### Replies, edits, forwarding and deletion
 

@@ -2710,14 +2710,23 @@ fn exerciseFinalFrame(
         },
     };
     session.handlers = .{ .context = &delay, .on_text = Delay.text };
+    var reports: usize = 0;
     const current = try session.follow(.{
         .dir = tmp.dir,
         .user_init = metadata,
+        .progress_context = &reports,
+        .progress = struct {
+            fn collect(ctx: ?*anyopaque, _: integration.FollowStats) void {
+                const count: *usize = @ptrCast(@alignCast(ctx.?));
+                count.* += 1;
+            }
+        }.collect,
         .channels = if (mode == .final_channel_difference) &.{.{
             .peer = .{ .channel = .{ .id = 77, .access_hash = -71 } },
             .initial_pts = 20,
         }} else &.{},
     }, delay.until);
+    try std.testing.expectEqual(1, reports);
     try std.testing.expect(delay.remaining.len == 0 and session.now() >= delay.until);
     try std.testing.expect(session.now() < delay.until + std.time.ns_per_s);
     try std.testing.expect(!session.client.broken);
@@ -3302,6 +3311,23 @@ fn exerciseFollow(
         store: integration.cursor_store.Store,
         next_id: i32 = 11,
         pages: usize = 0,
+        reports: usize = 0,
+        snapshot: integration.FollowStats = .{},
+        active: ?*integration.FollowStats = null,
+        reentry_blocked: bool = false,
+
+        fn progress(raw: ?*anyopaque, stats: integration.FollowStats) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.reports += 1;
+            self.snapshot = stats;
+            _ = self.session.follow(.{
+                .dir = self.store.dir,
+                .stats = self.active,
+            }, self.session.now()) catch |err| {
+                self.reentry_blocked = err == error.NotificationReentry;
+                return;
+            };
+        }
 
         fn page(raw: ?*anyopaque, value: zmt.api.update_sync.Difference.Page) !void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
@@ -3350,10 +3376,13 @@ fn exerciseFollow(
     }, deadline));
     try expectFollowStats(.{}, stats);
     stats.heartbeats = 99;
+    capture.active = &stats;
     const options: integration.FollowOptions = .{
         .dir = tmp.dir,
         .user_init = if (bot) null else metadata,
         .stats = &stats,
+        .progress = Capture.progress,
+        .progress_context = &capture,
         .max_frames = 3,
         .retry = .{
             .max_attempts = if (fault == .restore_salt) 2 else 1,
@@ -3364,6 +3393,7 @@ fn exerciseFollow(
         const writer = try store.lockWriter();
         defer writer.close(store.io);
         try std.testing.expectError(error.CursorInUse, session.follow(options, deadline));
+        try std.testing.expectEqual(0, capture.reports);
         try expectFollowStats(.{}, stats);
         try std.testing.expectEqual(10, (try store.load(binding)).?.pts);
         try std.testing.expect(capture.pages == 0 and capture.next_id == 11);
@@ -3372,6 +3402,7 @@ fn exerciseFollow(
     if (fault == .exhausted) {
         try std.testing.expectError(error.InvalidSalt, session.follow(options, deadline));
         (try store.lockWriter()).close(store.io);
+        try std.testing.expectEqual(0, capture.reports);
         try std.testing.expectEqual(1, stats.reconnect_attempts);
         try std.testing.expectEqual(0, stats.recoveries);
         try std.testing.expect(stats.last_failure == .identity);
@@ -3384,6 +3415,9 @@ fn exerciseFollow(
     }
     const current = try session.follow(options, deadline);
     (try store.lockWriter()).close(store.io);
+    try std.testing.expectEqual(1, capture.reports);
+    try std.testing.expect(capture.reentry_blocked);
+    try expectFollowStats(stats, capture.snapshot);
     try std.testing.expect(current.pts == 14 and current.seq == 4 and current.date == 1005);
     try expectFollowStats(.{
         .reconnect_attempts = options.retry.max_attempts,
