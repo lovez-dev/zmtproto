@@ -221,7 +221,11 @@ pub fn build(b: *std.Build) void {
 
     const bot_echo = ctx.addExe("bot-echo", "examples/bot_echo.zig", mox_imports);
     const process_fixture = ctx.addExe("bot-process-fixture", "examples/bot_echo/process_fixture.zig", mox_imports);
-    const process_runner = ctx.addExe("bot-process-lifecycle", "examples/bot_echo/process_lifecycle.zig", &.{});
+    const process_runner = ctx.addExe(
+        "bot-process-lifecycle",
+        "examples/bot_echo/process_lifecycle.zig",
+        mox_imports,
+    );
     const process_build = b.step("build-process-lifecycle", "Compile the offline lifecycle runner and fixture");
     process_build.dependOn(&b.addInstallArtifact(process_fixture, .{}).step);
     process_build.dependOn(&b.addInstallArtifact(process_runner, .{}).step);

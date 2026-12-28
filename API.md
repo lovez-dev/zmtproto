@@ -51,7 +51,7 @@ the SDK accepts either account type. Telegram still checks access and permission
 | `startUpdates` | Both | Obtain a baseline for manual polling. Manage your own cursor and gaps. |
 | `poll` | Both | Process one frame. Returns an envelope count or `null` on idle timeout. |
 | `heartbeat` | Both | Send a ping. Only one may be pending. |
-| `follow` | Both | Drive heartbeats, bounded reconnects and global or watched channel recovery. |
+| `follow` | Both | Drive heartbeats, bounded reconnects and global or watched channel recovery. `CursorInUse` means another writer holds the directory lock. Retry after it stops. |
 
 For managed recovery, use a private single-writer cursor directory per account. Users
 must supply `user_init`. Keep handlers idempotent. A failed callback leaves its page

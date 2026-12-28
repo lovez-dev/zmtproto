@@ -3299,12 +3299,14 @@ fn exerciseFollow(
 ) !void {
     const Capture = struct {
         session: *TestSession,
+        store: integration.cursor_store.Store,
         next_id: i32 = 11,
         pages: usize = 0,
 
         fn page(raw: ?*anyopaque, value: zmt.api.update_sync.Difference.Page) !void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             try std.testing.expectError(error.NotificationReentry, self.session.close());
+            try std.testing.expectError(error.CursorInUse, self.store.lockWriter());
             try std.testing.expectEqual(self.pages + 1, value.new_messages.count);
             self.pages += 1;
         }
@@ -3327,7 +3329,7 @@ fn exerciseFollow(
         .bot = bot,
     };
     try store.save(binding, .{ .pts = 10, .qts = 0, .date = 1000, .seq = 2, .unread_count = 0 });
-    var capture: Capture = .{ .session = session };
+    var capture: Capture = .{ .session = session, .store = store };
     const previous = session.handlers;
     defer session.handlers = previous;
     session.handlers = .{
@@ -3358,8 +3360,18 @@ fn exerciseFollow(
             .initial_delay_ns = std.time.ns_per_ms,
         },
     };
+    {
+        const writer = try store.lockWriter();
+        defer writer.close(store.io);
+        try std.testing.expectError(error.CursorInUse, session.follow(options, deadline));
+        try expectFollowStats(.{}, stats);
+        try std.testing.expectEqual(10, (try store.load(binding)).?.pts);
+        try std.testing.expect(capture.pages == 0 and capture.next_id == 11);
+        try std.testing.expectEqual(@as(i64, 200), session.identity().?.id());
+    }
     if (fault == .exhausted) {
         try std.testing.expectError(error.InvalidSalt, session.follow(options, deadline));
+        (try store.lockWriter()).close(store.io);
         try std.testing.expectEqual(1, stats.reconnect_attempts);
         try std.testing.expectEqual(0, stats.recoveries);
         try std.testing.expect(stats.last_failure == .identity);
@@ -3371,6 +3383,7 @@ fn exerciseFollow(
         return;
     }
     const current = try session.follow(options, deadline);
+    (try store.lockWriter()).close(store.io);
     try std.testing.expect(current.pts == 14 and current.seq == 4 and current.date == 1005);
     try expectFollowStats(.{
         .reconnect_attempts = options.retry.max_attempts,

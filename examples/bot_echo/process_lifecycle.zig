@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const cursors = @import("zmtproto_mox").cursor_store;
 
 const timeout_ms: i64 = 15_000;
 const poll_ms: u64 = 20;
@@ -124,12 +125,22 @@ fn runChecks(
     try requireContains(initial, "restored=false previous_pts=10 pts=11 queue=1 uncertain=false");
     try requireContains(initial, "pending_receive=true");
 
+    const dir = try std.Io.Dir.cwd().openDir(io, state, .{});
+    defer dir.close(io);
+    const store: cursors.Store = .{ .io = io, .dir = dir };
+    if (store.lockWriter()) |unexpected| {
+        unexpected.close(io);
+        return Error.AssertionFailed;
+    } else |err| if (err != error.CursorInUse) return err;
+    std.debug.print("PASS cursor lock refusal across processes\n", .{});
+
     // A live child holds the checkpoint lock, so the real CLI must refuse.
     try runCli(allocator, io, cli, state, cli_stop, env, .locked);
     std.debug.print("PASS lock refusal: real CLI reports StateInUse while a child is live\n", .{});
 
     // A running session exits cleanly on a stop file and closes its socket.
     try first.finish(.stop_file, stop);
+    (try store.lockWriter()).close(io);
     try expectStateFiles(io, state);
     std.debug.print("PASS stop-file: running session with pending receive exits cleanly; socket EOF and zero I/O\n", .{});
 
@@ -209,6 +220,8 @@ fn runChecks(
     }
 
     // The final child released its lock, so the real CLI can load and exit.
+    (try store.lockWriter()).close(io);
+    std.debug.print("PASS cursor lock release after child exit\n", .{});
     try runCli(allocator, io, cli, state, cli_stop, env, .clean);
     std.debug.print("PASS final lock release and bounded child reaping\n", .{});
 }
@@ -578,16 +591,19 @@ fn expectStateFiles(io: std.Io, state: []const u8) !void {
     var iterator = dir.iterate();
     var found_bin = false;
     var found_lock = false;
+    var found_cursor_lock = false;
     while (try iterator.next(io)) |entry| {
         if (std.mem.eql(u8, entry.name, "checkpoint.bin")) {
             found_bin = true;
         } else if (std.mem.eql(u8, entry.name, "checkpoint.lock")) {
             found_lock = true;
+        } else if (std.mem.eql(u8, entry.name, cursors.lock_filename)) {
+            found_cursor_lock = true;
         } else {
             return Error.UnexpectedStateFiles;
         }
     }
-    try require(found_bin and found_lock);
+    try require(found_bin and found_lock and found_cursor_lock);
 }
 
 fn hashCheckpoint(allocator: std.mem.Allocator, io: std.Io, state: []const u8) ![]u8 {

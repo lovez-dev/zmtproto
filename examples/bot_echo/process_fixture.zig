@@ -26,6 +26,11 @@ pub fn main(init: std.process.Init) !void {
     if (args.len != 4 and !signal_console) return error.InvalidArgument;
     port = try std.fmt.parseInt(u16, args[3], 10);
     if (port == 0) return error.InvalidArgument;
+    const state = try std.Io.Dir.cwd().openDir(init.io, args[1], .{});
+    defer state.close(init.io);
+    const cursors: driver.cursor_store.Store = .{ .io = init.io, .dir = state };
+    const writer = try cursors.lockWriter();
+    defer writer.close(init.io);
     // Allocate before installing Guard: changing consoles resets handlers.
     if (builtin.os.tag == .windows) {
         if (signal_console) try console.init();

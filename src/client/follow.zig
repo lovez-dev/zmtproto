@@ -28,7 +28,7 @@ pub const Stats = struct {
 };
 
 pub const Options = struct {
-    /// One private directory per account, with exactly one writer.
+    /// One private directory per account. Session.follow locks it for the call.
     dir: std.Io.Dir,
     /// Optional channel/supergroup subscriptions. Borrowed until follow returns.
     channels: []const channel.Watch = &.{},

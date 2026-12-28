@@ -8,6 +8,23 @@ test "the installed API index lists each public Session method and event exactly
     try checkIndex(@embedFile("session_index"));
 }
 
+test "manual cursor writers hold the same lock as Session.follow" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store: sdk.cursor_store.Store = .{ .dir = tmp.dir, .io = testing.io };
+    const account: sdk.cursor_store.Binding = .{ .api_id = 42, .account_id = 100, .bot = true };
+    {
+        const writer = try store.lockWriter();
+        defer writer.close(store.io);
+        try testing.expect(try store.load(account) == null);
+        try store.save(account, .{ .pts = 1, .qts = 0, .date = 1000, .seq = 1, .unread_count = 0 });
+        try testing.expectError(error.CursorInUse, store.lockWriter());
+    }
+    const next = try store.lockWriter();
+    defer next.close(store.io);
+    try testing.expectEqual(1, (try store.load(account)).?.pts);
+}
+
 test "reject an incorrect event index even when the handler exists" {
     const heading = "### Event handlers\n";
     const media = "| `on_media` | `.media` |\n";

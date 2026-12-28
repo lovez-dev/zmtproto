@@ -28,6 +28,9 @@ hash using the [installation instructions](README.md#installation).
 
 ### Fixed
 
+- `Session.follow` now takes an exclusive cursor lock across reconnects.
+  A competing listener returns `CursorInUse` before reading the checkpoint
+  or issuing a recovery request.
 - `Session.follow` now requests an account difference on `updatePtsChanged`
   before delivering ordered messages or advancing the saved cursor.
 - Account recovery delivers each new `qts` once per successful page and
@@ -47,6 +50,10 @@ hash using the [installation instructions](README.md#installation).
 
 ### Upgrading
 
+- Use a local cursor directory that supports file locking. Leave the empty
+  `messages-cursor.lock` in place. Stop older listeners before switching
+  versions. Older Windows profile tools may treat the empty lock file as
+  leftover state after logout. Use the current tools to enroll again.
 - Add `.media`, `.delete`, `.service`, `.chat_action`, `.member` and
   `.join_request` to exhaustive switches on `dispatch.Event`.
   Existing handler initializers can omit the new callbacks. Text command

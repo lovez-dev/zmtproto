@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 const zmt = @import("zmtproto");
 
 const filename = "messages-cursor.bin";
+pub const lock_filename = "messages-cursor.lock";
 const magic = "ZMTCUR01";
 const checksum_length = 32;
 const body_length = magic.len + @sizeOf(i32) + @sizeOf(i64) + @sizeOf(i32) +
@@ -22,6 +23,35 @@ pub const Binding = struct {
 pub const Store = struct {
     io: std.Io,
     dir: std.Io.Dir,
+
+    /// Hold this handle across global and channel recovery. Close it to release
+    /// the lock. Never unlink it: a second writer could lock a different inode.
+    pub fn lockWriter(self: Store) !std.Io.File {
+        const file = self.dir.createFile(self.io, lock_filename, .{
+            .read = true,
+            .exclusive = true,
+            .truncate = false,
+            .permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600),
+        }) catch |err| switch (err) {
+            error.PathAlreadyExists => blk: {
+                const info = try self.dir.statFile(self.io, lock_filename, .{
+                    .follow_symlinks = false,
+                });
+                if (info.kind != .file or info.size != 0) return error.InvalidCursorLock;
+                break :blk try self.dir.openFile(self.io, lock_filename, .{
+                    .mode = .read_write,
+                    .allow_directory = false,
+                    .follow_symlinks = false,
+                });
+            },
+            else => return err,
+        };
+        errdefer file.close(self.io);
+        const stat = try file.stat(self.io);
+        if (stat.kind != .file or stat.size != 0) return error.InvalidCursorLock;
+        if (!try file.tryLock(self.io, .exclusive)) return error.CursorInUse;
+        return file;
+    }
 
     pub fn save(self: Store, binding: Binding, state: zmt.api.messages.State) !void {
         try validateBinding(binding);
@@ -266,6 +296,47 @@ test "cursor store rejects corruption truncation trailing bytes and illegal stat
     var invalid = test_state;
     invalid.pts = -1;
     try std.testing.expectError(error.InvalidCursorState, store.save(test_binding, invalid));
+}
+
+test "cursor writer lock survives checkpoint replacement and release" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = testStore(&tmp);
+    const other = try tmp.dir.openDir(store.io, ".", .{});
+    defer other.close(store.io);
+    const contender: Store = .{ .io = store.io, .dir = other };
+    {
+        const writer = try store.lockWriter();
+        defer writer.close(store.io);
+        try std.testing.expectError(error.CursorInUse, contender.lockWriter());
+        try store.save(test_binding, test_state);
+        try std.testing.expectError(error.CursorInUse, contender.lockWriter());
+    }
+    const next = try contender.lockWriter();
+    defer next.close(store.io);
+    try std.testing.expectEqualDeep(test_state, (try contender.load(test_binding)).?);
+}
+
+test "cursor writer lock preserves unexpected files" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = testStore(&tmp);
+    try tmp.dir.writeFile(store.io, .{ .sub_path = lock_filename, .data = "keep" });
+    try std.testing.expectError(error.InvalidCursorLock, store.lockWriter());
+    var buf: [4]u8 = undefined;
+    try std.testing.expectEqualStrings("keep", try tmp.dir.readFile(store.io, lock_filename, &buf));
+}
+
+test "cursor writer lock rejects a symlink to an empty file" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = testStore(&tmp);
+    try tmp.dir.writeFile(store.io, .{ .sub_path = "other", .data = "" });
+    tmp.dir.symLink(store.io, "other", lock_filename, .{}) catch |err| {
+        if (err == error.PermissionDenied) return error.SkipZigTest;
+        return err;
+    };
+    try std.testing.expectError(error.InvalidCursorLock, store.lockWriter());
 }
 
 test "cursor store validates binding before writing" {

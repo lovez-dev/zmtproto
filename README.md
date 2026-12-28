@@ -417,6 +417,14 @@ try recordProgress(current);
 ```
 
 - Use one private, single-writer directory per account. With no saved cursor, the first successful `updates.getState` establishes a baseline, **not** a history import. Later calls recover from the last saved global pts/qts/date/seq. A different API ID, account or account kind must not reuse that directory. This is not an authorization file or a defense against malicious edits or rollback.
+- `follow()` takes an exclusive lock on `messages-cursor.lock` before reading any
+  cursor. It holds the lock across reconnects and releases it on return. A second
+  writer gets `CursorInUse` immediately and can retry on the same session after
+  the first writer stops. Leave the empty lock file in place. Use a local
+  filesystem with file locking. Older clients and direct store writes do not
+  acquire this lock automatically. For manual updates, hold the file returned
+  by `cursor_store.Store.lockWriter()` from before loading through the final
+  global and channel saves, then close the file with the store's I/O instance.
 - Transient transport failures, including a disconnect partway through a TCP
   frame, and salt changes share one reconnect budget. The first attempt is
   immediate. Later attempts use capped exponential backoff and jitter. Each
@@ -1399,6 +1407,10 @@ Run `zig build test-process-lifecycle -Dwith-mox=true`. The check is a small Zig
 The fixture replaces the network session through the internal `runWithSession` seam. It shares production checkpoint loading, commits, stop polling, preservation, client cancellation/draining and state-lock release. It checks a stop-file during a pending receive, socket EOF, zero remaining loop resources/operations, and checkpoint-restoring restarts with fresh session IDs. POSIX runs send SIGTERM to an owned child. Windows fixtures allocate an isolated console, confirm that they are its only process, and generate real CTRL_BREAK and CTRL_C events there. They never address the parent console or accept an arbitrary target PID. Signal success requires the native handler flag, zero exit, socket EOF and zero residual I/O, with no stop-file. A separate forced-cleanup case verifies bounded child kill/reap and final lock release.
 
 The real CLI separately checks `StateInUse` while the fixture holds the lock and clean startup with an already-present stop-file after shutdown. Both CLI checks use an already-present stop-file so that a lock regression also stops before connecting. Those startup checks do not establish a connected session. The fixture does not perform a Telegram handshake, Bot identity verification, update difference recovery or delivery; its session and cursor changes are synthetic. These checks establish process lifecycle recovery, not live protocol recovery.
+
+The child also holds the SDK cursor lock. The parent verifies contention while
+the child runs and reacquires the lock after shutdown, including forced cleanup
+on Windows.
 
 ### Continuous integration
 

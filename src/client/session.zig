@@ -31,6 +31,7 @@ const groups = @import("groups.zig");
 const invites = @import("invites.zig");
 const permissions = @import("permissions.zig");
 const follower = @import("follow.zig");
+const cursors = @import("cursor_store.zig");
 const InputPeer = zmt.api.messages.InputPeer;
 const full = zmt.api.full;
 const auth = zmt.auth;
@@ -1078,6 +1079,11 @@ pub fn SessionWithClient(comptime Client: type) type {
             if (options.stats) |stats| stats.* = .{};
             const account = try self.ready();
             try options.validate(self.api_id, account == .bot);
+            // Competing writers must fail before cursor reads or stream I/O.
+            // Reconnects replace the transport, so own the lock here.
+            const store: cursors.Store = .{ .io = self.client.io, .dir = options.dir };
+            const writer = try store.lockWriter();
+            defer writer.close(store.io);
             errdefer self.phase = .closing;
             return follower.run(self, options, until, resumeBot);
         }

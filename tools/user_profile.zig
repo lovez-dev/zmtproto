@@ -2,6 +2,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Session = @import("zmtproto_mox").Session;
+const cursors = @import("zmtproto_mox").cursor_store;
 const store = @import("zmtproto").auth.user_store;
 const protection = @import("profile_key.zig");
 const login = @import("user_login.zig");
@@ -67,6 +68,11 @@ pub const Profile = struct {
         var empty = true;
         while (try entries.next(io)) |entry| {
             if (std.mem.eql(u8, entry.name, lock_name)) continue;
+            // A confirmed logout leaves only the two persistent lock files.
+            if (std.mem.eql(u8, entry.name, cursors.lock_filename) and entry.kind == .file) {
+                const info = try dir.statFile(io, entry.name, .{ .follow_symlinks = false });
+                if (info.kind == .file and info.size == 0) continue;
+            }
             empty = false;
             break;
         }
@@ -127,10 +133,12 @@ pub const Profile = struct {
     }
 
     pub fn logout(self: Profile, io: std.Io, session: anytype, id: i64) !void {
+        const cursor: cursors.Store = .{ .io = io, .dir = self.dir };
+        const writer = try cursor.lockWriter();
+        defer writer.close(io);
         try revoke(session, id);
         try store.remove(io, self.dir);
         try protection.remove(io, self.dir);
-        const cursor: @import("zmtproto_mox").cursor_store.Store = .{ .io = io, .dir = self.dir };
         try cursor.remove();
     }
 };
@@ -155,10 +163,30 @@ test "exclusive profile rejects missing, occupied and partially populated stores
     try std.testing.expectError(error.ProfileAlreadyExists, Profile.acquire(io, tmp.dir, true));
 }
 
+test "an empty cursor lock permits enrollment but unexpected data still blocks it" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const profile = try Profile.acquire(io, tmp.dir, true);
+        defer profile.close(io);
+        const cursor: cursors.Store = .{ .io = io, .dir = profile.dir };
+        (try cursor.lockWriter()).close(io);
+    }
+    try std.testing.expectError(error.ProfileNotFound, Profile.acquire(io, tmp.dir, false));
+    {
+        const profile = try Profile.acquire(io, tmp.dir, true);
+        defer profile.close(io);
+        try profile.dir.writeFile(io, .{ .sub_path = cursors.lock_filename, .data = "keep" });
+    }
+    try std.testing.expectError(error.ProfileAlreadyExists, Profile.acquire(io, tmp.dir, true));
+}
+
 test "local profile survives reopen and failed logout, then clears only on confirmed logout" {
     if (builtin.os.tag != .windows) return;
     const Fake = struct {
         confirmed: bool = false,
+        requests: usize = 0,
         fn now(_: *@This()) u64 {
             return 0;
         }
@@ -166,6 +194,7 @@ test "local profile survives reopen and failed logout, then clears only on confi
             return .{ .user = 100 };
         }
         fn logOutUser(self: *@This(), _: u64) !void {
+            self.requests += 1;
             if (!self.confirmed) return error.LogoutUnconfirmed;
         }
     };
@@ -180,7 +209,7 @@ test "local profile survives reopen and failed logout, then clears only on confi
             .key = .{ .bytes = bytes, .id = @import("zmtproto").crypto.kdf.authKeyId(&bytes), .server_salt = 1, .dc = 2, .server_time = 1_800_000_000 },
             .clock_offset_ns = 0,
         } });
-        const cursor: @import("zmtproto_mox").cursor_store.Store = .{ .io = io, .dir = profile.dir };
+        const cursor: cursors.Store = .{ .io = io, .dir = profile.dir };
         try cursor.save(.{ .api_id = 42, .account_id = 100, .bot = false }, .{
             .pts = 1,
             .qts = 0,
@@ -193,15 +222,23 @@ test "local profile survives reopen and failed logout, then clears only on confi
         const profile = try Profile.acquire(io, tmp.dir, false);
         defer profile.close(io);
         var fake: Fake = .{};
+        const cursor: cursors.Store = .{ .io = io, .dir = profile.dir };
+        {
+            const writer = try cursor.lockWriter();
+            defer writer.close(io);
+            try std.testing.expectError(error.CursorInUse, profile.logout(io, &fake, 100));
+            try std.testing.expectEqual(0, fake.requests);
+        }
         try std.testing.expectError(error.UnexpectedAccountIdentity, profile.logout(io, &fake, 99));
         try std.testing.expectError(error.LogoutUnconfirmed, profile.logout(io, &fake, 100));
-        const cursor: @import("zmtproto_mox").cursor_store.Store = .{ .io = io, .dir = profile.dir };
+        try std.testing.expectEqual(1, fake.requests);
         try std.testing.expect(try cursor.load(.{ .api_id = 42, .account_id = 100, .bot = false }) != null);
         var loaded = try profile.load(io);
         defer loaded.clear();
         try std.testing.expectEqualSlices(u8, &bytes, &loaded.authorization.key.bytes);
         fake.confirmed = true;
         try profile.logout(io, &fake, 100);
+        try std.testing.expectEqual(2, fake.requests);
         try std.testing.expect(try cursor.load(.{ .api_id = 42, .account_id = 100, .bot = false }) == null);
     }
     try std.testing.expectError(error.ProfileNotFound, Profile.acquire(io, tmp.dir, false));
