@@ -2053,12 +2053,17 @@ const RestoredServer = struct {
         try w.writeVectorHeader(1);
         if (slice) try message.encode(w) else try ttl.encode(w);
         try w.writeVectorHeader(0); // new_encrypted_messages
-        try w.writeVectorHeader(if (slice) 0 else 2);
+        try w.writeVectorHeader(if (slice) 0 else 4);
         if (!slice) {
+            // The previous slice already committed this deletion.
+            try w.writeInt(u32, tags.updateDeleteMessages);
+            try w.writeVectorHeader(1);
+            for ([_]i32{ 7, 11, 1 }) |v| try w.writeInt(i32, v);
             try w.writeInt(u32, tags.updateEditMessage);
             try message.encode(w);
             try w.writeInt(i32, 13);
             try w.writeInt(i32, 1);
+            try globalDeletion(w);
             try globalDeletion(w);
         }
         try w.writeVectorHeader(0);
@@ -2116,12 +2121,17 @@ const RestoredServer = struct {
         try w.writeVectorHeader(2);
         try message.encode(w);
         try pin.encode(w);
-        try w.writeVectorHeader(2);
+        try w.writeVectorHeader(4);
+        try w.writeInt(u32, tags.updateDeleteChannelMessages);
+        try w.writeInt(i64, 77);
+        try w.writeVectorHeader(1);
+        for ([_]i32{ 7, 21, 1 }) |v| try w.writeInt(i32, v);
         try w.writeInt(u32, tags.updateEditChannelMessage);
         message.message.message = "edited caption";
         try message.encode(w);
         try w.writeInt(i32, 24);
         try w.writeInt(i32, 1);
+        try channelDeletion(w);
         try channelDeletion(w);
         try w.writeVectorHeader(0);
         try w.writeVectorHeader(0);
@@ -3151,6 +3161,8 @@ fn exerciseChannels(
             try std.testing.expectEqual(77, id);
             try std.testing.expectError(error.NotificationReentry, self.session.close());
             try std.testing.expectEqual(self.pages != 0, value.final);
+            if (value.final and self.mode.channelMedia())
+                try std.testing.expectEqual(4, value.other_updates.count);
             self.pages += 1;
             if (self.mode == .reject_channel) return error.ConnectionClosed;
         }

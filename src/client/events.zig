@@ -372,19 +372,27 @@ pub const Poll = union(enum) {
 
 const SkippedUpdates = std.bit_set.Static(message_limits.max_vector_items);
 
-// A difference can omit qts values or list them out of order. Sort only the
-// positions, so each new qts keeps its first occurrence in the original page.
-fn repeatedQts(page: sync.Difference.Page, previous: i32) !SkippedUpdates {
+// Pages can omit counters and list them out of order. Sort positions only,
+// keeping the first occurrence in wire order for each independent stream.
+fn repeatedUpdates(page: anytype, previous_pts: ?i32, previous_qts: i32) !SkippedUpdates {
+    const channel = @TypeOf(page) == ChannelPage;
     const Position = struct {
-        qts: i32,
-        index: u32,
+        value: i32,
+        index: u16,
+        qts: bool,
 
         fn before(_: void, a: @This(), b: @This()) bool {
-            if (a.qts == b.qts) return a.index < b.index;
-            return a.qts < b.qts;
+            if (a.qts != b.qts) return a.qts;
+            if (a.value == b.value) return a.index < b.index;
+            return a.value < b.value;
         }
     };
-    if (previous < 0 or page.state.qts < previous) return error.InvalidUpdateState;
+    if (!channel and (previous_qts < 0 or page.state.qts < previous_qts))
+        return error.InvalidUpdateState;
+    const final_pts = if (channel) page.pts else page.state.pts;
+    if (previous_pts) |pts| {
+        if (pts < 0 or final_pts < pts) return error.InvalidUpdateState;
+    }
     var positions: [message_limits.max_vector_items]Position = undefined;
     if (page.other_updates.count > positions.len) return error.LengthLimit;
     var skipped: SkippedUpdates = .empty;
@@ -393,20 +401,38 @@ fn repeatedQts(page: sync.Difference.Page, previous: i32) !SkippedUpdates {
     var index: u32 = 0;
     while (try items.next()) |item| : (index += 1) {
         const cursor = try item.cursor();
-        if (cursor != .qts) continue;
-        const qts = cursor.qts;
-        if (qts < 0 or qts > page.state.qts) return error.InvalidUpdateState;
-        if (qts <= previous) {
+        const value, const previous = switch (cursor) {
+            .none => continue,
+            .qts => |qts| blk: {
+                if (channel) {
+                    // The raw channel page retains account hints for global recovery.
+                    skipped.set(index);
+                    continue;
+                }
+                if (qts < 0 or qts > page.state.qts) return error.InvalidUpdateState;
+                break :blk .{ qts, previous_qts };
+            },
+            inline .pts, .channel => |v, tag| blk: {
+                if ((tag == .channel) != channel or previous_pts == null) continue;
+                if (v.pts < 0 or v.count < 0 or v.pts > final_pts)
+                    return error.InvalidUpdateState;
+                // Multiple snapshots can share a counter without advancing it.
+                if (v.count == 0) continue;
+                break :blk .{ v.pts, previous_pts.? };
+            },
+        };
+        if (value <= previous) {
             skipped.set(index);
             continue;
         }
-        positions[count] = .{ .qts = qts, .index = index };
+        positions[count] = .{ .value = value, .index = @intCast(index), .qts = cursor == .qts };
         count += 1;
     }
     if (count < 2) return skipped;
     std.mem.sortUnstable(Position, positions[0..count], {}, Position.before);
     for (positions[1..count], 0..) |position, i| {
-        if (positions[i].qts == position.qts) skipped.set(position.index);
+        const prior = positions[i];
+        if (prior.qts == position.qts and prior.value == position.value) skipped.set(position.index);
     }
     return skipped;
 }
@@ -576,7 +602,19 @@ pub const Handlers = struct {
         watched: []const i64,
         previous_qts: i32,
     ) !void {
-        const skipped = try repeatedQts(page, previous_qts);
+        const skipped = try repeatedUpdates(page, null, previous_qts);
+        if (self.on_difference) |callback| try callback(self.context, page);
+        try self.pageEvents(page, watched, &skipped);
+    }
+
+    /// Check both account counters before invoking the raw and typed callbacks.
+    pub fn dispatchAccountSince(
+        self: Handlers,
+        page: sync.Difference.Page,
+        watched: []const i64,
+        previous: sync.State,
+    ) !void {
+        const skipped = try repeatedUpdates(page, previous.pts, previous.qts);
         if (self.on_difference) |callback| try callback(self.context, page);
         try self.pageEvents(page, watched, &skipped);
     }
@@ -584,6 +622,18 @@ pub const Handlers = struct {
     pub fn dispatchChannel(self: Handlers, id: i64, page: ChannelPage) !void {
         if (self.on_channel_difference) |callback| try callback(self.context, id, page);
         try self.pageEvents(page, &.{}, null);
+    }
+
+    /// Apply the saved pts only to this channel. Account qts stay in the raw page.
+    pub fn dispatchChannelSince(
+        self: Handlers,
+        id: i64,
+        page: ChannelPage,
+        previous_pts: i32,
+    ) !void {
+        const skipped = try repeatedUpdates(page, previous_pts, 0);
+        if (self.on_channel_difference) |callback| try callback(self.context, id, page);
+        try self.pageEvents(page, &.{}, &skipped);
     }
 
     fn emitTransient(self: Handlers, item: *const updates.Update) !void {
@@ -725,7 +775,8 @@ pub const Handlers = struct {
             if (skipped) |mask| if (mask.isSet(index)) continue;
             // Channel pts cannot commit account qts. Keep these hints in the raw
             // page and deliver their typed callbacks through account recovery.
-            if (@TypeOf(page) == ChannelPage and try item.cursor() == .qts) continue;
+            if (@TypeOf(page) == ChannelPage and skipped == null and try item.cursor() == .qts)
+                continue;
             try self.emitUpdate(item, watched);
         }
     }

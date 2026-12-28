@@ -486,6 +486,12 @@ try recordProgress(current);
   repeated channel events idempotently. In normal delivery
   typed callbacks skip stale ordered events and the raw callback can receive a
   mixed container with duplicates.
+- During recovery, typed callbacks skip committed and repeated positive-count
+  `pts` updates in `other_updates`. The account and each watched channel use
+  separate counters. Account `qts` values are also independent. Zero-count
+  snapshots can share a counter. Raw callbacks still receive the entire
+  validated page. Messages in `new_messages` lack individual counters and
+  still require idempotent handling.
 - An incomplete, regressing, stalled or oversized difference stops recovery rather than resetting to a fresh baseline. The default page budget is 64 per catch-up. Completed pages stay committed. Reconcile `DifferenceTooLong` explicitly; never delete the cursor as an automatic retry.
 
 To follow up to 32 known channels or supergroups, add `.channels = &.{.{ .peer = channel_peer, .initial_pts = dialog_pts }}` to the options above. Each channel requires its own valid access hash and a trusted positive initial pts, not the account pts. The first call pins that baseline in `channel-{id}-cursor.bin`. Later calls always resume from disk. Access hashes are supplied each time, never stored in these files. Keep the watch list unchanged for the call.

@@ -235,7 +235,7 @@ const Tracker = struct {
         switch (result) {
             .slice, .complete => |page| {
                 try self.channels.observePage(page);
-                try self.handlers.dispatchRecovered(page, self.channels.watched(), old.qts);
+                try self.handlers.dispatchAccountSince(page, self.channels.watched(), old);
             },
             else => {},
         }
@@ -555,6 +555,17 @@ test "a failed catch-up callback never commits or retries a transport-named erro
     try std.testing.expectEqualDeep(initial_state, (try tracker.store.load(tracker.binding)).?);
 }
 
+fn writeReaction(writer: *zmt.tl.Writer, qts: i32) !void {
+    const tags = zmt.api.constructor_ids;
+    try writer.writeInt(u32, tags.updateBotMessageReactions);
+    try writer.writeInt(u32, tags.peerChannel);
+    try writer.writeInt(i64, 77);
+    try writer.writeInt(i32, 42);
+    try writer.writeInt(i32, 1000);
+    try writer.writeVectorHeader(0);
+    try writer.writeInt(i32, qts);
+}
+
 fn reactionPage(bytes: []u8, counters: []const i32, next: sync.State) ![]const u8 {
     const tags = zmt.api.constructor_ids;
     var writer: zmt.tl.Writer = .{ .output = bytes };
@@ -563,15 +574,7 @@ fn reactionPage(bytes: []u8, counters: []const i32, next: sync.State) ![]const u
     try writer.writeVectorHeader(0);
     try writer.writeVectorHeader(0);
     try writer.writeVectorHeader(@intCast(counters.len));
-    for (counters) |qts| {
-        try writer.writeInt(u32, tags.updateBotMessageReactions);
-        try writer.writeInt(u32, tags.peerChannel);
-        try writer.writeInt(i64, 77);
-        try writer.writeInt(i32, 42);
-        try writer.writeInt(i32, 1000);
-        try writer.writeVectorHeader(0);
-        try writer.writeInt(i32, qts);
-    }
+    for (counters) |qts| try writeReaction(&writer, qts);
     try writer.writeVectorHeader(0);
     try writer.writeVectorHeader(0);
     try next.encode(&writer);
@@ -617,6 +620,93 @@ test "reaction-only catch-up preserves the Bot qts checkpoint until the handler 
 
     try std.testing.expect(try resumed.difference(body));
     try std.testing.expectEqual(2, capture.calls);
+}
+
+test "account recovery checks pts before callbacks and preserves zero-count reads" {
+    const Capture = struct {
+        pages: usize = 0,
+        reads: usize = 0,
+        deleted: usize = 0,
+        reactions: usize = 0,
+
+        fn page(raw: ?*anyopaque, value: sync.Difference.Page) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try std.testing.expectEqual(7, value.other_updates.count);
+            self.pages += 1;
+        }
+
+        fn read(raw: ?*anyopaque, _: events.Read) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.reads += 1;
+        }
+
+        fn deletion(raw: ?*anyopaque, _: events.Delete) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.deleted += 1;
+        }
+
+        fn reaction(raw: ?*anyopaque, _: events.Reaction) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.reactions += 1;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var next = initial_state;
+    next.pts += 1;
+    next.qts = next.pts;
+    const tags = zmt.api.constructor_ids;
+    var bytes: [320]u8 = undefined;
+    for ([_][2]i32{ .{ -1, 1 }, .{ 11, -1 }, .{ 12, 1 }, .{ 11, 1 } }) |tail| {
+        var tracker = testTracker(tmp.dir);
+        var capture: Capture = .{};
+        tracker.handlers = .{
+            .context = &capture,
+            .on_difference = Capture.page,
+            .on_delete = Capture.deletion,
+            .on_read = Capture.read,
+            .on_reaction = Capture.reaction,
+        };
+
+        var w: zmt.tl.Writer = .{ .output = &bytes };
+        try w.writeInt(u32, tags.@"updates.difference");
+        try w.writeInt(u32, 0);
+        try w.writeVectorHeader(0);
+        try w.writeVectorHeader(0);
+        try w.writeVectorHeader(7);
+        // The same number in a different stream must survive pts filtering.
+        for (0..2) |_| try writeReaction(&w, next.qts);
+        for ([_]i32{ 42, 43 }) |id| {
+            try w.writeInt(u32, tags.updateReadHistoryOutbox);
+            try w.writeInt(u32, tags.peerUser);
+            try w.writeInt(i64, 201);
+            for ([_]i32{ id, 11, 0 }) |v| try w.writeInt(i32, v);
+        }
+        for ([_][2]i32{ .{ 10, 1 }, .{ 11, 1 }, tail }) |counter| {
+            try w.writeInt(u32, tags.updateDeleteMessages);
+            try w.writeVectorHeader(1);
+            for ([_]i32{ counter[0], counter[0], counter[1] }) |v| try w.writeInt(i32, v);
+        }
+        try w.writeVectorHeader(0);
+        try w.writeVectorHeader(0);
+        try next.encode(&w);
+        const body = try w.written();
+
+        if (tail[0] != 11 or tail[1] != 1) {
+            try std.testing.expectError(error.InvalidUpdateState, tracker.difference(body));
+            try std.testing.expect(tracker.failed);
+            try std.testing.expectEqualDeep(Capture{}, capture);
+            try std.testing.expect(try tracker.store.load(tracker.binding) == null);
+            continue;
+        }
+        try std.testing.expect(try tracker.difference(body));
+        try std.testing.expect(try tracker.difference(body));
+        try std.testing.expectEqual(2, capture.pages);
+        try std.testing.expectEqual(4, capture.reads);
+        try std.testing.expectEqual(1, capture.deleted);
+        try std.testing.expectEqual(1, capture.reactions);
+        try std.testing.expectEqualDeep(next, (try tracker.store.load(tracker.binding)).?);
+    }
 }
 
 test "account recovery checks all qts before callbacks and preserves distinct wire order" {

@@ -30,6 +30,9 @@ hash using the [installation instructions](README.md#installation).
 
 ### Fixed
 
+- Account and watched channel recovery now filter repeated positive-count
+  `pts` updates such as edits and deletions. Zero-count snapshots remain
+  available, even when several share a counter.
 - `Session.follow` now takes an exclusive cursor lock across reconnects.
   A competing listener returns `CursorInUse` before reading the checkpoint
   or issuing a recovery request.

@@ -157,7 +157,11 @@ pub const Receiver = struct {
         switch (result) {
             .complete, .slice => |page| {
                 const qts = try checkPage(page, self.binding.channel_id, self.entry.pts);
-                try self.handlers.dispatchChannel(self.binding.channel_id, page);
+                try self.handlers.dispatchChannelSince(
+                    self.binding.channel_id,
+                    page,
+                    self.entry.pts,
+                );
                 if (self.account_qts) |hint| hint.* = @max(hint.*, qts);
             },
             else => {},
