@@ -1309,6 +1309,7 @@ const RunMode = enum {
     reject_middleware,
     transient_gap,
     reject_transient,
+    reject_chat_action,
     first_queries,
     slow_first_queries,
     wrong_first_bot,
@@ -1325,6 +1326,10 @@ const RunMode = enum {
     final_frame,
     final_difference,
     final_channel_difference,
+
+    fn liveGap(self: RunMode) bool {
+        return self == .transient_gap or self == .reject_transient or self == .reject_chat_action;
+    }
 
     fn globalMedia(self: RunMode) bool {
         return switch (self) {
@@ -1452,7 +1457,7 @@ const RestoredServer = struct {
             .channel => 5,
             .reject_channel, .reject_middleware, .final_difference => 3,
             .transient_gap => 3,
-            .reject_transient => 2,
+            .reject_transient, .reject_chat_action => 2,
             .stress => stress_count + 1,
             .first_queries,
             .slow_first_queries,
@@ -1601,7 +1606,7 @@ const RestoredServer = struct {
                 self.mode == .final_channel_difference or self.mode.channelMedia())
             {
                 try self.channelAnswer(index, request.body, &writer);
-            } else if (self.mode == .transient_gap or self.mode == .reject_transient) {
+            } else if (self.mode.liveGap()) {
                 if (index == 1) {
                     _ = try zmt.api.messages.GetState.decode(request.body, .{});
                     try writer.writeInt(u32, zmt.api.constructor_ids.@"updates.state");
@@ -1814,7 +1819,7 @@ const RestoredServer = struct {
             if (initial and self.mode != .first_queries and self.mode != .slow_first_queries) break;
             if (self.mode == .stress or self.mode == .final_frame or
                 self.mode == .final_difference or self.mode == .final_channel_difference or
-                self.mode == .transient_gap or self.mode == .reject_transient or
+                self.mode.liveGap() or
                 (self.mode == .restore_queries and index == 3) or
                 (self.mode == .reject_middleware and index == 1) or
                 (self.mode.channelMedia() and (index < 3 or self.mode == .channel_media)) or
@@ -1824,12 +1829,12 @@ const RestoredServer = struct {
             if (initial or (self.mode == .restore_queries and index == 2))
                 push_ack = (@as(u64, now.unix_seconds) << 32) | (1 + 4 * reply_index);
             reply_index += 1;
-            if ((self.mode == .transient_gap or self.mode == .reject_transient) and index == 1) {
+            if (self.mode.liveGap() and index == 1) {
                 writer.position = 0;
                 try botGap(&writer, self.mode == .reject_transient);
                 const push = try writer.written();
                 try sendReply(&loop, peer, deadline, id, seconds, reply_index, push, salt);
-                // For a rejected query, drain only the baseline ACK and expect EOF.
+                // For a rejected callback, drain only the baseline ACK and expect EOF.
                 if (self.mode == .transient_gap)
                     push_ack = (@as(u64, seconds) << 32) | (1 + 4 * reply_index);
                 reply_index += 1;
@@ -2235,6 +2240,13 @@ const RestoredServer = struct {
                 } },
                 .pts = if (skip_seq) 12 else 13,
                 .pts_count = 1,
+            } },
+            .{ .updateChannelUserTyping = .{
+                .flags = 1,
+                .channel_id = 32,
+                .from_id = .{ .peerUser = .{ .user_id = 201 } },
+                .top_msg_id = 7,
+                .action = .{ .sendMessageUploadPhotoAction = .{ .progress = 43 } },
             } },
             .{ .updateBotInlineQuery = .{
                 .flags = 0,
@@ -3357,9 +3369,7 @@ fn runVia(bot: bool, mode: RunMode, fault: RecoveryFault, tunnel: ?integration.p
     if (mode != .business) {
         if (mode == .recovery) {
             try exerciseFollow(&session, bot, metadata, fault, deadline);
-        } else if (mode == .transient_gap or mode == .reject_transient or
-            pushesDuringRestore(mode))
-        {
+        } else if (mode.liveGap() or pushesDuringRestore(mode)) {
             try exerciseBotGap(&session, mode, deadline);
         } else if (mode == .final_frame or mode == .final_difference or
             mode == .final_channel_difference)
@@ -3672,12 +3682,29 @@ test "follow stops on transient bot query failure across a seq gap without ACK o
     try runSession(true, .reject_transient);
 }
 
+test "follow stops on chat action failure across a pts gap without ACK or reconnect" {
+    try runSession(true, .reject_chat_action);
+}
+
 fn exerciseBotGap(session: *TestSession, mode: RunMode, deadline: u64) !void {
     const Capture = struct {
         session: *TestSession,
         reject: bool,
+        reject_action: bool,
+        activities: usize = 0,
         queries: usize = 0,
         next_text: i32 = 12,
+
+        fn activity(raw: ?*anyopaque, value: integration.events.ChatAction) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try std.testing.expectEqual(1, self.queries);
+            try std.testing.expectEqual(32, value.peer.channel);
+            try std.testing.expectEqual(201, value.sender.user);
+            try std.testing.expectEqual(7, value.top_msg_id.?);
+            try std.testing.expectEqual(43, value.action.sendMessageUploadPhotoAction.progress);
+            self.activities += 1;
+            if (self.reject_action) return error.ConnectionClosed;
+        }
 
         fn button(raw: ?*anyopaque, value: integration.events.Callback) !void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
@@ -3715,11 +3742,16 @@ fn exerciseBotGap(session: *TestSession, mode: RunMode, deadline: u64) !void {
     defer session.handlers = previous;
     const restoring = pushesDuringRestore(mode);
     const reject = mode == .reject_transient or mode == .reject_restored_query;
-    var capture: Capture = .{ .session = session, .reject = reject };
+    var capture: Capture = .{
+        .session = session,
+        .reject = reject,
+        .reject_action = mode == .reject_chat_action,
+    };
     session.handlers = .{
         .context = &capture,
         .on_callback = Capture.button,
         .on_inline_query = Capture.lookup,
+        .on_chat_action = Capture.activity,
         .on_text = Capture.text,
     };
 
@@ -3746,6 +3778,8 @@ fn exerciseBotGap(session: *TestSession, mode: RunMode, deadline: u64) !void {
     }, deadline);
     const saved = (try store.load(binding)).?;
     try std.testing.expectEqual(@intFromBool(restoring), stats.reconnect_attempts);
+    // Reverification only stages Bot queries. A typing indicator may already be stale.
+    try std.testing.expectEqual(@intFromBool(!restoring), capture.activities);
     if (mode == .wrong_restored_bot) {
         try std.testing.expectError(error.UnexpectedBotIdentity, result);
         try std.testing.expect(session.identity() == null);
@@ -3754,7 +3788,7 @@ fn exerciseBotGap(session: *TestSession, mode: RunMode, deadline: u64) !void {
         try std.testing.expectEqual(12, capture.next_text);
         return;
     }
-    if (reject) {
+    if (reject or capture.reject_action) {
         try std.testing.expectError(error.ConnectionClosed, result);
         try std.testing.expect(session.client.broken);
         try std.testing.expectEqual(12, capture.next_text);
@@ -3765,7 +3799,7 @@ fn exerciseBotGap(session: *TestSession, mode: RunMode, deadline: u64) !void {
         try std.testing.expectEqual(4, saved.seq);
         try std.testing.expectEqual(14, capture.next_text);
     }
-    try std.testing.expectEqual(2, capture.queries);
+    try std.testing.expectEqual(@as(usize, if (capture.reject_action) 1 else 2), capture.queries);
 }
 
 const RoutedTexts = struct {

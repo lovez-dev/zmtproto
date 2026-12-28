@@ -8,6 +8,8 @@ hash using the [installation instructions](README.md#installation).
 
 ### Added
 
+- [Chat actions](README.md#receiving-chat-actions) report typing, recording,
+  upload progress and cancellation through `on_chat_action`.
 - [Service messages](README.md#service-messages) expose group actions, pins,
   topic changes and other generated message actions through `on_service`.
 - [Media and deletion callbacks](README.md#media-and-deletion-events) handle
@@ -34,7 +36,8 @@ hash using the [installation instructions](README.md#installation).
 
 ### Upgrading
 
-- Add `.media`, `.delete` and `.service` to exhaustive switches on `dispatch.Event`.
+- Add `.media`, `.delete`, `.service` and `.chat_action` to exhaustive switches
+  on `dispatch.Event`.
   Existing handler initializers can omit the new callbacks. Text command
   filters ignore media captions.
 - Keep a separate, stable buffer for each queued download. Copy any caption

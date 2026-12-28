@@ -104,6 +104,55 @@ pub const Service = struct {
     }
 };
 
+/// Transient activity. Actions may contain borrowed draft text or interaction data.
+pub const ChatAction = struct {
+    peer: updates.Peer,
+    sender: updates.Peer,
+    top_msg_id: ?i32 = null,
+    action: full.SendMessageAction,
+
+    pub fn fromUpdate(item: *const updates.Update) !?ChatAction {
+        switch (item.*) {
+            .user_typing => |v| return private(v.user_id, v.top_msg_id, switch (v.action) {
+                .typing => .{ .sendMessageTypingAction = .{} },
+                .cancel => .{ .sendMessageCancelAction = .{} },
+            }),
+            .other => |object| {
+                var reader: @import("zmtproto").tl.Reader = .{ .input = object.bytes };
+                switch (try reader.readInt(u32)) {
+                    ids.updateUserTyping, ids.updateChatUserTyping, ids.updateChannelUserTyping => {},
+                    else => return null,
+                }
+                return switch (try object.value()) {
+                    .updateUserTyping => |v| private(v.user_id, v.top_msg_id, v.action),
+                    .updateChatUserTyping => |v| .{
+                        .peer = .{ .chat = v.chat_id },
+                        .sender = updates.Peer.fromTl(v.from_id),
+                        .action = v.action,
+                    },
+                    .updateChannelUserTyping => |v| .{
+                        .peer = .{ .channel = v.channel_id },
+                        .sender = updates.Peer.fromTl(v.from_id),
+                        .top_msg_id = v.top_msg_id,
+                        .action = v.action,
+                    },
+                    else => unreachable,
+                };
+            },
+            else => return null,
+        }
+    }
+
+    fn private(id: i64, top: ?i32, action: full.SendMessageAction) ChatAction {
+        return .{
+            .peer = .{ .user = id },
+            .sender = .{ .user = id },
+            .top_msg_id = top,
+            .action = action,
+        };
+    }
+};
+
 /// A borrowed message reaction update. Only actor changes identify the reacting peer.
 /// Snapshots and aggregate counts can be repeated and replace prior display data.
 pub const Reaction = union(enum) {
@@ -263,6 +312,7 @@ pub const Handlers = struct {
     on_media: ?*const fn (?*anyopaque, Media) anyerror!void = null,
     on_delete: ?*const fn (?*anyopaque, Delete) anyerror!void = null,
     on_service: ?*const fn (?*anyopaque, Service) anyerror!void = null,
+    on_chat_action: ?*const fn (?*anyopaque, ChatAction) anyerror!void = null,
     /// Reaction events have no channel pts. Even for watched channels they can
     /// arrive on the live stream or in the account difference.
     on_reaction: ?*const fn (?*anyopaque, Reaction) anyerror!void = null,
@@ -281,7 +331,7 @@ pub const Handlers = struct {
     fn hasTypedHandlers(self: Handlers) bool {
         return self.hasMessageHandlers() or self.on_delete != null or self.on_reaction != null or
             self.on_read != null or self.on_draft != null or self.on_poll != null or
-            self.on_callback != null or self.on_inline_query != null;
+            self.on_callback != null or self.on_inline_query != null or self.on_chat_action != null;
     }
 
     /// Deliver the original envelope once, then typed events in wire order. The first
@@ -372,16 +422,17 @@ pub const Handlers = struct {
         try queries.dispatchDuringGap(value, previous, &.{});
     }
 
-    /// Preserve wire order for Bot queries and channel messages without a
-    /// dedicated recovery cursor. Account updates wait for the difference.
+    /// Preserve wire order for transient activity, Bot queries and channel
+    /// messages without a dedicated recovery cursor.
     pub fn dispatchDuringGap(
         self: Handlers,
         value: updates.Updates,
         previous: sync.State,
         watched: []const i64,
     ) !void {
-        if (self.on_callback == null and self.on_inline_query == null and
-            !self.hasMessageHandlers() and self.on_delete == null) return;
+        const transient = self.on_callback != null or self.on_inline_query != null or
+            self.on_chat_action != null;
+        if (!transient and !self.hasMessageHandlers() and self.on_delete == null) return;
         const batch = switch (value) {
             .updates, .combined => |v| v,
             else => return,
@@ -390,7 +441,7 @@ pub const Handlers = struct {
         var items = batch.updates.iterator();
         while (try items.next()) |*item| {
             switch (item.*) {
-                .other => try self.emitQuery(item),
+                .user_typing, .other => try self.emitTransient(item),
                 .new_channel_message, .edit_channel_message, .delete_channel_messages => {
                     try self.emitUpdate(item, watched);
                 },
@@ -409,7 +460,11 @@ pub const Handlers = struct {
         try self.pageEvents(page, &.{});
     }
 
-    fn emitQuery(self: Handlers, item: *const updates.Update) !void {
+    fn emitTransient(self: Handlers, item: *const updates.Update) !void {
+        if (self.on_chat_action) |callback| {
+            if (try ChatAction.fromUpdate(item)) |event| return callback(self.context, event);
+        }
+        if (item.* != .other) return;
         if (self.on_callback != null or self.on_inline_query != null) {
             var reader: @import("zmtproto").tl.Reader = .{ .input = item.other.bytes };
             switch (try reader.readInt(u32)) {
@@ -449,7 +504,7 @@ pub const Handlers = struct {
             .message_poll_vote => |v| return callback(self.context, .{ .vote = v }),
             else => {},
         };
-        if (item.* == .other) try self.emitQuery(item);
+        if (item.* == .other or item.* == .user_typing) try self.emitTransient(item);
         if (self.on_read) |callback| {
             if (try Read.fromUpdate(item)) |event| return callback(self.context, event);
         }
@@ -945,6 +1000,87 @@ fn updateBatch(storage: []u8, items: []const full.Update) !updates.Updates {
     try writer.writeInt(i32, 1000);
     try writer.writeInt(i32, 2);
     return updates.Updates.decode(try writer.written(), message_limits);
+}
+
+test "chat actions preserve private threads, group senders and generated actions" {
+    const Log = struct {
+        calls: usize = 0,
+
+        fn receive(raw: ?*anyopaque, event: ChatAction) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.calls < 3) {
+                try std.testing.expectEqual(7, event.peer.user);
+                try std.testing.expectEqualDeep(event.peer, event.sender);
+                try std.testing.expectEqual(33, event.top_msg_id.?);
+            }
+            switch (self.calls) {
+                0 => try std.testing.expect(event.action == .sendMessageTypingAction),
+                1 => try std.testing.expect(event.action == .sendMessageCancelAction),
+                2 => try std.testing.expectEqualStrings(
+                    "test",
+                    event.action.sendMessageEmojiInteractionSeen.emoticon,
+                ),
+                3 => {
+                    try std.testing.expectEqual(12, event.peer.chat);
+                    try std.testing.expectEqual(7, event.sender.user);
+                    try std.testing.expect(event.top_msg_id == null);
+                    try std.testing.expect(event.action == .sendMessageRecordAudioAction);
+                },
+                4 => {
+                    try std.testing.expectEqual(23, event.peer.channel);
+                    try std.testing.expectEqual(24, event.sender.channel);
+                    try std.testing.expectEqual(9, event.top_msg_id.?);
+                    try std.testing.expectEqual(61, event.action.sendMessageUploadVideoAction.progress);
+                },
+                else => return error.UnexpectedActivity,
+            }
+            self.calls += 1;
+        }
+    };
+    var log: Log = .{};
+    const handlers: Handlers = .{ .context = &log, .on_chat_action = Log.receive };
+    var storage: [512]u8 = undefined;
+    const items = [_]full.Update{
+        .{ .updateUserTyping = .{
+            .flags = 1,
+            .user_id = 7,
+            .top_msg_id = 33,
+            .action = .{ .sendMessageTypingAction = .{} },
+        } },
+        .{ .updateUserTyping = .{
+            .flags = 1,
+            .user_id = 7,
+            .top_msg_id = 33,
+            .action = .{ .sendMessageCancelAction = .{} },
+        } },
+        .{ .updateUserTyping = .{
+            .flags = 1,
+            .user_id = 7,
+            .top_msg_id = 33,
+            .action = .{ .sendMessageEmojiInteractionSeen = .{ .emoticon = "test" } },
+        } },
+        .{ .updateChatUserTyping = .{
+            .chat_id = 12,
+            .from_id = .{ .peerUser = .{ .user_id = 7 } },
+            .action = .{ .sendMessageRecordAudioAction = .{} },
+        } },
+        .{ .updateChannelUserTyping = .{
+            .flags = 1,
+            .channel_id = 23,
+            .top_msg_id = 9,
+            .from_id = .{ .peerChannel = .{ .channel_id = 24 } },
+            .action = .{ .sendMessageUploadVideoAction = .{ .progress = 61 } },
+        } },
+    };
+    const batch = try updateBatch(&storage, &items);
+    try handlers.dispatchEnvelope(batch, null, &.{23});
+    try std.testing.expectEqual(items.len, log.calls);
+    log.calls = 0;
+    var it = batch.updates.updates.iterator();
+    while (try it.next()) |item| {
+        try handlers.dispatch(.{ .short = .{ .update = item, .date = 1000 } });
+    }
+    try std.testing.expectEqual(items.len, log.calls);
 }
 
 test "bot verification preserves the live decoder string limit for staged queries" {

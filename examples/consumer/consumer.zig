@@ -258,6 +258,46 @@ test "copy deletion IDs even when the update omits the dialog" {
     try testing.expectEqualSlices(i32, &.{ 41, 42 }, removed.ids[0..removed.count]);
 }
 
+test "show the latest upload progress for one sender and thread until canceled" {
+    const Indicator = struct {
+        percent: ?i32 = null,
+
+        fn receive(raw: ?*anyopaque, event: sdk.events.ChatAction) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (event.top_msg_id != 7) return;
+            switch (event.action) {
+                .sendMessageUploadPhotoAction => |v| self.percent = v.progress,
+                .sendMessageCancelAction => self.percent = null,
+                else => {},
+            }
+        }
+    };
+    var indicator: Indicator = .{};
+    var dispatcher = try sdk.dispatch.Dispatcher.init(&.{.{
+        .filter = .{ .peer = .{ .channel = 19 }, .sender = .{ .user = 9 } },
+        .handlers = .{ .context = &indicator, .on_chat_action = Indicator.receive },
+    }});
+    const handlers = dispatcher.handlers();
+    var activity: sdk.events.ChatAction = .{
+        .peer = .{ .channel = 19 },
+        .sender = .{ .user = 9 },
+        .top_msg_id = 7,
+        .action = .{ .sendMessageUploadPhotoAction = .{ .progress = 54 } },
+    };
+    try handlers.on_chat_action.?(handlers.context, activity);
+    try testing.expectEqual(54, indicator.percent.?);
+    activity.action = .{ .sendMessageCancelAction = .{} };
+    activity.top_msg_id = 8;
+    try handlers.on_chat_action.?(handlers.context, activity);
+    activity.top_msg_id = 7;
+    activity.sender = .{ .user = 10 };
+    try handlers.on_chat_action.?(handlers.context, activity);
+    try testing.expectEqual(54, indicator.percent.?);
+    activity.sender = .{ .user = 9 };
+    try handlers.on_chat_action.?(handlers.context, activity);
+    try testing.expect(indicator.percent == null);
+}
+
 test "route a group service message and distinguish the sender from added members" {
     const Members = struct {
         count: usize = 0,

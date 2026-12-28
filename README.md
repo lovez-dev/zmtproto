@@ -330,6 +330,21 @@ do not trigger text commands. Add `.service` to exhaustive middleware switches.
 These events cover actions represented by messages. For other membership and
 permission updates inspect the raw updates or query the current participants.
 
+#### Receiving chat actions
+
+Register `on_chat_action` to display typing, recording or upload progress in
+private chats, groups and channels. Scope the indicator to `event.peer`,
+`event.sender` and the optional thread ID `event.top_msg_id`. The sender can
+be a channel. Only peer and sender filters apply.
+
+Switch on `event.action` using the generated `zmt.api.full.SendMessageAction`
+tags. Clear the indicator on `.sendMessageCancelAction` and expire stale
+indicators locally. Telegram can omit or repeat activity updates. They have
+no independent recovery cursor and the SDK does not queue them during Bot
+identity verification. Some actions include borrowed draft text or interaction
+data. Avoid logging the payload. The [consumer example](examples/consumer/consumer.zig)
+stores only the current upload percentage.
+
 #### Proxy connections and IPv6
 
 Call `setNetwork` after initialization and before login or restore. The default is
@@ -407,8 +422,8 @@ try recordProgress(current);
 - `on_updates` sees original live envelopes. `on_difference` sees each borrowed global recovery page before its typed callbacks. Effects must be idempotent because a crash between callback delivery and cursor replacement can redeliver work. Business RPCs outside `follow` are outside its cursor.
 - The loop checks account pts and qts independently of the container sequence.
   A gap defers ordered events to recovery and suppresses the raw envelope callback.
-  In a fresh or unsequenced batch, Bot queries and unwatched channel messages,
-  edits and deletions still run in wire order before ACK. The account difference
+  In a fresh or unsequenced batch, chat actions, Bot queries and unwatched
+  channel messages, edits and deletions still run in wire order before ACK. The account difference
   cannot reliably recover these events. Deduplicate queries by ID and handle
   repeated channel events idempotently. In normal delivery
   typed callbacks skip stale ordered events and the raw callback can receive a

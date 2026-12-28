@@ -15,6 +15,7 @@ pub const Event = union(enum) {
     media: events.Media,
     delete: events.Delete,
     service: events.Service,
+    chat_action: events.ChatAction,
     reaction: events.Reaction,
     read: events.Read,
     draft: events.Draft,
@@ -25,7 +26,7 @@ pub const Event = union(enum) {
     pub fn peer(self: *const Event) ?Peer {
         return switch (self.*) {
             .channel_difference => |v| .{ .channel = v.id },
-            inline .text, .media, .service, .read, .draft => |v| v.peer,
+            inline .text, .media, .service, .chat_action, .read, .draft => |v| v.peer,
             .delete => |v| if (v.channel_id) |id| .{ .channel = id } else null,
             .reaction => |v| switch (v) {
                 inline else => |reaction| reaction.peer,
@@ -39,7 +40,7 @@ pub const Event = union(enum) {
     /// A poll vote identifies the voter, and carries no dialog identifier.
     pub fn sender(self: *const Event) ?Peer {
         return switch (self.*) {
-            inline .text, .media, .service => |v| v.sender,
+            inline .text, .media, .service, .chat_action => |v| v.sender,
             .reaction => |v| if (v == .actor) v.actor.actor else null,
             inline .callback, .inline_query => |v| .{ .user = v.user_id },
             .poll => |v| if (v == .vote) v.vote.peer else null,
@@ -227,6 +228,24 @@ const sample: events.Text = .{
     .outgoing = false,
     .edited = false,
 };
+
+test "chat actions match only the explicit peer and sender" {
+    const event: Event = .{ .chat_action = .{
+        .peer = .{ .channel = 7 },
+        .sender = .{ .user = 7 },
+        .action = .{ .sendMessageTypingAction = .{} },
+    } };
+    const matching: Filter = .{ .peer = .{ .channel = 7 }, .sender = .{ .user = 7 } };
+    try testing.expect(matching.matches(&event));
+    for ([_]Filter{
+        .{ .sender = .{ .channel = 7 } },
+        .{ .peer = .{ .user = 7 } },
+        .{ .direction = .incoming },
+        .{ .direction = .outgoing },
+        .{ .edited = false },
+        .{ .command = "start" },
+    }) |filter| try testing.expect(!filter.matches(&event));
+}
 
 test "dispatch matches whole commands and only the configured bot suffix" {
     const filter: Filter = .{ .command = "start", .bot_username = "MyBot" };

@@ -872,10 +872,10 @@ test "pts and qts gaps inside a repeated seq recover the whole batch before deli
     }
 }
 
-test "gaps preserve live Bot queries and unwatched channel events in wire order" {
+test "gaps preserve chat actions, Bot queries and unwatched channel events in wire order" {
     const full = zmt.api.full;
     const Capture = struct {
-        ids: [6]i64 = undefined,
+        ids: [8]i64 = undefined,
         count: usize = 0,
 
         fn record(raw: ?*anyopaque, id: i64) !void {
@@ -887,6 +887,10 @@ test "gaps preserve live Bot queries and unwatched channel events in wire order"
 
         fn button(raw: ?*anyopaque, event: events.Callback) !void {
             try record(raw, event.query_id);
+        }
+
+        fn activity(raw: ?*anyopaque, event: events.ChatAction) !void {
+            try record(raw, event.sender.user);
         }
 
         fn query(raw: ?*anyopaque, event: events.InlineQuery) !void {
@@ -936,6 +940,7 @@ test "gaps preserve live Bot queries and unwatched channel events in wire order"
             .on_poll = Capture.vote,
             .on_media = Capture.media,
             .on_service = Capture.service,
+            .on_chat_action = Capture.activity,
             .on_delete = Capture.deleted,
         };
         const messages = try full.Vector(i32).fromSlice(&.{41}, .{});
@@ -962,6 +967,11 @@ test "gaps preserve live Bot queries and unwatched channel events in wire order"
                 } },
                 .pts = 21,
                 .pts_count = 1,
+            } },
+            .{ .updateUserTyping = .{
+                .flags = 0,
+                .user_id = 15,
+                .action = .{ .sendMessageTypingAction = .{} },
             } },
             .{ .updateMessagePollVote = .{
                 .poll_id = 5,
@@ -1001,6 +1011,12 @@ test "gaps preserve live Bot queries and unwatched channel events in wire order"
                 .pts_count = 1,
             } },
             .{ .updateDeleteMessages = .{ .messages = messages, .pts = 11, .pts_count = 1 } },
+            .{ .updateChannelUserTyping = .{
+                .flags = 0,
+                .channel_id = 77,
+                .from_id = .{ .peerUser = .{ .user_id = 16 } },
+                .action = .{ .sendMessageCancelAction = .{} },
+            } },
             .{ .updateInlineBotCallbackQuery = .{
                 .flags = 1,
                 .query_id = 6,
@@ -1031,8 +1047,12 @@ test "gaps preserve live Bot queries and unwatched channel events in wire order"
         if (seq == initial_state.seq) {
             try std.testing.expectEqual(0, capture.count);
         } else {
-            const expected = [_]i64{ 9, 41, 8, 42, 78, 6 };
+            const expected = [_]i64{ 9, 41, 15, 8, 42, 78, 16, 6 };
             try std.testing.expectEqualSlices(i64, &expected, capture.ids[0..capture.count]);
+            capture.count = 0;
+            tracker.handlers = .{ .context = &capture, .on_chat_action = Capture.activity };
+            try Tracker.notification(&tracker, envelope);
+            try std.testing.expectEqualSlices(i64, &.{ 15, 16 }, capture.ids[0..capture.count]);
             capture.count = 0;
             tracker.handlers = .{ .context = &capture, .on_service = Capture.service };
             try Tracker.notification(&tracker, envelope);
