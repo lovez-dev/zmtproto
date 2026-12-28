@@ -130,13 +130,7 @@ jobs:
       - name: Exercise mixed account and channel recovery in both roles
         if: runner.os == 'Linux'
         timeout-minutes: 5
-        env:
-          ZMTPROTO_SOAK_ROUNDS: '2'
-        run: |
-          zig test --test-filter 'opt-in loopback soak' \
-            --dep zmtproto --dep zmtproto_mox --dep mox_io -Mroot=src/client/call_test.zig \
-            -Mzmtproto=src/root.zig --dep zmtproto --dep mox_io -Mzmtproto_mox=src/mox.zig \
-            -Mmox_io=vendor/mox/src/mox_io.zig
+        run: zig build test-soak -Dwith-mox=true -Dsoak-rounds=2 -j1
       - name: Run core and native loopback tests
         timeout-minutes: 20
         run: zig build test -Dwith-mox=true -Doptimize=safe -j1

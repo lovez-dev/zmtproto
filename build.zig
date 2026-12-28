@@ -174,6 +174,23 @@ pub fn build(b: *std.Build) void {
     });
     ctx.addTest(runtime_tests, "src/client/router_test.zig", mox_imports);
     ctx.addTest(runtime_tests, "src/client/call_test.zig", mox_imports);
+
+    // Use the same native libraries as test-runtime, including libc on POSIX.
+    const rounds = b.option(u8, "soak-rounds", "Offline soak rounds (1-100, default 2)") orelse 2;
+    const soak = b.addTest(.{
+        .root_module = ctx.module("src/client/call_test.zig", mox_imports),
+        .filters = &.{"opt-in loopback soak"},
+    });
+    b.step("check-soak", "Link the offline soak binary without running it").dependOn(&soak.step);
+    // A stale test filter or a missing environment variable must not pass a zero-round run.
+    const run_soak = b.addRunFile(soak.getEmittedBin());
+    run_soak.step.name = b.fmt("run {d} offline soak rounds", .{rounds});
+    run_soak.setEnvironmentVariable("ZMTPROTO_SOAK_ROUNDS", b.fmt("{d}", .{rounds}));
+    run_soak.expectExitCode(0);
+    run_soak.expectStdErrMatch(b.fmt("Loopback soak completed: {d} rounds,", .{rounds}));
+    run_soak.has_side_effects = true;
+    b.step("test-soak", "Repeat offline RPC and mixed recovery checks").dependOn(&run_soak.step);
+
     const profile_module = ctx.module("tools/user_profile.zig", mox_imports);
     const follow_imports: []const Import = &.{
         .{ .name = "zmtproto", .module = module },

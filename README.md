@@ -1320,18 +1320,15 @@ zig build test-runtime test-bot-runtime test-bot-options test-file-transfer -Dwi
 
 Run the fixed-work offline benchmark with `zig build bench-runtime -Dwith-mox=true -Doptimize=safe`. It times decoded update dispatch and request encoding after warm-up. Reported type sizes are static storage sizes, not peak RSS or a leak check; compare timings on the same machine with the same optimization mode.
 
-For a longer offline soak, run the loopback test directly so a cached test result
-cannot mask a change in `ZMTPROTO_SOAK_ROUNDS` (1–100). Each round runs 256
+The `test-soak` step runs the offline loopback test on every invocation, even
+when the binary is cached. Set `-Dsoak-rounds` to 1–100 (default 2). Each round runs 256
 acknowledged RPCs, two account reconnects and one channel recovery. Two additional
 sessions alternate Bot and user roles across account and channel recovery pages
 containing media, service actions, edits and deletions. Linux CI exercises both
-roles in two rounds. To run the full 100 rounds in Bash:
+roles in two rounds. Run the full 100 rounds with the following command.
 
 ```sh
-ZMTPROTO_SOAK_ROUNDS=100 zig test --test-filter 'opt-in loopback soak' \
-  --dep zmtproto --dep zmtproto_mox --dep mox_io -Mroot=src/client/call_test.zig \
-  -Mzmtproto=src/root.zig --dep zmtproto --dep mox_io -Mzmtproto_mox=src/mox.zig \
-  -Mmox_io=vendor/mox/src/mox_io.zig
+zig build test-soak -Dwith-mox=true -Dsoak-rounds=100
 ```
 
 Check deterministic API generation with:
