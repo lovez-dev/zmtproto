@@ -53,6 +53,14 @@ pub const Options = struct {
     }
 };
 
+// The marker carries no numeric target. Check its boxed tag without decoding
+// unrelated updates a second time during preflight.
+fn ptsChanged(item: *const zmt.api.updates.Update) bool {
+    if (item.* != .other or item.other.bytes.len != 4) return false;
+    return std.mem.readInt(u32, item.other.bytes[0..4], .little) ==
+        zmt.api.constructor_ids.updatePtsChanged;
+}
+
 fn advance(next: *sync.State, value: Updates) !sync.Decision {
     const sequence = try sync.beginEnvelope(next.*, value);
     if (sequence == .gap) return .gap;
@@ -61,11 +69,15 @@ fn advance(next: *sync.State, value: Updates) !sync.Decision {
         inline .short_message, .short_chat_message, .short_sent_message => |short| blk: {
             break :blk sync.advancePts(next, short.pts, short.pts_count);
         },
-        .short => |short| sync.advanceUpdate(next, short.update),
+        .short => |short| if (ptsChanged(&short.update))
+            .gap
+        else
+            sync.advanceUpdate(next, short.update),
         .updates, .combined => |batch| blk: {
             var applied = batch.updates.count == 0 and sequence == .apply;
             var it = batch.updates.iterator();
             while (try it.next()) |item| {
+                if (sequence == .apply and ptsChanged(&item)) break :blk .gap;
                 switch (try events.advanceLiveItem(next, item, sequence)) {
                     .duplicate => {},
                     .apply => applied = true,
@@ -149,7 +161,8 @@ const Tracker = struct {
         const decision = try advance(&next, value);
         if (self.recovering or decision == .gap) {
             const target = try Target.fromEnvelope(value);
-            if (value != .too_long and target.reached(previous)) {
+            // Explicit gap signals need a difference even without newer counters.
+            if (decision != .gap and target.reached(previous)) {
                 // Unsequenced and channel-only pushes are not recovered by
                 // the global cursor. Forward them without moving its date.
                 if (decision == .apply) try self.handlers.dispatchEnvelope(value, previous, watched);
@@ -915,6 +928,105 @@ const Delivery = struct {
         self.texts += 1;
     }
 };
+
+test "a short pts change schedules recovery even when it advertises no numeric gap" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var tracker = testTracker(tmp.dir);
+    try tracker.store.save(tracker.binding, initial_state);
+    const tags = zmt.api.constructor_ids;
+    var bytes: [12]u8 = undefined;
+    var writer: zmt.tl.Writer = .{ .output = &bytes };
+    try writer.writeInt(u32, tags.updateShort);
+    try writer.writeInt(u32, tags.updatePtsChanged);
+    try writer.writeInt(i32, initial_state.date + 1);
+    const hint = try Updates.decode(&bytes, .{});
+    try Tracker.notification(&tracker, hint);
+    try std.testing.expect(tracker.recovering and tracker.dirty);
+    try std.testing.expectEqualDeep(initial_state, tracker.state.?);
+    try std.testing.expectEqualDeep(initial_state, (try tracker.store.load(tracker.binding)).?);
+
+    const Mock = struct {
+        client: Sender,
+        subscribed: bool = false,
+
+        fn now(_: *const @This()) u64 {
+            return 1;
+        }
+
+        const Sender = struct {
+            marker: Updates,
+            calls: usize = 0,
+            repeat: bool = false,
+
+            fn callSync(
+                self: *@This(),
+                query: sync.GetDifference,
+                receiver: *Tracker,
+                _: u64,
+            ) !bool {
+                try std.testing.expectEqualDeep(initial_state, query.state);
+                self.calls += 1;
+                if (self.repeat or self.calls == 1) {
+                    try Tracker.notification(receiver, self.marker);
+                }
+                var page: [128]u8 = undefined;
+                return receiver.difference(try emptyPage(&page, false, query.state));
+            }
+        };
+    };
+    var mock: Mock = .{ .client = .{ .marker = hint } };
+    try tracker.recover(&mock, 2, 100);
+    try std.testing.expectEqual(2, mock.client.calls);
+    try std.testing.expect(mock.subscribed and !tracker.recovering);
+
+    mock = .{ .client = .{ .marker = hint, .repeat = true } };
+    try std.testing.expectError(error.DifferencePageLimit, tracker.recover(&mock, 2, 100));
+    try std.testing.expectEqual(2, mock.client.calls);
+    try std.testing.expect(!mock.subscribed);
+    try std.testing.expectEqualDeep(initial_state, (try tracker.store.load(tracker.binding)).?);
+}
+
+test "a pts change in a fresh or unsequenced batch defers even contiguous ordered updates" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]i32{ 0, 3, 2 }) |seq| {
+        var tracker = testTracker(tmp.dir);
+        var delivery: Delivery = .{};
+        tracker.handlers = delivery.handlers();
+        var bytes: [256]u8 = undefined;
+        const batch = try liveBatch(&bytes, seq, 11, 2);
+        var items = batch.updates.updates.iterator();
+        _ = try items.next();
+        var marker: [4]u8 = undefined;
+        std.mem.writeInt(u32, &marker, zmt.api.constructor_ids.updatePtsChanged, .little);
+        const entries = [_]zmt.api.updates.Update{
+            (try items.next()).?,
+            (try items.next()).?,
+            (try items.next()).?,
+            .{ .other = .{ .bytes = &marker, .limits = .{} } },
+        };
+        var mixed = batch;
+        mixed.updates.updates = try @TypeOf(batch.updates.updates).fromSlice(&entries, .{});
+        try Tracker.notification(&tracker, mixed);
+        if (seq == initial_state.seq) {
+            // An old marker cannot invalidate fresh independent counters.
+            try std.testing.expect(!tracker.recovering);
+            try std.testing.expectEqual(1, delivery.texts);
+            try std.testing.expectEqual(11, tracker.state.?.pts);
+            try std.testing.expectEqual(2, tracker.state.?.qts);
+            continue;
+        }
+        try std.testing.expect(tracker.recovering and tracker.dirty);
+        try std.testing.expectEqual(11, tracker.target.pts);
+        try std.testing.expectEqual(2, tracker.target.qts);
+        try std.testing.expectEqual(seq, tracker.target.seq);
+        try std.testing.expectEqual(0, delivery.envelopes);
+        try std.testing.expectEqual(0, delivery.texts);
+        try std.testing.expectEqualDeep(initial_state, tracker.state.?);
+        try std.testing.expect(try tracker.store.load(tracker.binding) == null);
+    }
+}
 
 test "old seq and date still deliver fresh pts and qts without replaying old texts" {
     var tmp = std.testing.tmpDir(.{});

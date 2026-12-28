@@ -1311,6 +1311,7 @@ const RunMode = enum {
     reject_page,
     reject_middleware,
     transient_gap,
+    pts_changed,
     reject_transient,
     reject_chat_action,
     first_queries,
@@ -1331,7 +1332,8 @@ const RunMode = enum {
     final_channel_difference,
 
     fn liveGap(self: RunMode) bool {
-        return self == .transient_gap or self == .reject_transient or self == .reject_chat_action;
+        return self == .transient_gap or self == .pts_changed or
+            self == .reject_transient or self == .reject_chat_action;
     }
 
     fn membershipPage(self: RunMode) bool {
@@ -1465,7 +1467,7 @@ const RestoredServer = struct {
             .reject_restored_query, .wrong_restored_bot => 3,
             .channel => 5,
             .reject_channel, .reject_middleware, .final_difference => 3,
-            .transient_gap => 3,
+            .transient_gap, .pts_changed => 3,
             .reject_transient, .reject_chat_action => 2,
             .stress => stress_count + 1,
             .first_queries,
@@ -1584,7 +1586,7 @@ const RestoredServer = struct {
                 if (self.scenario != .migration) {
                     if (initial or (restore_queries and index == 2)) {
                         // A separate frame must survive the next receive but wait for identity.
-                        try botGap(&writer, false);
+                        try botGap(&writer, .pts);
                         const push = try writer.written();
                         try sendReply(
                             &loop,
@@ -1843,11 +1845,15 @@ const RestoredServer = struct {
             reply_index += 1;
             if (self.mode.liveGap() and index == 1) {
                 writer.position = 0;
-                try botGap(&writer, self.mode == .reject_transient);
+                try botGap(&writer, switch (self.mode) {
+                    .reject_transient => .seq,
+                    .pts_changed => .marker,
+                    else => .pts,
+                });
                 const push = try writer.written();
                 try sendReply(&loop, peer, deadline, id, seconds, reply_index, push, salt);
                 // For a rejected callback, drain only the baseline ACK and expect EOF.
-                if (self.mode == .transient_gap)
+                if (self.mode == .transient_gap or self.mode == .pts_changed)
                     push_ack = (@as(u64, seconds) << 32) | (1 + 4 * reply_index);
                 reply_index += 1;
             }
@@ -2231,9 +2237,9 @@ const RestoredServer = struct {
         return writer.written();
     }
 
-    fn botGap(writer: *zmt.tl.Writer, skip_seq: bool) !void {
+    fn botGap(writer: *zmt.tl.Writer, gap: enum { pts, seq, marker }) !void {
         const full = zmt.api.full;
-        // Start from pts=11, seq=2 and skip one step in exactly one counter.
+        // A marker must defer the preceding text even with contiguous counters.
         const items = [_]full.Update{
             .{ .updateBotCallbackQuery = .{
                 .flags = 1,
@@ -2253,7 +2259,7 @@ const RestoredServer = struct {
                     .date = 1001,
                     .message = "hint",
                 } },
-                .pts = if (skip_seq) 12 else 13,
+                .pts = if (gap == .pts) 13 else 12,
                 .pts_count = 1,
             } },
             .{ .updateChannelUserTyping = .{
@@ -2270,13 +2276,15 @@ const RestoredServer = struct {
                 .query = "lookup",
                 .offset = "",
             } },
+            .{ .updatePtsChanged = .{} },
         };
+        const count: usize = if (gap == .marker) items.len else items.len - 1;
         try (full.Updates{ .updates = .{
-            .updates = try full.Vector(full.Update).fromSlice(&items, .{}),
+            .updates = try full.Vector(full.Update).fromSlice(items[0..count], .{}),
             .users = try full.Vector(full.User).fromSlice(&.{}, .{}),
             .chats = try full.Vector(full.Chat).fromSlice(&.{}, .{}),
             .date = 1001,
-            .seq = if (skip_seq) 4 else 3,
+            .seq = if (gap == .seq) 4 else 3,
         } }).encode(writer);
     }
 
@@ -3923,6 +3931,10 @@ test "follow restores bot queries only after the expected bot identity is verifi
 
 test "follow delivers transient bot queries across a pts gap and recovers texts by difference" {
     try runSession(true, .transient_gap);
+}
+
+test "follow keeps transient queries and recovers contiguous messages after a pts change" {
+    try runSession(true, .pts_changed);
 }
 
 test "follow stops on transient bot query failure across a seq gap without ACK or reconnect" {

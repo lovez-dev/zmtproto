@@ -28,6 +28,8 @@ hash using the [installation instructions](README.md#installation).
 
 ### Fixed
 
+- `Session.follow` now requests an account difference on `updatePtsChanged`
+  before delivering ordered messages or advancing the saved cursor.
 - Account recovery delivers each new `qts` once per successful page and
   skips values already committed. An invalid counter prevents delivery
   of the entire page, including the raw callback.

@@ -455,6 +455,10 @@ try recordProgress(current);
 - On user restore, an authenticated salt correction for the current identity check permits at most two retries of that read within the original deadline. Other server rejections and ambiguous sends are not retried. The listener stops receiving at its deadline but allows up to one extra second for the final ACK.
 - `on_updates` sees original live envelopes. `on_difference` sees each borrowed global recovery page before its typed callbacks. Effects must be idempotent because a crash between callback delivery and cursor replacement can redeliver work. Business RPCs outside `follow` are outside its cursor.
 - The loop checks account pts and qts independently of the container sequence.
+  On `updatePtsChanged`, the loop requests an account difference even when
+  all counters are contiguous. This covers short updates, fresh batches and
+  batches without sequence numbers.
+  A repeated sequence cannot retrigger recovery with a stale marker alone.
   A gap defers ordered events to recovery and suppresses the raw envelope callback.
   In a fresh or unsequenced batch, chat actions, Bot queries and unwatched
   channel messages, edits and deletions still run in wire order before ACK. The account difference
