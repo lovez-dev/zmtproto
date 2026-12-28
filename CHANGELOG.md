@@ -28,6 +28,9 @@ hash using the [installation instructions](README.md#installation).
 
 ### Fixed
 
+- Channel pages no longer repeat typed account events such as poll votes
+  and Bot reactions. A newer `qts` schedules account recovery. The raw
+  channel callback still receives the complete page.
 - During account recovery, a mixed live batch can now deliver unwatched
   channel messages, edits and deletions alongside transient Bot queries.
   Watched channels still recover through their own difference pages.

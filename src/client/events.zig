@@ -662,6 +662,9 @@ pub const Handlers = struct {
         }
         var others = page.other_updates.iterator();
         while (try others.next()) |*item| {
+            // Channel pts cannot commit account qts. Keep these hints in the raw
+            // page and deliver their typed callbacks through account recovery.
+            if (@TypeOf(page) == ChannelPage and try item.cursor() == .qts) continue;
             try self.emitUpdate(item, watched);
         }
     }
@@ -1179,6 +1182,19 @@ test "member changes and requests share qts with votes and reactions across dupl
     old.seq = 1;
     try handlers.dispatchEnvelope(batch, old, &.{7});
     try std.testing.expectEqual(1, log.snapshots);
+
+    // The raw channel page may repeat account events alongside a fresh snapshot.
+    try handlers.dispatchChannel(7, .{
+        .final = true,
+        .pts = 20,
+        .timeout = null,
+        .new_messages = try full.Vector(updates.Message).fromSlice(&.{}, .{}),
+        .other_updates = batch.updates.updates,
+        .chats = batch.updates.chats,
+        .users = batch.updates.users,
+    });
+    try std.testing.expectEqual(2, log.snapshots);
+    try std.testing.expectEqual(6, log.next);
 }
 
 test "chat actions preserve private threads, group senders and generated actions" {
@@ -1637,7 +1653,10 @@ test "watched channel reactions retain wire order and use account qts independen
         .pts = 10,
         .timeout = null,
         .new_messages = try full.Vector(updates.Message).fromSlice(&.{}, .{}),
-        .other_updates = try full.Vector(updates.Update).fromSlice(items[0..1], .{}),
+        .other_updates = try full.Vector(updates.Update).fromSlice(
+            &.{ items[0], items[2], items[3] },
+            .{},
+        ),
         .chats = batch.chats,
         .users = batch.users,
     });

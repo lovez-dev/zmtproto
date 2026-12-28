@@ -1455,7 +1455,7 @@ const RestoredServer = struct {
             .recovery => 6,
             .restore_queries, .final_channel_difference => 4,
             .channel_media, .reject_media, .reject_service, .reject_delete => 4,
-            .membership => 4,
+            .membership => 6,
             .reject_member, .reject_join_request => 3,
             .global_media,
             .reject_global_media,
@@ -1852,7 +1852,7 @@ const RestoredServer = struct {
                 reply_index += 1;
             }
             if ((self.mode == .channel_media and index == 3) or
-                (self.mode == .membership and index == 3) or
+                (self.mode == .membership and index == 5) or
                 (self.mode == .global_media and index == 2))
             {
                 // The replayed push must not repeat the callback after the page was committed.
@@ -2781,6 +2781,7 @@ const Membership = struct {
     session: *TestSession,
     mode: RunMode,
     last_qts: i32 = 30,
+    channel_pages: usize = 0,
 
     const channel: zmt.api.full.Update = .{ .updateChannelParticipant = .{
         .flags = 2,
@@ -2799,22 +2800,49 @@ const Membership = struct {
             const query = try full.UpdatesGetChannelDifference.decode(body, .{});
             try std.testing.expectEqual(77, query.channel.inputChannel.channel_id);
             try std.testing.expectEqual(20, query.pts);
-            try w.writeInt(u32, tags.@"updates.channelDifferenceEmpty");
+            try w.writeInt(u32, tags.@"updates.channelDifference");
             try w.writeInt(u32, 1); // final
-            return w.writeInt(i32, 20);
+            try w.writeInt(i32, 21);
+            try w.writeVectorHeader(0);
+            try w.writeVectorHeader(2);
+            try newer().encode(w); // Must prompt an account difference.
+            try channel.encode(w); // An older hint cannot lower the target.
+            try w.writeVectorHeader(0);
+            return w.writeVectorHeader(0);
+        }
+        if (index == 5) {
+            const query = try full.UpdatesGetChannelDifference.decode(body, .{});
+            try std.testing.expectEqual(77, query.channel.inputChannel.channel_id);
+            try std.testing.expectEqual(21, query.pts);
+            try w.writeInt(u32, tags.@"updates.channelDifference");
+            try w.writeInt(u32, 1);
+            try w.writeInt(i32, 22);
+            try w.writeVectorHeader(0);
+            try w.writeVectorHeader(1);
+            try newer().encode(w); // Already covered, no further account RPC.
+            try w.writeVectorHeader(0);
+            return w.writeVectorHeader(0);
         }
 
         const query = try full.UpdatesGetDifference.decode(body, .{});
         const slice = index == 1;
         try std.testing.expectEqual(10, query.pts);
-        try std.testing.expectEqual(if (slice) @as(i32, 30) else 31, query.qts);
+        const expected: i32 = switch (index) {
+            1 => 30,
+            2 => 31,
+            4 => 33,
+            else => return error.UnexpectedRequest,
+        };
+        try std.testing.expectEqual(expected, query.qts);
         const tag = if (slice) tags.@"updates.differenceSlice" else tags.@"updates.difference";
         try w.writeInt(u32, tag);
         try w.writeInt(u32, 0);
         try w.writeVectorHeader(0); // new_messages
         try w.writeVectorHeader(0); // new_encrypted_messages
-        try w.writeVectorHeader(if (slice) 1 else 2);
-        if (slice) {
+        try w.writeVectorHeader(if (index == 2) 2 else 1);
+        if (index == 4) {
+            try newer().encode(w);
+        } else if (slice) {
             const chat: full.Update = .{ .updateChatParticipant = .{
                 .flags = 2,
                 .chat_id = 76,
@@ -2847,8 +2875,32 @@ const Membership = struct {
         try w.writeVectorHeader(0);
         try w.writeVectorHeader(0);
         try w.writeInt(u32, tags.@"updates.state");
-        const state: [5]i32 = if (slice) .{ 10, 31, 1001, 0, 0 } else .{ 10, 33, 1003, 3, 0 };
+        const state: [5]i32 = switch (index) {
+            1 => .{ 10, 31, 1001, 0, 0 },
+            2 => .{ 10, 33, 1003, 3, 0 },
+            else => .{ 10, 34, 1004, 4, 0 },
+        };
         for (state) |v| try w.writeInt(i32, v);
+    }
+
+    fn newer() zmt.api.full.Update {
+        var item = channel;
+        item.updateChannelParticipant.qts = 34;
+        item.updateChannelParticipant.date = 1004;
+        return item;
+    }
+
+    fn page(raw: ?*anyopaque, id: i64, value: zmt.api.channel_sync.Difference.Page) !void {
+        const self: *Membership = @ptrCast(@alignCast(raw.?));
+        try std.testing.expectEqual(77, id);
+        if (self.channel_pages == 0) {
+            try std.testing.expectEqual(2, value.other_updates.count);
+            try std.testing.expectEqual(33, self.last_qts);
+        } else {
+            try std.testing.expectEqual(1, value.other_updates.count);
+            try std.testing.expectEqual(34, self.last_qts);
+        }
+        self.channel_pages += 1;
     }
 
     fn member(raw: ?*anyopaque, value: integration.events.Member) !void {
@@ -2858,7 +2910,9 @@ const Membership = struct {
         try std.testing.expect(value.actor_id == 202 and value.user_id == 203);
         switch (value.change) {
             .chat => try std.testing.expect(value.qts == 31 and value.peer.chat == 76),
-            .channel => try std.testing.expect(value.qts == 32 and value.peer.channel == 77),
+            .channel => try std.testing.expect(
+                (value.qts == 32 or value.qts == 34) and value.peer.channel == 77,
+            ),
         }
         self.last_qts = value.qts;
         if (self.mode == .reject_member and value.qts == 32) return error.ConnectionClosed;
@@ -2905,6 +2959,7 @@ const Membership = struct {
             .context = &capture,
             .on_member = member,
             .on_join_request = joinRequest,
+            .on_channel_difference = page,
         };
         var stats: integration.FollowStats = .{};
         const result = session.follow(.{
@@ -2917,14 +2972,21 @@ const Membership = struct {
             .stats = &stats,
         }, deadline);
         try std.testing.expectEqual(0, stats.reconnect_attempts);
-        const expected_qts: i32 = if (mode == .reject_member) 32 else 33;
+        const expected_qts: i32 = switch (mode) {
+            .reject_member => 32,
+            .reject_join_request => 33,
+            else => 34,
+        };
         try std.testing.expectEqual(expected_qts, capture.last_qts);
-        try std.testing.expectEqual(20, (try channels.load(binding)).?);
+        const success = mode == .membership;
+        try std.testing.expectEqual(if (success) @as(usize, 2) else 0, capture.channel_pages);
+        const expected_pts: i32 = if (success) 22 else 20;
+        try std.testing.expectEqual(expected_pts, (try channels.load(binding)).?);
         const current = (try global.load(account)).?;
         try std.testing.expectEqual(10, current.pts);
         if (mode == .membership) {
             try std.testing.expectEqualDeep(current, try result);
-            try std.testing.expect(current.qts == 33 and current.seq == 3);
+            try std.testing.expect(current.qts == 34 and current.seq == 4);
             try std.testing.expectEqual(0, session.client.rpc.?.session.ackIds().len);
         } else {
             try std.testing.expectError(error.ConnectionClosed, result);

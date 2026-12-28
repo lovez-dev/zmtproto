@@ -142,6 +142,7 @@ pub const Receiver = struct {
     store: disk.Store,
     handlers: Handlers,
     failed: *bool,
+    account_qts: ?*i32 = null,
 
     pub fn difference(self: Receiver, bytes: []const u8) !bool {
         errdefer self.failed.* = true;
@@ -155,8 +156,9 @@ pub const Receiver = struct {
         if (!final and pts == self.entry.pts) return error.StalledChannelDifference;
         switch (result) {
             .complete, .slice => |page| {
-                try checkPage(page, self.binding.channel_id, self.entry.pts);
+                const qts = try checkPage(page, self.binding.channel_id, self.entry.pts);
                 try self.handlers.dispatchChannel(self.binding.channel_id, page);
+                if (self.account_qts) |hint| hint.* = @max(hint.*, qts);
             },
             else => {},
         }
@@ -167,7 +169,8 @@ pub const Receiver = struct {
     }
 };
 
-fn checkPage(page: sync.Difference.Page, id: i64, previous_pts: i32) !void {
+fn checkPage(page: sync.Difference.Page, id: i64, previous_pts: i32) !i32 {
+    var account_qts: i32 = 0;
     // A final page may only report read boundaries without advancing channel pts.
     // Slices still require progress, and no new message can use this exception.
     const unchanged = page.pts == previous_pts;
@@ -219,6 +222,10 @@ fn checkPage(page: sync.Difference.Page, id: i64, previous_pts: i32) !void {
             else => {},
         }
         const cursor = try item.cursor();
+        if (cursor == .qts) {
+            if (cursor.qts < 0) return error.InvalidUpdateState;
+            account_qts = @max(account_qts, cursor.qts);
+        }
         if (unchanged) switch (cursor) {
             .none => {},
             .channel => |v| {
@@ -232,6 +239,7 @@ fn checkPage(page: sync.Difference.Page, id: i64, previous_pts: i32) !void {
                 return error.InvalidChannelPts;
         }
     }
+    return account_qts;
 }
 
 const test_watch: Watch = .{
@@ -286,6 +294,14 @@ test "channel recovery rejects unrelated deletions, members, requests and typing
             .user_id = 6,
             .qts = 4,
         } },
+        .{ .updateChannelParticipant = .{
+            .flags = 0,
+            .channel_id = 77,
+            .date = 1000,
+            .actor_id = 5,
+            .user_id = 6,
+            .qts = -1,
+        } },
         .{ .updatePendingJoinRequests = .{
             .peer = .{ .peerChannel = .{ .channel_id = 78 } },
             .requests_pending = 1,
@@ -315,10 +331,14 @@ test "channel recovery rejects unrelated deletions, members, requests and typing
         try w.writeVectorHeader(0);
         try w.writeVectorHeader(0);
         const page = (try sync.Difference.decode(try w.written(), .{})).complete;
-        const expected = if (item == .updateDeleteChannelMessages)
-            error.InvalidChannelPts
-        else
-            error.UnexpectedChannel;
+        const expected = switch (item) {
+            .updateDeleteChannelMessages => error.InvalidChannelPts,
+            .updateChannelParticipant => |v| if (v.qts < 0)
+                error.InvalidUpdateState
+            else
+                error.UnexpectedChannel,
+            else => error.UnexpectedChannel,
+        };
         try std.testing.expectError(expected, checkPage(page, 77, 20));
     }
 }

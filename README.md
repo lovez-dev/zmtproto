@@ -348,7 +348,10 @@ Use `on_join_request` for two kinds of notification.
   list can be partial. The snapshot has no sender and can repeat.
 
 Member changes and individual requests share the account `qts` cursor with
-votes and Bot reactions, including for watched channels. Copy needed fields
+votes and Bot reactions, including for watched channels. A channel difference
+exposes these items in the raw page only. During `follow`, a newer `qts`
+triggers account recovery before typed delivery. Pending counts and reaction
+snapshots still reach typed handlers directly from channel pages. Copy needed fields
 before returning. For a current list, user accounts can call `getJoinRequests`.
 Call `decideJoinRequest` only after an explicit decision and outside dispatch.
 The [consumer example](examples/consumer/consumer.zig) tracks the queue size

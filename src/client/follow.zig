@@ -248,6 +248,7 @@ const Tracker = struct {
             }
             const i = try self.channels.next(options.max_pages) orelse return;
             const entry = &self.channels.entries[i];
+            var account_qts: i32 = 0;
             const receiver: channel.Receiver = .{
                 .entry = entry,
                 .target = entry.target,
@@ -255,10 +256,16 @@ const Tracker = struct {
                 .store = .{ .io = self.store.io, .dir = self.store.dir },
                 .handlers = self.handlers,
                 .failed = &self.failed,
+                .account_qts = &account_qts,
             };
             const deadline = @min(until, session.now() +| timeout_ns);
             self.stage = .channel_difference;
             _ = try session.client.callSync(self.channels.request(i), receiver, deadline);
+            // A push may have already advanced qts during this RPC.
+            if (account_qts > self.state.?.qts) {
+                self.target.qts = @max(self.target.qts, account_qts);
+                self.recovering = true;
+            }
         }
     }
 
