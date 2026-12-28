@@ -109,6 +109,9 @@ jobs:
           for sdk in packages/zmtproto-*; do
             test -f "$sdk/LICENSE"
             test -f "$sdk/API.md"
+            test -f "$sdk/CHANGELOG.md"
+            test -f "$sdk/README.md"
+            test -f "$sdk/schema/provenance.md"
             test -f "$sdk/examples/consumer/core.zig"
             test -f "$sdk/examples/consumer/consumer.zig"
             test -f "$sdk/vendor/mox/LICENSE"

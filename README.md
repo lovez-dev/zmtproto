@@ -6,6 +6,9 @@ A native Zig SDK for Telegram bots and user accounts. Use `zmtproto_mox` for log
 messages, media transfers and update recovery. Use the allocation-free `zmtproto`
 core separately for TL codecs, MTProto 2.0 and transport framing.
 
+See the [API index](API.md) for account permissions and event filters.
+Read the [changelog](CHANGELOG.md) before upgrading an existing client.
+
 The crypto module includes SHA-1/SHA-256, AES-256-IGE, RSA_PAD and public-key fingerprints, `pq` factorization bounded to unsigned 64-bit inputs, checked DH using Telegram's published prime, and handshake/MTProto 2.0 key derivation. Fixed vectors cover the cryptographic operations independently of the socket backend.
 
 The client handshake negotiates a permanent authorization key, and the message codec handles authenticated MTProto 2.0 encrypted envelopes. The bounded client session tracks replay, sequence numbers, and service acknowledgments. The opt-in probe exercises anonymous auth-key negotiation and encrypted ping/pong against a production DC.
@@ -281,8 +284,6 @@ For an existing user, replace `connectBot` with `connectUser(dc, start, until)` 
 
 When upgrading, add `.media` and `.delete` cases to exhaustive switches over
 `sdk.dispatch.Event`. Existing handler initializers can omit both callbacks.
-For a working example of retaining a file reference or a batch of deleted IDs,
-see the [standalone consumer](examples/consumer/consumer.zig).
 
 `on_media` receives new and edited messages with nonempty media, including
 attachments without a downloadable file. The event carries the caption, optional
@@ -294,7 +295,8 @@ inside the callback. To download later, keep `try source.copy(&slot.storage)`
 in the same stable slot as its `[sdk.download.Source.max_copy_bytes]u8` storage.
 Reserve a separate slot per pending download. Copy the caption separately if needed.
 After the callback returns, pass the copy to `session.downloadMedia` on the owner
-thread. See the [working example](examples/consumer/consumer.zig).
+thread. The [consumer example](examples/consumer/consumer.zig) shows how to
+retain both file references and deletion IDs.
 
 `event.protected` reports message-level restrictions. Both `event.source()` and
 `sdk.download.Source.fromUpdate(message)` also reject self-destructing photos and

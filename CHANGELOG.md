@@ -1,0 +1,45 @@
+# Changelog
+
+## Unreleased
+
+Use Zig 0.17.1. The SDK pins the Telegram API to
+[Layer 238](schema/provenance.md). Pin a reviewed commit and its Zig package
+hash using the [installation instructions](README.md#installation).
+
+### Added
+
+- [Media and deletion callbacks](README.md#media-and-deletion-events) handle
+  live updates and recovery pages. Media edits carry the current caption.
+  Channel deletions include the channel ID. Other deletions contain only
+  message IDs, so applications need their own index to find the dialog.
+- `Media.source()` and `Source.fromUpdate()` expose downloadable photos and
+  documents. `Source.copy()` retains the file reference and size code in
+  caller-owned storage. Telegram can expire a copied reference.
+- The [event index](API.md#event-handlers) maps handlers to middleware tags
+  and available filters. The [consumer](examples/consumer/consumer.zig)
+  demonstrates copying a photo reference and a deletion batch.
+
+### Fixed
+
+- During account recovery, a mixed live batch can now deliver unwatched
+  channel messages, edits and deletions alongside transient Bot queries.
+  Watched channels still recover through their own difference pages.
+- `Handlers.dispatchLive` now applies a supplied cursor to short updates,
+  including short text messages. The raw envelope can still contain old items.
+- Message responses accept UTF-8 strings up to 16 KiB. The default TL
+  decoder retains its 4 KiB limit. The Bot example can persist all eight
+  maximum-length replies across a restart.
+
+### Upgrading
+
+- Add `.media` and `.delete` to exhaustive switches on `dispatch.Event`.
+  Existing handler initializers can omit both callbacks. Text command
+  filters ignore media captions.
+- Keep a separate, stable buffer for each queued download. Copy any caption
+  and deletion IDs before returning from the handler. Issue follow-up RPCs
+  after dispatch returns.
+- The Bot example reads earlier checkpoint formats. Older binaries can
+  reject a checkpoint containing replies longer than 4 KiB or exceeding
+  their total capacity. Before downgrading, reconcile uncertain sends and
+  drain the queue with the newer binary. Restoring an old checkpoint can
+  replay work.
