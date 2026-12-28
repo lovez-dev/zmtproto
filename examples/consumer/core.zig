@@ -4,6 +4,21 @@ const zmt = @import("zmtproto");
 const testing = std.testing;
 const GetHistory = zmt.api.full.MessagesGetHistory;
 
+test "the installed SDK version matches its own package manifest" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const manifest = try std.zon.parse.fromSlice(struct { version: []const u8 }, .{
+        .gpa = testing.allocator,
+        .arena = arena.allocator(),
+        .source = @embedFile("sdk_manifest"),
+        .diagnostics = &diagnostics,
+        .ignore_unknown_fields = true,
+    });
+    _ = try std.SemanticVersion.parse(zmt.version);
+    try testing.expectEqualStrings(manifest.version, zmt.version);
+}
+
 test "encode a Saved Messages history request into caller storage" {
     const request: GetHistory = .{
         .peer = .{ .inputPeerSelf = .{} },

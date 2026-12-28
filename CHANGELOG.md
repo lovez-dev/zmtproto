@@ -32,6 +32,9 @@ hash using the [installation instructions](README.md#installation).
 
 ### Fixed
 
+- Bot login, session restoration, media connections and bundled tools use
+  the package version for `initConnection`. An explicit `Init.app_version`
+  still takes precedence on that request.
 - Account and watched channel recovery now filter repeated positive-count
   `pts` updates such as edits and deletions. Zero-count snapshots remain
   available, even when several share a counter.

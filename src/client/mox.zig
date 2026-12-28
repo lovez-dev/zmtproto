@@ -772,7 +772,6 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                         .api_id = value.api_id,
                         .device_model = "zmtproto",
                         .system_version = @tagName(@import("builtin").os.tag),
-                        .app_version = "0.1.0",
                     }).encode(writer, value.transfer);
                 }
             };
@@ -1124,7 +1123,11 @@ pub fn ClientWithLimits(comptime Loop: type, comptime frame_bytes: usize, compti
                     const users_query = zmt.api.full.UsersGetUsers{
                         .id = try zmt.api.full.Vector(zmt.api.full.InputUser).fromSlice(&input_users, .{}),
                     };
-                    try (zmt.api.connection.Init{ .api_id = query.api_id, .app_version = "0.0.0", .device_model = "zmtproto bot", .system_version = @tagName(@import("builtin").os.tag) }).encode(writer, users_query);
+                    try (zmt.api.connection.Init{
+                        .api_id = query.api_id,
+                        .device_model = "zmtproto bot",
+                        .system_version = @tagName(@import("builtin").os.tag),
+                    }).encode(writer, users_query);
                 }
             };
             // A resumed session can present a server salt the service already

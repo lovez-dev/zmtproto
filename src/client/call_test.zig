@@ -1584,7 +1584,7 @@ const RestoredServer = struct {
                 var reader: zmt.tl.Reader = .{ .input = request.body };
                 if (self.scenario != .user)
                     try std.testing.expectEqual(@as(u32, 0xbf9459b7), try reader.readInt(u32));
-                try expectInit(&reader);
+                try expectInit(&reader, if (self.scenario == .user) "test" else zmt.version);
                 const users = try zmt.api.full.UsersGetUsers.decodePrefix(&reader, .{});
                 try reader.finish();
                 try std.testing.expectEqual(@as(u32, 1), users.id.count);
@@ -2222,13 +2222,15 @@ const RestoredServer = struct {
         for (0..3) |_| try w.writeVectorHeader(0);
     }
 
-    fn expectInit(reader: *zmt.tl.Reader) !void {
+    fn expectInit(reader: *zmt.tl.Reader, version: []const u8) !void {
         try std.testing.expectEqual(@as(u32, 0xda9b0d0d), try reader.readInt(u32));
         try std.testing.expectEqual(@as(i32, 238), try reader.readInt(i32));
         try std.testing.expectEqual(@as(u32, 0xc1cd5ea9), try reader.readInt(u32));
         try std.testing.expectEqual(@as(u32, 0), try reader.readInt(u32));
         try std.testing.expectEqual(@as(i32, 123), try reader.readInt(i32));
-        for (0..6) |_| _ = try reader.readBytes(256);
+        for (0..2) |_| _ = try reader.readBytes(256);
+        try std.testing.expectEqualStrings(version, try reader.readBytes(256));
+        for (0..3) |_| _ = try reader.readBytes(256);
     }
 
     fn answerBotLogin(
@@ -2241,7 +2243,7 @@ const RestoredServer = struct {
         try std.testing.expectEqual(@as(u32, 0xbf9459b7), try reader.readInt(u32));
         if (index == 1) return self.answerRead(index, body[reader.position..], writer);
 
-        try expectInit(&reader);
+        try expectInit(&reader, zmt.version);
         const login = try zmt.api.full.AuthImportBotAuthorization.decodePrefix(&reader, .{});
         try reader.finish();
         try std.testing.expectEqual(123, login.api_id);

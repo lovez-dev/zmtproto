@@ -49,7 +49,9 @@ test "bot initialization, authorization and self query cross encrypted RPC bound
             try std.testing.expectEqual(@as(u32, 0xc1cd5ea9), try reader.readInt(u32));
             try std.testing.expectEqual(@as(u32, 0), try reader.readInt(u32));
             try std.testing.expectEqual(@as(i32, 42), try reader.readInt(i32));
-            for (0..6) |_| _ = try reader.readString(256);
+            for (0..2) |_| _ = try reader.readString(256);
+            try std.testing.expectEqualStrings(zmt.version, try reader.readString(256));
+            for (0..3) |_| _ = try reader.readString(256);
             const auth = try zmt.api.full.AuthImportBotAuthorization.decodePrefix(&reader, .{});
             try std.testing.expectEqualStrings(credentials.bot_token, auth.bot_auth_token);
         } else {

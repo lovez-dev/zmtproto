@@ -217,7 +217,6 @@ fn run(io: std.Io, env: *const Environment, options: Options, counts: *Counts) !
             .api_id = state.saved.api_id,
             .device_model = "zmtproto user follow",
             .system_version = @tagName(builtin.os.tag),
-            .app_version = "0.0.0",
         };
         try session.restoreUser(metadata, &state.saved, session.now() +| 30 * std.time.ns_per_s);
         break :blk state.cursor;

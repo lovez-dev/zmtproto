@@ -1,5 +1,8 @@
 //! Allocation-free protocol foundations. All decoded slices borrow caller storage.
 
+/// SDK version used by the bundled clients for initConnection.
+pub const version = "0.1.0";
+
 pub const tl = @import("tl/root.zig");
 pub const transport = @import("transport/root.zig");
 pub const mtproto = @import("mtproto/root.zig");

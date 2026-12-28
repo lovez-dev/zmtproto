@@ -19,6 +19,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     module.addImport("zmtproto", sdk.module("zmtproto"));
+    if (core_only) {
+        module.addAnonymousImport("sdk_manifest", .{ .root_source_file = sdk.path("build.zig.zon") });
+    }
     if (!core_only) {
         module.addImport("zmtproto_mox", sdk.module("zmtproto_mox"));
         module.addAnonymousImport("session_index", .{ .root_source_file = sdk.path("API.md") });

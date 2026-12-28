@@ -179,7 +179,6 @@ fn verify(io: std.Io, env: *const Environment, mode: Mode, session: *Session) !v
                 .api_id = saved.api_id,
                 .device_model = "zmtproto session probe",
                 .system_version = @tagName(@import("builtin").os.tag),
-                .app_version = "0.0.0",
             }, &saved, until);
         },
     }

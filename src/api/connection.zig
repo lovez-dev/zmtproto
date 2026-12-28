@@ -11,7 +11,8 @@ pub const Init = struct {
     api_id: i32,
     device_model: []const u8,
     system_version: []const u8,
-    app_version: []const u8,
+    /// Defaults to the SDK version. Applications can supply their own release string.
+    app_version: []const u8 = @import("../root.zig").version,
     system_lang_code: []const u8 = "en",
     lang_pack: []const u8 = "",
     lang_code: []const u8 = "en",

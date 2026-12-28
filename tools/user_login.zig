@@ -45,7 +45,6 @@ const App = struct {
             .api_id = self.api_id,
             .device_model = if (self.persistent) profile_device else "zmtproto login probe",
             .system_version = @tagName(@import("builtin").os.tag),
-            .app_version = "0.0.0",
         };
     }
 };

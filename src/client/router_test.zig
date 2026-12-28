@@ -58,7 +58,9 @@ const Fake = struct {
                 try std.testing.expectEqual(@as(u32, 0xc1cd5ea9), try reader.readInt(u32));
                 _ = try reader.readInt(u32);
                 try std.testing.expectEqual(@as(i32, 123), try reader.readInt(i32));
-                for (0..6) |_| _ = try reader.readString(256);
+                for (0..2) |_| _ = try reader.readString(256);
+                try std.testing.expectEqualStrings(zmt.version, try reader.readString(256));
+                for (0..3) |_| _ = try reader.readString(256);
                 id = try reader.readInt(u32);
                 self.scenario.initialized += 1;
             }

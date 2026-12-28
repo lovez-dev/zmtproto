@@ -18,7 +18,6 @@ pub fn connection(api_id: i32) @import("zmtproto").api.connection.Init {
         .api_id = api_id,
         .device_model = login.profile_device,
         .system_version = @tagName(builtin.os.tag),
-        .app_version = "0.0.0",
     };
 }
 

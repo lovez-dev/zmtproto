@@ -160,9 +160,29 @@ Chat decoding covers all pinned ordinary-group, channel, forbidden and community
 
 The optional `Client.call(query, output, deadline)` copies its correlated result into caller-owned output. Install `on_notification` with `notification_context` when synchronous calls can receive application updates: it runs before ACK, must copy borrowed data, and must not reenter receive. A handler failure leaves that batch unacknowledged. The sticky `notifications_pending` flag requests a subsequent global resync, but ephemeral callback/inline queries must be captured by the handler because difference cannot reconstruct them. The Bot installs a durable transient-query handler, including across PFS reinitialization.
 
-`api.update_sync.GetDifference` encodes a bounded `updates.getDifference` request from a saved `api.messages.State`. `Difference.decode` supports empty, complete, sliced and too-long results. Message/User/Chat/Update vectors share the same response limits. Nonempty encrypted-message vectors fail explicitly. `beginEnvelope`, `advancePts`, `advanceQts`, `advanceUpdate` and `finishEnvelope` operate on a caller's candidate state; publish it only after all envelope effects succeed. Never commit partial mutations after a gap/error. Pts and qts duplicates are skipped; noncontiguous pts, qts or seq ranges require synchronization. Qts advances once per vote or bot-reaction event and is restored from authoritative difference states. The example preserves seq through slice pages and does not silently adopt a differenceTooLong cursor.
+`api.update_sync.GetDifference` encodes a bounded `updates.getDifference`
+request from a saved `api.messages.State`. `Difference.decode` supports empty,
+complete, sliced and too-long results. Message, user, chat and update vectors
+share the same response limits. Nonempty encrypted-message vectors fail explicitly.
 
-`api.connection.Init.encode(writer, query)` wraps an API request in `invokeWithLayer(initConnection(query))` using the pinned layer. Supply the API ID, device model, system version, and application version; locale defaults to English. Proxy and JSON initialization parameters are omitted. Encode the request before allocating its content-related message header; discard output after an encoding error.
+Use `beginEnvelope`, `advancePts`, `advanceQts`, `advanceUpdate` and
+`finishEnvelope` on a candidate state. Commit it only after all envelope
+effects succeed. A gap in `pts`, `qts` or `seq` requires synchronization.
+Repeated positive-count `pts` events are duplicates. Several zero-count
+snapshots can share the current `pts`. The independent account counter
+`qts` advances once for each new update carrying it, including poll votes,
+Bot reactions, member changes and individual join requests. Recovery takes
+`qts` from the authoritative difference state. The Bot example preserves
+`seq` through slices and stops by default on `differenceTooLong`.
+
+`api.connection.Init.encode(writer, query)` wraps an API request in
+`invokeWithLayer(initConnection(query))` using the pinned layer. Supply the
+API ID, device model and system version. Set `.app_version` to identify your
+application release. If omitted, it defaults to the SDK package version,
+available as `@import("zmtproto").version`. The locale defaults to English.
+Proxy and JSON initialization parameters are omitted. Encode the request
+before allocating its content-related message header. Discard the output
+after an encoding error.
 
 ### Sessions and RPC
 

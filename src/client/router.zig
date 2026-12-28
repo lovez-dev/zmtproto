@@ -44,7 +44,6 @@ fn Wrapped(comptime Query: type) type {
                 .api_id = self.api_id,
                 .device_model = "zmtproto",
                 .system_version = @tagName(@import("builtin").os.tag),
-                .app_version = "0.1.0",
             }).encode(writer, Empty{});
             try self.query.encode(writer);
         }

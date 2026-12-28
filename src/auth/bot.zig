@@ -37,7 +37,6 @@ pub const Flow = union(enum) {
                 try writer.writeInt(u32, 0xbf9459b7); // invokeWithoutUpdates
                 try (api.connection.Init{
                     .api_id = credentials.api_id,
-                    .app_version = "0.0.0",
                     .device_model = "zmtproto probe",
                     .system_version = @tagName(@import("builtin").os.tag),
                 }).encode(writer, api.full.AuthImportBotAuthorization{
