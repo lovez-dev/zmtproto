@@ -309,6 +309,26 @@ the callback or copy the IDs. Channel and supergroup deletions identify the chan
 in `channel_id`. Other deletions omit the dialog, so `channel_id` is null and peer
 filters cannot match. Use your own message index if you need that association.
 
+#### Service messages
+
+Use `on_service` for Telegram service messages in live updates and recovery pages.
+Switch on `event.action` using the generated `zmt.api.full.MessageAction` tags.
+Include an `else` branch to ignore actions your application does not handle.
+
+- For `.messageActionChatAddUser`, iterate `users` to see who was added.
+  The sender filter matches the explicit `from_id` only. Telegram can omit it.
+  The [consumer example](examples/consumer/consumer.zig) demonstrates this distinction.
+- For `.messageActionPinMessage`, check the optional `reply_to` header for a
+  message ID. The service message has its own ID.
+- For `.messageActionTopicEdit`, preserve the distinction between an absent field
+  and an explicit `false`. For `.messageActionSetMessagesTTL`, read the new
+  timer from `action`. The event's `ttl_period` applies to the service message itself.
+
+Copy any needed strings, vectors or reply data before returning. Service messages
+do not trigger text commands. Add `.service` to exhaustive middleware switches.
+These events cover actions represented by messages. For other membership and
+permission updates inspect the raw updates or query the current participants.
+
 #### Proxy connections and IPv6
 
 Call `setNetwork` after initialization and before login or restore. The default is
@@ -397,8 +417,9 @@ try recordProgress(current);
 To follow up to 32 known channels or supergroups, add `.channels = &.{.{ .peer = channel_peer, .initial_pts = dialog_pts }}` to the options above. Each channel requires its own valid access hash and a trusted positive initial pts, not the account pts. The first call pins that baseline in `channel-{id}-cursor.bin`. Later calls always resume from disk. Access hashes are supplied each time, never stored in these files. Keep the watch list unchanged for the call.
 
 On startup, reconnect, global recovery or a newer channel hint, `follow` queries
-`updates.getChannelDifference`. Watched text, media, edits and deletions come only
-from channel pages. Reaction snapshots have no channel pts and can also arrive live
+`updates.getChannelDifference`. For watched channels, text, media, service messages,
+edits and deletions come only from channel pages. Reaction snapshots have no
+channel pts and can also arrive live
 or in global pages. `on_channel_difference(context, channel_id, page)` receives
 each borrowed non-empty-form page before typed events. Its checkpoint advances
 after all callbacks succeed, before the page ACK. Each channel has its own page

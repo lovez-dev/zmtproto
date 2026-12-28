@@ -72,6 +72,7 @@ supplies every requested filter. An empty filter accepts all subscribed events.
 | `on_text` | `.text` | Peer, sender, direction, edited, command | New or edited text. The sender may be absent. |
 | `on_media` | `.media` | Peer, sender, direction, edited | Includes the caption. Copy any download source before returning. |
 | `on_delete` | `.delete` | Peer for channels only | Copy the message IDs. Account deletions omit the dialog. |
+| `on_service` | `.service` | Peer, sender, direction, edited | Inspect `action` for group changes, pins and other [service messages](README.md#service-messages). |
 | `on_reaction` | `.reaction` | Peer, sender for actor changes | Replace snapshots and counts when repeated. |
 | `on_read` | `.read` | Peer, direction | Inclusive read boundary. Inbox is incoming and outbox is outgoing. |
 | `on_draft` | `.draft` | Peer | An empty draft clears the previous snapshot. |

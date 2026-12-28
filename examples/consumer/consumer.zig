@@ -257,3 +257,64 @@ test "copy deletion IDs even when the update omits the dialog" {
     @memset(&input, 0);
     try testing.expectEqualSlices(i32, &.{ 41, 42 }, removed.ids[0..removed.count]);
 }
+
+test "route a group service message and distinguish the sender from added members" {
+    const Members = struct {
+        count: usize = 0,
+        last_added: ?i64 = null,
+
+        fn receive(raw: ?*anyopaque, event: sdk.events.Service) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            switch (event.action) {
+                .messageActionChatAddUser => |change| {
+                    var users = change.users.iterator();
+                    while (try users.next()) |id| {
+                        self.last_added = id;
+                        self.count += 1;
+                    }
+                },
+                else => {},
+            }
+        }
+    };
+    var members: Members = .{};
+    const sink: sdk.events.Handlers = .{ .context = &members, .on_service = Members.receive };
+    var dispatcher = try sdk.dispatch.Dispatcher.init(&.{
+        .{
+            .filter = .{
+                .peer = .{ .chat = 7 },
+                .sender = .{ .user = 9 },
+                .direction = .incoming,
+                .edited = false,
+            },
+            .handlers = sink,
+        },
+        .{ .filter = .{ .sender = .{ .user = 11 } }, .handlers = sink },
+        .{ .filter = .{ .command = "start" }, .handlers = sink },
+    });
+    const full = zmt.api.full;
+    const update: full.Updates = .{ .updateShort = .{
+        .date = 1000,
+        .update = .{ .updateNewMessage = .{
+            .pts = 1,
+            .pts_count = 1,
+            .message = .{ .messageService = .{
+                .flags = 1 << 8,
+                .id = 42,
+                .from_id = .{ .peerUser = .{ .user_id = 9 } },
+                .peer_id = .{ .peerChat = .{ .chat_id = 7 } },
+                .date = 1000,
+                .action = .{ .messageActionChatAddUser = .{
+                    .users = try full.Vector(i64).fromSlice(&.{ 10, 11 }, .{}),
+                } },
+            } },
+        } },
+    } };
+    var input: [256]u8 = undefined;
+    var writer: zmt.tl.Writer = .{ .output = &input };
+    try update.encode(&writer);
+    try dispatcher.handlers().dispatch(try zmt.api.updates.Updates.decode(try writer.written(), .{}));
+    @memset(&input, 0);
+    try testing.expectEqual(2, members.count);
+    try testing.expectEqual(11, members.last_added.?);
+}

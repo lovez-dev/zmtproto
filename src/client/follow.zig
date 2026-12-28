@@ -875,7 +875,7 @@ test "pts and qts gaps inside a repeated seq recover the whole batch before deli
 test "gaps preserve live Bot queries and unwatched channel events in wire order" {
     const full = zmt.api.full;
     const Capture = struct {
-        ids: [5]i64 = undefined,
+        ids: [6]i64 = undefined,
         count: usize = 0,
 
         fn record(raw: ?*anyopaque, id: i64) !void {
@@ -899,6 +899,12 @@ test "gaps preserve live Bot queries and unwatched channel events in wire order"
 
         fn reject(_: ?*anyopaque, _: events.Media) !void {
             return error.ConnectionClosed;
+        }
+
+        fn service(raw: ?*anyopaque, event: events.Service) !void {
+            try std.testing.expectEqual(78, event.peer.channel);
+            try std.testing.expect(event.action == .messageActionPinMessage);
+            try record(raw, event.id);
         }
 
         fn deleted(raw: ?*anyopaque, event: events.Delete) !void {
@@ -929,6 +935,7 @@ test "gaps preserve live Bot queries and unwatched channel events in wire order"
             .on_inline_query = Capture.query,
             .on_poll = Capture.vote,
             .on_media = Capture.media,
+            .on_service = Capture.service,
             .on_delete = Capture.deleted,
         };
         const messages = try full.Vector(i32).fromSlice(&.{41}, .{});
@@ -970,6 +977,17 @@ test "gaps preserve live Bot queries and unwatched channel events in wire order"
                 .query = "find",
                 .offset = "",
             } },
+            .{ .updateNewChannelMessage = .{
+                .message = .{ .messageService = .{
+                    .flags = 0,
+                    .id = 42,
+                    .peer_id = .{ .peerChannel = .{ .channel_id = 78 } },
+                    .date = 1001,
+                    .action = .messageActionPinMessage,
+                } },
+                .pts = 22,
+                .pts_count = 1,
+            } },
             .{ .updateDeleteChannelMessages = .{
                 .channel_id = 77,
                 .messages = messages,
@@ -979,7 +997,7 @@ test "gaps preserve live Bot queries and unwatched channel events in wire order"
             .{ .updateDeleteChannelMessages = .{
                 .channel_id = 78,
                 .messages = messages,
-                .pts = 22,
+                .pts = 23,
                 .pts_count = 1,
             } },
             .{ .updateDeleteMessages = .{ .messages = messages, .pts = 11, .pts_count = 1 } },
@@ -1013,8 +1031,12 @@ test "gaps preserve live Bot queries and unwatched channel events in wire order"
         if (seq == initial_state.seq) {
             try std.testing.expectEqual(0, capture.count);
         } else {
-            const expected = [_]i64{ 9, 41, 8, 78, 6 };
+            const expected = [_]i64{ 9, 41, 8, 42, 78, 6 };
             try std.testing.expectEqualSlices(i64, &expected, capture.ids[0..capture.count]);
+            capture.count = 0;
+            tracker.handlers = .{ .context = &capture, .on_service = Capture.service };
+            try Tracker.notification(&tracker, envelope);
+            try std.testing.expectEqualSlices(i64, &.{42}, capture.ids[0..capture.count]);
             // While catch-up is pending, a media-only subscriber must still
             // receive the event and its failure must prevent transport retries.
             tracker.handlers = .{ .on_media = Capture.reject };

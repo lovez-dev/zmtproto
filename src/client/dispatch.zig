@@ -14,6 +14,7 @@ pub const Event = union(enum) {
     text: events.Text,
     media: events.Media,
     delete: events.Delete,
+    service: events.Service,
     reaction: events.Reaction,
     read: events.Read,
     draft: events.Draft,
@@ -24,7 +25,7 @@ pub const Event = union(enum) {
     pub fn peer(self: *const Event) ?Peer {
         return switch (self.*) {
             .channel_difference => |v| .{ .channel = v.id },
-            inline .text, .media, .read, .draft => |v| v.peer,
+            inline .text, .media, .service, .read, .draft => |v| v.peer,
             .delete => |v| if (v.channel_id) |id| .{ .channel = id } else null,
             .reaction => |v| switch (v) {
                 inline else => |reaction| reaction.peer,
@@ -38,7 +39,7 @@ pub const Event = union(enum) {
     /// A poll vote identifies the voter, and carries no dialog identifier.
     pub fn sender(self: *const Event) ?Peer {
         return switch (self.*) {
-            inline .text, .media => |v| v.sender,
+            inline .text, .media, .service => |v| v.sender,
             .reaction => |v| if (v == .actor) v.actor.actor else null,
             inline .callback, .inline_query => |v| .{ .user = v.user_id },
             .poll => |v| if (v == .vote) v.vote.peer else null,
@@ -54,7 +55,7 @@ pub const Direction = enum { incoming, outgoing };
 pub const Filter = struct {
     peer: ?Peer = null,
     sender: ?Peer = null,
-    /// Text or media direction, or read boundary (inbox = incoming, outbox = outgoing).
+    /// Message direction or read boundary (inbox = incoming, outbox = outgoing).
     direction: ?Direction = null,
     edited: ?bool = null,
     /// Bare command name. Only text starting with /command matches, never a media caption.
@@ -88,7 +89,7 @@ pub const Filter = struct {
         }
         if (self.direction) |direction| {
             const outgoing = switch (event.*) {
-                inline .text, .media => |v| v.outgoing,
+                inline .text, .media, .service => |v| v.outgoing,
                 .read => |v| v.direction == .outbox,
                 else => return false,
             };
@@ -96,7 +97,7 @@ pub const Filter = struct {
         }
         if (self.edited) |edited| {
             const is_edit = switch (event.*) {
-                inline .text, .media => |v| v.edited,
+                inline .text, .media, .service => |v| v.edited,
                 else => return false,
             };
             if (is_edit != edited) return false;

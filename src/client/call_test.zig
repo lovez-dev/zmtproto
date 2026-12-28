@@ -1294,9 +1294,11 @@ const RunMode = enum {
     reject_channel,
     channel_media,
     reject_media,
+    reject_service,
     reject_delete,
     global_media,
     reject_global_media,
+    reject_global_service,
     reject_global_delete,
     stress,
     stale_salt,
@@ -1326,14 +1328,18 @@ const RunMode = enum {
 
     fn globalMedia(self: RunMode) bool {
         return switch (self) {
-            .global_media, .reject_global_media, .reject_global_delete => true,
+            .global_media,
+            .reject_global_media,
+            .reject_global_service,
+            .reject_global_delete,
+            => true,
             else => false,
         };
     }
 
     fn channelMedia(self: RunMode) bool {
         return switch (self) {
-            .channel_media, .reject_media, .reject_delete => true,
+            .channel_media, .reject_media, .reject_service, .reject_delete => true,
             else => false,
         };
     }
@@ -1436,8 +1442,12 @@ const RestoredServer = struct {
             .business => community_index + community.count(bot),
             .recovery => 6,
             .restore_queries, .final_channel_difference => 4,
-            .channel_media, .reject_media, .reject_delete => 4,
-            .global_media, .reject_global_media, .reject_global_delete => 3,
+            .channel_media, .reject_media, .reject_service, .reject_delete => 4,
+            .global_media,
+            .reject_global_media,
+            .reject_global_service,
+            .reject_global_delete,
+            => 3,
             .reject_restored_query, .wrong_restored_bot => 3,
             .channel => 5,
             .reject_channel, .reject_middleware, .final_difference => 3,
@@ -1969,7 +1979,7 @@ const RestoredServer = struct {
     fn globalDeletion(w: *zmt.tl.Writer) !void {
         try w.writeInt(u32, zmt.api.constructor_ids.updateDeleteMessages);
         try w.writeVectorHeader(2);
-        for ([_]i32{ 8, 11, 14, 2 }) |v| try w.writeInt(i32, v);
+        for ([_]i32{ 8, 11, 15, 2 }) |v| try w.writeInt(i32, v);
     }
 
     fn documentMessage(file: zmt.api.full.Document, caption: []const u8) zmt.api.full.Message {
@@ -1999,24 +2009,36 @@ const RestoredServer = struct {
             .attributes = try full.Vector(full.DocumentAttribute).fromSlice(&.{}, .{}),
         } };
         const message = documentMessage(file, if (slice) long_text else "edited caption");
+        const ttl: full.Message = .{ .messageService = .{
+            .flags = 0,
+            .id = 12,
+            .peer_id = message.message.peer_id,
+            .date = 1002,
+            .action = .{ .messageActionSetMessagesTTL = .{
+                .flags = 1,
+                .period = 86400,
+                .auto_setting_from = 201,
+            } },
+        } };
+
         const tag = if (slice) tags.@"updates.differenceSlice" else tags.@"updates.difference";
         try w.writeInt(u32, tag);
         try w.writeInt(u32, 0);
-        try w.writeVectorHeader(@intFromBool(slice));
-        if (slice) try message.encode(w);
+        try w.writeVectorHeader(1);
+        if (slice) try message.encode(w) else try ttl.encode(w);
         try w.writeVectorHeader(0); // new_encrypted_messages
         try w.writeVectorHeader(if (slice) 0 else 2);
         if (!slice) {
             try w.writeInt(u32, tags.updateEditMessage);
             try message.encode(w);
-            try w.writeInt(i32, 12);
+            try w.writeInt(i32, 13);
             try w.writeInt(i32, 1);
             try globalDeletion(w);
         }
         try w.writeVectorHeader(0);
         try w.writeVectorHeader(0);
         try w.writeInt(u32, tags.@"updates.state");
-        const state: [5]i32 = if (slice) .{ 11, 0, 1001, 0, 0 } else .{ 14, 0, 1003, 3, 0 };
+        const state: [5]i32 = if (slice) .{ 11, 0, 1001, 0, 0 } else .{ 15, 0, 1003, 3, 0 };
         for (state) |v| try w.writeInt(i32, v);
     }
 
@@ -2024,7 +2046,7 @@ const RestoredServer = struct {
         try w.writeInt(u32, zmt.api.constructor_ids.updateDeleteChannelMessages);
         try w.writeInt(i64, 77);
         try w.writeVectorHeader(2);
-        for ([_]i32{ 15, 17, 25, 2 }) |v| try w.writeInt(i32, v);
+        for ([_]i32{ 15, 17, 26, 2 }) |v| try w.writeInt(i32, v);
     }
 
     fn channelMediaPage(w: *zmt.tl.Writer) !void {
@@ -2032,7 +2054,7 @@ const RestoredServer = struct {
         const tags = zmt.api.constructor_ids;
         try w.writeInt(u32, tags.@"updates.channelDifference");
         try w.writeInt(u32, 1); // final
-        try w.writeInt(i32, 25);
+        try w.writeInt(i32, 26);
         const photo: full.MessageMedia = .{ .messageMediaPhoto = .{
             .flags = 1,
             .photo = .{ .photo = .{
@@ -2056,13 +2078,23 @@ const RestoredServer = struct {
             .message = long_text,
             .media = photo,
         } };
-        try w.writeVectorHeader(1);
+        const pin: full.Message = .{ .messageService = .{
+            .flags = (1 << 8) | (1 << 3),
+            .id = 23,
+            .from_id = .{ .peerUser = .{ .user_id = 201 } },
+            .peer_id = message.message.peer_id,
+            .reply_to = .{ .messageReplyHeader = .{ .flags = 1 << 4, .reply_to_msg_id = 22 } },
+            .date = 1003,
+            .action = .{ .messageActionPinMessage = .{} },
+        } };
+        try w.writeVectorHeader(2);
         try message.encode(w);
+        try pin.encode(w);
         try w.writeVectorHeader(2);
         try w.writeInt(u32, tags.updateEditChannelMessage);
         message.message.message = "edited caption";
         try message.encode(w);
-        try w.writeInt(i32, 23);
+        try w.writeInt(i32, 24);
         try w.writeInt(i32, 1);
         try channelDeletion(w);
         try w.writeVectorHeader(0);
@@ -2684,7 +2716,7 @@ test "channel callback failure leaves the previous cursor and sends no page ACK"
     try runSession(true, .reject_channel);
 }
 
-test "follow restores channel media, edits and deletions without replaying the deletion hint" {
+test "follow restores channel media, service, edit and deletion without replaying the hint" {
     try runSession(false, .channel_media);
     try runSession(true, .channel_media);
 }
@@ -2694,7 +2726,7 @@ test "channel media or deletion handler failure keeps the committed slice and se
     try runSession(false, .reject_delete);
 }
 
-test "global media recovery delivers the document, edit and account deletion once in order" {
+test "global media recovery delivers the document, service, edit and deletion once in order" {
     try runSession(false, .global_media);
     try runSession(true, .global_media);
 }
@@ -2702,6 +2734,11 @@ test "global media recovery delivers the document, edit and account deletion onc
 test "global media and deletion failures keep the prior slice and withhold the final ACK" {
     try runSession(true, .reject_global_media);
     try runSession(false, .reject_global_delete);
+}
+
+test "service callback failure in a mixed media page skips ACK, cursor commit and reconnect" {
+    try runSession(true, .reject_global_service);
+    try runSession(false, .reject_service);
 }
 
 fn exerciseGlobalMedia(
@@ -2715,6 +2752,7 @@ fn exerciseGlobalMedia(
         mode: RunMode,
         storage: [32]u8 = undefined,
         original: ?integration.download.Source = null,
+        ttl_changed: bool = false,
         edited: bool = false,
         deleted: bool = false,
 
@@ -2723,6 +2761,7 @@ fn exerciseGlobalMedia(
             try std.testing.expectEqual(1, self.session.client.rpc.?.session.ackIds().len);
             try std.testing.expect(!self.edited and !self.deleted and !value.outgoing);
             try std.testing.expectEqual(self.original != null, value.edited);
+            try std.testing.expectEqual(self.ttl_changed, value.edited);
             try std.testing.expectEqual(11, value.id);
             try std.testing.expectEqual(201, value.peer.user);
             try std.testing.expectEqual(201, value.sender.?.user);
@@ -2738,6 +2777,22 @@ fn exerciseGlobalMedia(
             try std.testing.expectEqualStrings("edited-ref", file.file_reference);
             self.edited = true;
             if (self.mode == .reject_global_media) return error.ConnectionClosed;
+        }
+
+        fn service(raw: ?*anyopaque, value: integration.events.Service) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try std.testing.expect(self.original != null and !self.ttl_changed and !self.edited);
+            try std.testing.expectEqual(1, self.session.client.rpc.?.session.ackIds().len);
+            try std.testing.expectEqual(12, value.id);
+            try std.testing.expectEqual(201, value.peer.user);
+            try std.testing.expectEqual(1002, value.date);
+            try std.testing.expect(value.sender == null and value.reply_to == null);
+            try std.testing.expect(!value.outgoing and !value.edited);
+            const ttl = value.action.messageActionSetMessagesTTL;
+            try std.testing.expectEqual(86400, ttl.period);
+            try std.testing.expectEqual(201, ttl.auto_setting_from.?);
+            self.ttl_changed = true;
+            if (self.mode == .reject_global_service) return error.ConnectionClosed;
         }
 
         fn deletion(raw: ?*anyopaque, value: integration.events.Delete) !void {
@@ -2772,6 +2827,7 @@ fn exerciseGlobalMedia(
     session.handlers = .{
         .context = &capture,
         .on_media = Capture.media,
+        .on_service = Capture.service,
         .on_delete = Capture.deletion,
         .on_text = Capture.text,
     };
@@ -2783,15 +2839,16 @@ fn exerciseGlobalMedia(
         .stats = &stats,
     }, deadline);
     try std.testing.expectEqual(0, stats.reconnect_attempts);
-    try std.testing.expect(capture.edited);
-    try std.testing.expectEqual(mode != .reject_global_media, capture.deleted);
+    try std.testing.expect(capture.ttl_changed);
+    try std.testing.expectEqual(mode != .reject_global_service, capture.edited);
+    try std.testing.expectEqual(capture.edited and mode != .reject_global_media, capture.deleted);
     const original = capture.original.?.location.inputDocumentFileLocation;
     try std.testing.expect(original.file_reference.ptr == capture.storage[0..].ptr);
     try std.testing.expectEqualStrings("first-ref", original.file_reference);
     const current = (try store.load(binding)).?;
     if (mode == .global_media) {
         try std.testing.expectEqualDeep(current, try result);
-        try std.testing.expect(current.pts == 14 and current.date == 1003 and current.seq == 3);
+        try std.testing.expect(current.pts == 15 and current.date == 1003 and current.seq == 3);
         try std.testing.expectEqual(0, session.client.rpc.?.session.ackIds().len);
     } else {
         try std.testing.expectError(error.ConnectionClosed, result);
@@ -2810,6 +2867,7 @@ fn exerciseChannels(
         session: *TestSession,
         mode: RunMode,
         media_count: usize = 0,
+        pinned: bool = false,
         deleted: bool = false,
         next: i32 = 21,
         pages: u32 = 0,
@@ -2830,6 +2888,7 @@ fn exerciseChannels(
             try std.testing.expectEqual(77, value.peer.channel);
             try std.testing.expectEqual(22, value.id);
             try std.testing.expectEqual(self.media_count == 1, value.edited);
+            try std.testing.expectEqual(self.pinned, value.edited);
             const expected: []const u8 = if (value.edited) "edited caption" else long_text;
             try std.testing.expectEqualStrings(expected, value.caption);
             const media_value = try value.media.value();
@@ -2842,6 +2901,21 @@ fn exerciseChannels(
             try std.testing.expectEqualStrings("x", file.thumb_size);
             self.media_count += 1;
             if (self.mode == .reject_media) return error.ConnectionClosed;
+        }
+
+        fn service(raw: ?*anyopaque, value: integration.events.Service) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try std.testing.expect(self.pages == 2 and self.media_count == 1 and !self.pinned);
+            try std.testing.expectEqual(1, self.session.client.rpc.?.session.ackIds().len);
+            try std.testing.expectEqual(23, value.id);
+            try std.testing.expectEqual(77, value.peer.channel);
+            try std.testing.expectEqual(201, value.sender.?.user);
+            try std.testing.expectEqual(1003, value.date);
+            try std.testing.expect(!value.outgoing and !value.edited);
+            try std.testing.expect(value.action == .messageActionPinMessage);
+            try std.testing.expectEqual(22, value.reply_to.?.message.message_id.?);
+            self.pinned = true;
+            if (self.mode == .reject_service) return error.ConnectionClosed;
         }
 
         fn deletion(raw: ?*anyopaque, value: integration.events.Delete) !void {
@@ -2886,6 +2960,7 @@ fn exerciseChannels(
         .on_channel_difference = Capture.page,
         .on_text = Capture.text,
         .on_media = Capture.media,
+        .on_service = Capture.service,
         .on_delete = Capture.deletion,
     };
     try std.testing.expectError(error.InvalidChannel, session.follow(.{
@@ -2907,14 +2982,15 @@ fn exerciseChannels(
     try std.testing.expectEqual(0, stats.reconnect_attempts);
     if (mode.channelMedia()) {
         try std.testing.expect(capture.pages == 2 and capture.next == 22);
-        const expected_media: usize = if (mode == .reject_media) 1 else 2;
-        try std.testing.expectEqual(expected_media, capture.media_count);
-        try std.testing.expectEqual(mode != .reject_media, capture.deleted);
+        const edited = mode != .reject_media and mode != .reject_service;
+        try std.testing.expectEqual(if (edited) @as(usize, 2) else 1, capture.media_count);
+        try std.testing.expectEqual(mode != .reject_media, capture.pinned);
+        try std.testing.expectEqual(edited, capture.deleted);
         const current = (try global.load(account)).?;
         try std.testing.expect(current.pts == 10 and current.seq == 3);
         if (mode == .channel_media) {
             try std.testing.expectEqualDeep(current, try result);
-            try std.testing.expectEqual(25, (try store.load(binding)).?);
+            try std.testing.expectEqual(26, (try store.load(binding)).?);
         } else {
             try std.testing.expectError(error.ConnectionClosed, result);
             try std.testing.expect(session.client.broken);

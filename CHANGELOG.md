@@ -8,6 +8,8 @@ hash using the [installation instructions](README.md#installation).
 
 ### Added
 
+- [Service messages](README.md#service-messages) expose group actions, pins,
+  topic changes and other generated message actions through `on_service`.
 - [Media and deletion callbacks](README.md#media-and-deletion-events) handle
   live updates and recovery pages. Media edits carry the current caption.
   Channel deletions include the channel ID. Other deletions contain only
@@ -32,8 +34,8 @@ hash using the [installation instructions](README.md#installation).
 
 ### Upgrading
 
-- Add `.media` and `.delete` to exhaustive switches on `dispatch.Event`.
-  Existing handler initializers can omit both callbacks. Text command
+- Add `.media`, `.delete` and `.service` to exhaustive switches on `dispatch.Event`.
+  Existing handler initializers can omit the new callbacks. Text command
   filters ignore media captions.
 - Keep a separate, stable buffer for each queued download. Copy any caption
   and deletion IDs before returning from the handler. Issue follow-up RPCs

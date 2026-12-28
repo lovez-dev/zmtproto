@@ -66,6 +66,44 @@ pub const Delete = struct {
     ids: full.Vector(i32),
 };
 
+/// Service actions borrow the update. Only an explicit from_id identifies the
+/// sender. Users named by the action can be the subjects of a change.
+pub const Service = struct {
+    id: i32,
+    peer: updates.Peer,
+    sender: ?updates.Peer,
+    saved_peer: ?updates.Peer = null,
+    date: i32,
+    outgoing: bool,
+    edited: bool,
+    reply_to: ?updates.ReplyHeader,
+    ttl_period: ?i32 = null,
+    action: full.MessageAction,
+
+    fn fromMessage(value: *const updates.ServiceMessage, edited: bool) !Service {
+        return .{
+            .id = value.id,
+            .peer = value.peer_id,
+            .sender = value.from_id,
+            .saved_peer = value.saved_peer_id,
+            .date = value.date,
+            .outgoing = value.out,
+            .edited = edited,
+            .reply_to = value.reply_to,
+            .ttl_period = value.ttl_period,
+            .action = switch (value.action) {
+                .channel_create => |v| .{ .messageActionChannelCreate = .{ .title = v.title } },
+                .set_messages_ttl => |v| .{ .messageActionSetMessagesTTL = .{
+                    .flags = @intFromBool(v.auto_setting_from != null),
+                    .period = v.period,
+                    .auto_setting_from = v.auto_setting_from,
+                } },
+                .other => |v| try v.value(),
+            },
+        };
+    }
+};
+
 /// A borrowed message reaction update. Only actor changes identify the reacting peer.
 /// Snapshots and aggregate counts can be repeated and replace prior display data.
 pub const Reaction = union(enum) {
@@ -224,6 +262,7 @@ pub const Handlers = struct {
     on_text: ?*const fn (?*anyopaque, Text) anyerror!void = null,
     on_media: ?*const fn (?*anyopaque, Media) anyerror!void = null,
     on_delete: ?*const fn (?*anyopaque, Delete) anyerror!void = null,
+    on_service: ?*const fn (?*anyopaque, Service) anyerror!void = null,
     /// Reaction events have no channel pts. Even for watched channels they can
     /// arrive on the live stream or in the account difference.
     on_reaction: ?*const fn (?*anyopaque, Reaction) anyerror!void = null,
@@ -235,9 +274,12 @@ pub const Handlers = struct {
     on_inline_query: ?*const fn (?*anyopaque, InlineQuery) anyerror!void = null,
     on_poll: ?*const fn (?*anyopaque, Poll) anyerror!void = null,
 
+    fn hasMessageHandlers(self: Handlers) bool {
+        return self.on_text != null or self.on_media != null or self.on_service != null;
+    }
+
     fn hasTypedHandlers(self: Handlers) bool {
-        return self.on_text != null or self.on_media != null or self.on_delete != null or
-            self.on_reaction != null or
+        return self.hasMessageHandlers() or self.on_delete != null or self.on_reaction != null or
             self.on_read != null or self.on_draft != null or self.on_poll != null or
             self.on_callback != null or self.on_inline_query != null;
     }
@@ -339,7 +381,7 @@ pub const Handlers = struct {
         watched: []const i64,
     ) !void {
         if (self.on_callback == null and self.on_inline_query == null and
-            self.on_text == null and self.on_media == null and self.on_delete == null) return;
+            !self.hasMessageHandlers() and self.on_delete == null) return;
         const batch = switch (value) {
             .updates, .combined => |v| v,
             else => return,
@@ -443,36 +485,43 @@ pub const Handlers = struct {
         edited: bool,
         watched: []const i64,
     ) !void {
-        const value = switch (message.*) {
-            .text, .media => |*v| v,
-            else => return,
-        };
-        if (value.peer_id == .channel and
-            std.mem.indexOfScalar(i64, watched, value.peer_id.channel) != null) return;
-        if (message.* == .text) {
-            if (self.on_text) |callback| {
-                try callback(self.context, Text.fromMessage(value, edited));
-            }
-        } else if (self.on_media) |callback| {
-            try callback(self.context, .{
-                .id = value.id,
-                .peer = value.peer_id,
-                .sender = messageSender(value),
-                .date = value.date,
-                .caption = value.message,
-                .entities = value.entities,
-                .grouped_id = value.grouped_id,
-                .outgoing = value.out,
-                .edited = edited,
-                .media = value.media orelse return error.UnsupportedMedia,
-                .protected = Source.isProtected(value.*),
-            });
+        if (watched.len != 0) {
+            const peer = switch (message.*) {
+                .empty => return,
+                inline else => |*v| v.peer_id,
+            };
+            if (peer == .channel and std.mem.indexOfScalar(i64, watched, peer.channel) != null)
+                return;
+        }
+        switch (message.*) {
+            .empty => {},
+            .service => |*v| if (self.on_service) |callback| {
+                try callback(self.context, try Service.fromMessage(v, edited));
+            },
+            .text => |*v| if (self.on_text) |callback| {
+                try callback(self.context, Text.fromMessage(v, edited));
+            },
+            .media => |*v| if (self.on_media) |callback| {
+                try callback(self.context, .{
+                    .id = v.id,
+                    .peer = v.peer_id,
+                    .sender = messageSender(v),
+                    .date = v.date,
+                    .caption = v.message,
+                    .entities = v.entities,
+                    .grouped_id = v.grouped_id,
+                    .outgoing = v.out,
+                    .edited = edited,
+                    .media = v.media orelse return error.UnsupportedMedia,
+                    .protected = Source.isProtected(v.*),
+                });
+            },
         }
     }
 
     fn pageEvents(self: Handlers, page: anytype, watched: []const i64) !void {
         if (!self.hasTypedHandlers()) return;
-        if (self.on_text != null or self.on_media != null) {
+        if (self.hasMessageHandlers()) {
             var messages = page.new_messages.iterator();
             while (try messages.next()) |*message| {
                 try self.emitMessage(message, false, watched);
@@ -564,6 +613,94 @@ test "short messages distinguish the private dialog from the group sender" {
     try handlers.dispatchLive(.{ .short_message = short }, previous);
     try std.testing.expectEqual(5, record.envelopes);
     try std.testing.expectEqual(3, record.count);
+}
+
+test "service events preserve compact and generated actions, pin targets and explicit senders" {
+    const Capture = struct {
+        count: usize = 0,
+        fn receive(raw: ?*anyopaque, event: Service) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try std.testing.expectEqual(77, event.peer.channel);
+            try std.testing.expectEqual(1000, event.date);
+            try std.testing.expectEqual(self.count == 4, event.edited);
+            try std.testing.expectEqual(self.count == 3, event.outgoing);
+            if (event.outgoing) {
+                try std.testing.expectEqual(8, event.sender.?.user);
+            } else try std.testing.expect(event.sender == null);
+            switch (self.count) {
+                0 => try std.testing.expectEqualStrings(
+                    "title",
+                    event.action.messageActionChannelCreate.title,
+                ),
+                1, 2 => {
+                    const ttl = event.action.messageActionSetMessagesTTL;
+                    try std.testing.expectEqual(self.count - 1, ttl.flags);
+                    try std.testing.expectEqual(60, ttl.period);
+                    try std.testing.expectEqual(
+                        @as(?i64, if (self.count == 2) 7 else null),
+                        ttl.auto_setting_from,
+                    );
+                },
+                3 => {
+                    try std.testing.expect(event.action == .messageActionPinMessage);
+                    try std.testing.expectEqual(55, event.reply_to.?.message.message_id.?);
+                },
+                4 => try std.testing.expectEqual(
+                    false,
+                    event.action.messageActionTopicEdit.closed.?,
+                ),
+                else => return error.UnexpectedService,
+            }
+            self.count += 1;
+        }
+    };
+    var capture: Capture = .{};
+    const handlers: Handlers = .{ .context = &capture, .on_service = Capture.receive };
+    const actions = [_]full.MessageAction{
+        .{ .messageActionChannelCreate = .{ .title = "title" } },
+        .{ .messageActionSetMessagesTTL = .{ .flags = 0, .period = 60 } },
+        .{ .messageActionSetMessagesTTL = .{
+            .flags = 1,
+            .period = 60,
+            .auto_setting_from = 7,
+        } },
+        .messageActionPinMessage,
+        .{ .messageActionTopicEdit = .{ .flags = 4, .closed = false } },
+    };
+    for (actions, 0..) |action, i| {
+        const pin = action == .messageActionPinMessage;
+        const message: full.Message = .{ .messageService = .{
+            .flags = if (pin) (1 << 8) | (1 << 3) | (1 << 1) else 0,
+            .id = @intCast(80 + i),
+            .out = pin,
+            .from_id = if (pin) .{ .peerUser = .{ .user_id = 8 } } else null,
+            .peer_id = .{ .peerChannel = .{ .channel_id = 77 } },
+            .date = 1000,
+            .reply_to = if (pin) .{ .messageReplyHeader = .{
+                .flags = 1 << 4,
+                .reply_to_msg_id = 55,
+            } } else null,
+            .action = action,
+        } };
+        const update: full.Update = if (i == 4)
+            .{ .updateEditChannelMessage = .{ .message = message, .pts = 25, .pts_count = 1 } }
+        else
+            .{ .updateNewChannelMessage = .{
+                .message = message,
+                .pts = @intCast(21 + i),
+                .pts_count = 1,
+            } };
+        var bytes: [256]u8 = undefined;
+        var writer: @import("zmtproto").tl.Writer = .{ .output = &bytes };
+        try writer.writeInt(u32, ids.updateShort);
+        try update.encode(&writer);
+        try writer.writeInt(i32, 1001);
+        const envelope = try updates.Updates.decode(try writer.written(), .{});
+        try handlers.dispatchEnvelope(envelope, null, &.{77});
+        try std.testing.expectEqual(i, capture.count);
+        try handlers.dispatch(envelope);
+        try std.testing.expectEqual(i + 1, capture.count);
+    }
 }
 
 test "short deletions respect the supplied pts without filtering raw envelopes" {
