@@ -1,4 +1,4 @@
-//! Count incoming text events without sending messages or retaining borrowed data.
+//! Count update callbacks without sending messages or retaining borrowed data.
 //! The encrypted user store is read-only; only the global update cursor is written.
 
 const std = @import("std");
@@ -13,7 +13,8 @@ const Dir = std.Io.Dir;
 
 const usage =
     \\Usage: user-follow (--live-user | --live-profile) [--duration SECONDS] | --help
-    \\Count incoming text and edit callbacks on Telegram production. Ctrl+C stops early.
+    \\Count incoming text, media and service callbacks plus all deletion batches.
+    \\Connect to Telegram production only with an explicit live mode. Ctrl+C stops early.
     \\Duration: 1-86400 seconds after restore (default 60). No login prompts or sends.
     \\--live-profile: Windows only. Reuse the session-probe --live-enroll profile and
     \\its own update cursor. The profile is locked until this process exits.
@@ -67,23 +68,43 @@ fn execute(init: std.process.Init) !void {
     run(init.io, init.environ_map, options, &counts) catch |err| {
         if (err != error.Canceled or !stop.requested.load(.acquire)) return err;
     };
-    std.debug.print("User follow stopped: incoming texts {d}, edits {d}.\n", .{
-        counts.texts,
-        counts.edits,
-    });
+    std.debug.print(
+        "User follow stopped: incoming texts {d}, text edits {d}, media {d}, " ++
+            "media edits {d}, service messages {d}, service edits {d}, deletion batches {d}.\n",
+        .{
+            counts.texts,    counts.edits,         counts.media,     counts.media_edits,
+            counts.services, counts.service_edits, counts.deletions,
+        },
+    );
 }
 
 const Counts = struct {
     texts: u64 = 0,
     edits: u64 = 0,
+    media: u64 = 0,
+    media_edits: u64 = 0,
+    services: u64 = 0,
+    service_edits: u64 = 0,
+    deletions: u64 = 0,
 
     fn onText(context: ?*anyopaque, event: sdk.events.Text) !void {
         const self: *Counts = @ptrCast(@alignCast(context.?));
-        if (event.edited) {
-            self.edits +|= 1;
-        } else {
-            self.texts +|= 1;
-        }
+        if (event.edited) self.edits +|= 1 else self.texts +|= 1;
+    }
+
+    fn onMedia(context: ?*anyopaque, event: sdk.events.Media) !void {
+        const self: *Counts = @ptrCast(@alignCast(context.?));
+        if (event.edited) self.media_edits +|= 1 else self.media +|= 1;
+    }
+
+    fn onService(context: ?*anyopaque, event: sdk.events.Service) !void {
+        const self: *Counts = @ptrCast(@alignCast(context.?));
+        if (event.edited) self.service_edits +|= 1 else self.services +|= 1;
+    }
+
+    fn onDelete(context: ?*anyopaque, _: sdk.events.Delete) !void {
+        const self: *Counts = @ptrCast(@alignCast(context.?));
+        self.deletions +|= 1;
     }
 };
 
@@ -140,10 +161,19 @@ const State = struct {
     }
 };
 
-fn incomingTexts(counts: *Counts) sdk.dispatch.Route {
+fn countRoutes(counts: *Counts) [2]sdk.dispatch.Route {
     return .{
-        .filter = .{ .direction = .incoming },
-        .handlers = .{ .context = counts, .on_text = Counts.onText },
+        .{
+            .filter = .{ .direction = .incoming },
+            .handlers = .{
+                .context = counts,
+                .on_text = Counts.onText,
+                .on_media = Counts.onMedia,
+                .on_service = Counts.onService,
+            },
+        },
+        // Deletion updates have no direction, even for a channel.
+        .{ .handlers = .{ .context = counts, .on_delete = Counts.onDelete } },
     };
 }
 
@@ -151,7 +181,7 @@ fn run(io: std.Io, env: *const Environment, options: Options, counts: *Counts) !
     const local = if (options.mode == .profile) try profile.Profile.open(io, env, false) else null;
     defer if (local) |p| p.close(io);
 
-    const routes = [_]sdk.dispatch.Route{incomingTexts(counts)};
+    const routes = countRoutes(counts);
     var dispatcher = try sdk.dispatch.Dispatcher.init(&routes);
     const runtime = try sdk.Runtime.create(std.heap.page_allocator, io, .{
         .stop = &stop.requested,
@@ -270,7 +300,7 @@ test "user follow rejects a shared cursor directory before loading authorization
 
 test "user follow counts incoming callbacks without counting outgoing messages" {
     var counts: Counts = .{};
-    const routes = [_]sdk.dispatch.Route{incomingTexts(&counts)};
+    const routes = countRoutes(&counts);
     var dispatcher = try sdk.dispatch.Dispatcher.init(&routes);
     const handlers = dispatcher.handlers();
     var event: sdk.events.Text = .{
@@ -288,4 +318,50 @@ test "user follow counts incoming callbacks without counting outgoing messages" 
     event.outgoing = true;
     try handlers.on_text.?(handlers.context, event);
     try std.testing.expectEqual(Counts{ .texts = 1, .edits = 1 }, counts);
+}
+
+test "user follow counts incoming attachments and service actions plus directionless batches" {
+    var counts: Counts = .{};
+    const routes = countRoutes(&counts);
+    var dispatcher = try sdk.dispatch.Dispatcher.init(&routes);
+    const handlers = dispatcher.handlers();
+    var bytes: [4]u8 = undefined;
+    std.mem.writeInt(u32, &bytes, zmt.api.constructor_ids.messageMediaUnsupported, .little);
+    for ([_]bool{ false, true }) |outgoing| {
+        for ([_]bool{ false, true }) |edited| {
+            try handlers.on_media.?(handlers.context, .{
+                .id = 3,
+                .peer = .{ .chat = 1 },
+                .sender = null,
+                .date = 1,
+                .caption = "",
+                .media = .{ .bytes = &bytes, .limits = .{} },
+                .outgoing = outgoing,
+                .edited = edited,
+            });
+            try handlers.on_service.?(handlers.context, .{
+                .id = 4,
+                .peer = .{ .chat = 1 },
+                .sender = null,
+                .date = 1,
+                .action = .messageActionPinMessage,
+                .reply_to = null,
+                .outgoing = outgoing,
+                .edited = edited,
+            });
+        }
+    }
+    for ([_]?i64{ null, 7 }) |channel_id| {
+        try handlers.on_delete.?(handlers.context, .{
+            .channel_id = channel_id,
+            .ids = try zmt.api.full.Vector(i32).fromSlice(&.{ 3, 4 }, .{}),
+        });
+    }
+    try std.testing.expectEqual(Counts{
+        .media = 1,
+        .media_edits = 1,
+        .services = 1,
+        .service_edits = 1,
+        .deletions = 2,
+    }, counts);
 }

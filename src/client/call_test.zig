@@ -3904,12 +3904,15 @@ test "opt-in loopback soak repeats RPC stress and both account recoveries" {
         try runSession(true, .recovery);
         try runSession(false, .recovery);
         try runSession(true, .channel);
+        const bot = index % 2 == 0;
+        try runSession(bot, .global_media);
+        try runSession(!bot, .channel_media);
     }
-    std.debug.print("Loopback soak completed: {d} rounds, {d} stress RPCs, {d} recoveries\n", .{
-        rounds,
-        rounds * stress_count,
-        rounds * 2,
-    });
+    std.debug.print(
+        "Loopback soak completed: {d} rounds, {d} stress RPCs, {d} account recoveries, " ++
+            "{d} channel recoveries, {d} mixed pages\n",
+        .{ rounds, rounds * stress_count, rounds * 2, rounds, rounds * 2 },
+    );
 }
 
 const MixedRejection = struct {

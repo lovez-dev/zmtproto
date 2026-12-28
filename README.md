@@ -20,6 +20,7 @@ Use Zig 0.17.1. The default core tests need no external dependency or network. E
 Run the [standalone consumer](examples/consumer/consumer.zig) from the repository root.
 It formats a message, creates and destroys an idle runtime, routes a synthetic
 Bot command and retains a photo reference after the receive buffer is reused.
+It also copies deletion IDs and distinguishes a sender from the members they add.
 It needs no Telegram credentials or network access.
 The [core-only consumer](examples/consumer/core.zig) uses the default SDK options to
 encode a history request and decode a cached result without Mox.
@@ -430,9 +431,10 @@ live delivery without automatic recovery.
 
 [examples/user_follow.zig](examples/user_follow.zig) restores an existing SDK user
 authorization and calls `Session.follow` with a five-minute retry reset interval.
-It prints incoming text and edit counts, connection statistics and failure
-stages. Message contents and account IDs stay private. With no arguments it
-stays offline.
+It counts incoming text, media and service messages and their edits. Deletion
+batches have no direction, so the example counts all of them once per callback.
+It also reports connection statistics and failure stages. It never downloads
+attachments or prints message contents or account IDs. With no arguments it stays offline.
 
 ```sh
 zig build build-user-follow -Dwith-mox=true -Doptimize=safe
@@ -1303,7 +1305,12 @@ zig build test-runtime test-bot-runtime test-bot-options test-file-transfer -Dwi
 
 Run the fixed-work offline benchmark with `zig build bench-runtime -Dwith-mox=true -Doptimize=safe`. It times decoded update dispatch and request encoding after warm-up. Reported type sizes are static storage sizes, not peak RSS or a leak check; compare timings on the same machine with the same optimization mode.
 
-For a longer offline soak, run the loopback test directly so a cached test result cannot mask a change in `ZMTPROTO_SOAK_ROUNDS` (1–100). Each round runs 256 acknowledged RPCs, two account reconnects and one channel recovery. In Bash on Windows:
+For a longer offline soak, run the loopback test directly so a cached test result
+cannot mask a change in `ZMTPROTO_SOAK_ROUNDS` (1–100). Each round runs 256
+acknowledged RPCs, two account reconnects and one channel recovery. Two additional
+sessions alternate Bot and user roles across account and channel recovery pages
+containing media, service actions, edits and deletions. Linux CI exercises both
+roles in two rounds. To run the full 100 rounds in Bash:
 
 ```sh
 ZMTPROTO_SOAK_ROUNDS=100 zig test --test-filter 'opt-in loopback soak' \
