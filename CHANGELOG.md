@@ -28,6 +28,9 @@ hash using the [installation instructions](README.md#installation).
 
 ### Fixed
 
+- Account recovery delivers each new `qts` once per successful page and
+  skips values already committed. An invalid counter prevents delivery
+  of the entire page, including the raw callback.
 - Channel pages no longer repeat typed account events such as poll votes
   and Bot reactions. A newer `qts` schedules account recovery. The raw
   channel callback still receives the complete page.

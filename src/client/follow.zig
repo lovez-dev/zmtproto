@@ -211,7 +211,7 @@ const Tracker = struct {
         switch (result) {
             .slice, .complete => |page| {
                 try self.channels.observePage(page);
-                try self.handlers.dispatchGlobal(page, self.channels.watched());
+                try self.handlers.dispatchRecovered(page, self.channels.watched(), old.qts);
             },
             else => {},
         }
@@ -520,6 +520,29 @@ test "a failed catch-up callback never commits or retries a transport-named erro
     try std.testing.expectEqualDeep(initial_state, (try tracker.store.load(tracker.binding)).?);
 }
 
+fn reactionPage(bytes: []u8, counters: []const i32, next: sync.State) ![]const u8 {
+    const tags = zmt.api.constructor_ids;
+    var writer: zmt.tl.Writer = .{ .output = bytes };
+    try writer.writeInt(u32, tags.@"updates.difference");
+    try writer.writeInt(u32, 0);
+    try writer.writeVectorHeader(0);
+    try writer.writeVectorHeader(0);
+    try writer.writeVectorHeader(@intCast(counters.len));
+    for (counters) |qts| {
+        try writer.writeInt(u32, tags.updateBotMessageReactions);
+        try writer.writeInt(u32, tags.peerChannel);
+        try writer.writeInt(i64, 77);
+        try writer.writeInt(i32, 42);
+        try writer.writeInt(i32, 1000);
+        try writer.writeVectorHeader(0);
+        try writer.writeInt(i32, qts);
+    }
+    try writer.writeVectorHeader(0);
+    try writer.writeVectorHeader(0);
+    try next.encode(&writer);
+    return writer.written();
+}
+
 test "reaction-only catch-up preserves the Bot qts checkpoint until the handler succeeds" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -528,25 +551,8 @@ test "reaction-only catch-up preserves the Bot qts checkpoint until the handler 
     try tracker.store.save(tracker.binding, initial_state);
     var next = initial_state;
     next.qts += 1;
-    const tags = zmt.api.constructor_ids;
     var bytes: [160]u8 = undefined;
-    var writer: zmt.tl.Writer = .{ .output = &bytes };
-    try writer.writeInt(u32, tags.@"updates.difference");
-    try writer.writeInt(u32, 0);
-    try writer.writeVectorHeader(0);
-    try writer.writeVectorHeader(0);
-    try writer.writeVectorHeader(1);
-    try writer.writeInt(u32, tags.updateBotMessageReactions);
-    try writer.writeInt(u32, tags.peerChannel);
-    try writer.writeInt(i64, 77);
-    try writer.writeInt(i32, 42);
-    try writer.writeInt(i32, 1000);
-    try writer.writeVectorHeader(0);
-    try writer.writeInt(i32, next.qts);
-    try writer.writeVectorHeader(0);
-    try writer.writeVectorHeader(0);
-    try next.encode(&writer);
-    const body = try writer.written();
+    const body = try reactionPage(&bytes, &.{next.qts}, next);
 
     const Capture = struct {
         calls: u32 = 0,
@@ -573,6 +579,88 @@ test "reaction-only catch-up preserves the Bot qts checkpoint until the handler 
     try std.testing.expect(try resumed.difference(body));
     try std.testing.expectEqual(2, capture.calls);
     try std.testing.expectEqualDeep(next, (try resumed.store.load(resumed.binding)).?);
+
+    try std.testing.expect(try resumed.difference(body));
+    try std.testing.expectEqual(2, capture.calls);
+}
+
+test "account recovery checks all qts before callbacks and preserves distinct wire order" {
+    const Fixture = struct {
+        pages: usize = 0,
+        seen: [2]i32 = undefined,
+        count: usize = 0,
+
+        fn reaction(raw: ?*anyopaque, event: events.Reaction) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.count == self.seen.len) return error.UnexpectedReaction;
+            self.seen[self.count] = event.counts.qts;
+            self.count += 1;
+        }
+
+        fn page(raw: ?*anyopaque, value: sync.Difference.Page) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.pages += 1;
+            try std.testing.expectEqual(5, value.other_updates.count);
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var bytes: [320]u8 = undefined;
+    var capture: Fixture = .{};
+    for ([_]i32{ -1, 5, 2 }) |tail| {
+        var tracker = testTracker(tmp.dir);
+        tracker.binding.bot = true;
+        tracker.handlers = .{
+            .context = &capture,
+            .on_reaction = Fixture.reaction,
+            .on_difference = Fixture.page,
+        };
+        var next = initial_state;
+        next.qts = 4;
+        const body = try reactionPage(&bytes, &.{ 1, 4, 2, 4, tail }, next);
+        if (tail != 2) {
+            try std.testing.expectError(error.InvalidUpdateState, tracker.difference(body));
+            try std.testing.expect(tracker.failed);
+            try std.testing.expectEqual(0, capture.pages);
+            try std.testing.expectEqual(0, capture.count);
+            try std.testing.expect(try tracker.store.load(tracker.binding) == null);
+            continue;
+        }
+        try std.testing.expect(try tracker.difference(body));
+        try std.testing.expectEqual(1, capture.pages);
+        try std.testing.expectEqual(2, capture.count);
+        try std.testing.expectEqualSlices(i32, &.{ 4, 2 }, &capture.seen);
+        try std.testing.expectEqual(4, (try tracker.store.load(tracker.binding)).?.qts);
+    }
+}
+
+test "account recovery filters the last qts in a full page without limiting the counter range" {
+    const limit = zmt.api.messages.response_limits.max_vector_items;
+    const Capture = struct {
+        count: i32 = 0,
+
+        fn receive(raw: ?*anyopaque, event: events.Reaction) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try std.testing.expectEqual(std.math.maxInt(i32) - self.count, event.counts.qts);
+            self.count += 1;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var tracker = testTracker(tmp.dir);
+    var capture: Capture = .{};
+    tracker.binding.bot = true;
+    tracker.handlers = .{ .context = &capture, .on_reaction = Capture.receive };
+    var next = initial_state;
+    next.qts = std.math.maxInt(i32);
+    var counters: [limit]i32 = undefined;
+    for (&counters, 0..) |*value, i| value.* = next.qts - @as(i32, @intCast(i));
+    counters[limit - 1] = next.qts;
+    var bytes: [limit * 36 + 128]u8 = undefined;
+    const body = try reactionPage(&bytes, &counters, next);
+    try std.testing.expect(try tracker.difference(body));
+    try std.testing.expectEqual(@as(i32, limit - 1), capture.count);
+    try std.testing.expectEqualDeep(next, (try tracker.store.load(tracker.binding)).?);
 }
 
 test "global recovery refuses regression, stalled slices and an unmet gap target" {

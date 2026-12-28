@@ -2839,8 +2839,10 @@ const Membership = struct {
         try w.writeInt(u32, 0);
         try w.writeVectorHeader(0); // new_messages
         try w.writeVectorHeader(0); // new_encrypted_messages
-        try w.writeVectorHeader(if (index == 2) 2 else 1);
+        try w.writeVectorHeader(if (slice) 1 else 3);
         if (index == 4) {
+            try channel.encode(w); // Already committed on the preceding account page.
+            try newer().encode(w);
             try newer().encode(w);
         } else if (slice) {
             const chat: full.Update = .{ .updateChatParticipant = .{
@@ -2871,6 +2873,7 @@ const Membership = struct {
             } };
             try channel.encode(w);
             try request.encode(w);
+            try request.encode(w); // A repeated application must not reach the handler twice.
         }
         try w.writeVectorHeader(0);
         try w.writeVectorHeader(0);

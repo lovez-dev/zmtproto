@@ -350,9 +350,16 @@ Use `on_join_request` for two kinds of notification.
 Member changes and individual requests share the account `qts` cursor with
 votes and Bot reactions, including for watched channels. A channel difference
 exposes these items in the raw page only. During `follow`, a newer `qts`
-triggers account recovery before typed delivery. Pending counts and reaction
-snapshots still reach typed handlers directly from channel pages. Copy needed fields
-before returning. For a current list, user accounts can call `getJoinRequests`.
+triggers account recovery before typed delivery. On account pages, `follow`
+skips committed `qts` values and delivers the first occurrence of each new
+value in wire order. Negative counters and values beyond the page's final
+`qts` reject the page before callbacks. The raw `on_difference` callback
+sees the original valid page, including repeated entries. If a handler fails,
+the page can be delivered again, so keep side effects idempotent.
+
+Pending counts and reaction snapshots still reach typed handlers directly
+from channel pages. Copy needed fields before returning. For a current list,
+user accounts can call `getJoinRequests`.
 Call `decideJoinRequest` only after an explicit decision and outside dispatch.
 The [consumer example](examples/consumer/consumer.zig) tracks the queue size
 without retaining applicant details.

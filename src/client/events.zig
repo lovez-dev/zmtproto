@@ -370,6 +370,47 @@ pub const Poll = union(enum) {
     vote: @FieldType(updates.Update, "message_poll_vote"),
 };
 
+const SkippedUpdates = std.bit_set.Static(message_limits.max_vector_items);
+
+// A difference can omit qts values or list them out of order. Sort only the
+// positions, so each new qts keeps its first occurrence in the original page.
+fn repeatedQts(page: sync.Difference.Page, previous: i32) !SkippedUpdates {
+    const Position = struct {
+        qts: i32,
+        index: u32,
+
+        fn before(_: void, a: @This(), b: @This()) bool {
+            if (a.qts == b.qts) return a.index < b.index;
+            return a.qts < b.qts;
+        }
+    };
+    if (previous < 0 or page.state.qts < previous) return error.InvalidUpdateState;
+    var positions: [message_limits.max_vector_items]Position = undefined;
+    if (page.other_updates.count > positions.len) return error.LengthLimit;
+    var skipped: SkippedUpdates = .empty;
+    var count: usize = 0;
+    var items = page.other_updates.iterator();
+    var index: u32 = 0;
+    while (try items.next()) |item| : (index += 1) {
+        const cursor = try item.cursor();
+        if (cursor != .qts) continue;
+        const qts = cursor.qts;
+        if (qts < 0 or qts > page.state.qts) return error.InvalidUpdateState;
+        if (qts <= previous) {
+            skipped.set(index);
+            continue;
+        }
+        positions[count] = .{ .qts = qts, .index = index };
+        count += 1;
+    }
+    if (count < 2) return skipped;
+    std.mem.sortUnstable(Position, positions[0..count], {}, Position.before);
+    for (positions[1..count], 0..) |position, i| {
+        if (positions[i].qts == position.qts) skipped.set(position.index);
+    }
+    return skipped;
+}
+
 pub const Handlers = struct {
     context: ?*anyopaque = null,
     on_updates: ?*const fn (?*anyopaque, updates.Updates) anyerror!void = null,
@@ -524,12 +565,25 @@ pub const Handlers = struct {
 
     pub fn dispatchGlobal(self: Handlers, page: sync.Difference.Page, watched: []const i64) !void {
         if (self.on_difference) |callback| try callback(self.context, page);
-        try self.pageEvents(page, watched);
+        try self.pageEvents(page, watched, null);
+    }
+
+    /// Validate the whole account page before exposing it. Only typed callbacks
+    /// skip qts already committed or delivered earlier in this page.
+    pub fn dispatchRecovered(
+        self: Handlers,
+        page: sync.Difference.Page,
+        watched: []const i64,
+        previous_qts: i32,
+    ) !void {
+        const skipped = try repeatedQts(page, previous_qts);
+        if (self.on_difference) |callback| try callback(self.context, page);
+        try self.pageEvents(page, watched, &skipped);
     }
 
     pub fn dispatchChannel(self: Handlers, id: i64, page: ChannelPage) !void {
         if (self.on_channel_difference) |callback| try callback(self.context, id, page);
-        try self.pageEvents(page, &.{});
+        try self.pageEvents(page, &.{}, null);
     }
 
     fn emitTransient(self: Handlers, item: *const updates.Update) !void {
@@ -652,7 +706,12 @@ pub const Handlers = struct {
         }
     }
 
-    fn pageEvents(self: Handlers, page: anytype, watched: []const i64) !void {
+    fn pageEvents(
+        self: Handlers,
+        page: anytype,
+        watched: []const i64,
+        skipped: ?*const SkippedUpdates,
+    ) !void {
         if (!self.hasTypedHandlers()) return;
         if (self.hasMessageHandlers()) {
             var messages = page.new_messages.iterator();
@@ -661,7 +720,9 @@ pub const Handlers = struct {
             }
         }
         var others = page.other_updates.iterator();
-        while (try others.next()) |*item| {
+        var index: usize = 0;
+        while (try others.next()) |*item| : (index += 1) {
+            if (skipped) |mask| if (mask.isSet(index)) continue;
             // Channel pts cannot commit account qts. Keep these hints in the raw
             // page and deliver their typed callbacks through account recovery.
             if (@TypeOf(page) == ChannelPage and try item.cursor() == .qts) continue;
