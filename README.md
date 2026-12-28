@@ -225,7 +225,8 @@ Use `auth.handshake.Handshake.start(io, dc)` to create the first TL request. Pas
 Use `sdk.dispatch.Dispatcher.init(&routes)` and pass `.handlers = dispatcher.handlers()`
 to `Runtime.create` for ordered delivery. The [consumer example](examples/consumer/consumer.zig)
 routes incoming private `/start` commands and retains a photo for later download.
-Routes can subscribe to any [event handler](src/client/events.zig).
+The [event index](API.md#event-handlers) lists each handler, its middleware tag
+and the filters it supports.
 Set only the filters an event can supply. A missing field fails the match.
 
 - Filters combine peer, sender, direction, edit status and command. A bare command
@@ -277,6 +278,11 @@ For an existing user, replace `connectBot` with `connectUser(dc, start, until)` 
 `sendText` requires one nonzero random ID per logical send. Persist the intent before sending if restart recovery matters. An uncorrelated result, timeout or callback failure can leave delivery uncertain; the session never retries a send. Use `session.client.retry_after_seconds` and `session.client.migration` for server-directed waits and redirects.
 
 #### Media and deletion events
+
+When upgrading, add `.media` and `.delete` cases to exhaustive switches over
+`sdk.dispatch.Event`. Existing handler initializers can omit both callbacks.
+For a working example of retaining a file reference or a batch of deleted IDs,
+see the [standalone consumer](examples/consumer/consumer.zig).
 
 `on_media` receives new and edited messages with nonempty media, including
 attachments without a downloadable file. The event carries the caption, optional

@@ -4,13 +4,52 @@ const zmt = @import("zmtproto");
 const sdk = @import("zmtproto_mox");
 const testing = std.testing;
 
-test "the installed API index lists each public Session method exactly once" {
-    const index = @embedFile("session_index");
+test "the installed API index lists each public Session method and event exactly once" {
+    try checkIndex(@embedFile("session_index"));
+}
+
+test "reject an incorrect event index even when the handler exists" {
+    const heading = "### Event handlers\n";
+    const media = "| `on_media` | `.media` |\n";
+    try testing.expectError(error.DuplicateHandler, checkIndex(heading ++ media ++ media));
+    try testing.expectError(error.MissingEventTag, checkIndex(heading ++ "| `on_media` |"));
+    try testing.expectError(error.WrongEventTag, checkIndex(heading ++ "| `on_media` | `.text` |"));
+    try testing.expectError(error.UnknownHandler, checkIndex(heading ++ "| `on_file` | `.media` |"));
+}
+
+fn checkIndex(index: []const u8) !void {
     const methods = comptime std.meta.declarations(sdk.Session);
+    const tags = @typeInfo(sdk.dispatch.Event).@"union".field_names;
+    inline for (@typeInfo(sdk.events.Handlers).@"struct".field_names) |field| {
+        if (comptime std.mem.startsWith(u8, field, "on_")) {
+            try testing.expect(@hasField(sdk.dispatch.Event, field[3..]));
+        }
+    }
     var seen: [methods.len]bool = @splat(false);
+    var listed: [tags.len]bool = @splat(false);
+    var events = false;
     var lines = std.mem.tokenizeAny(u8, index, "\r\n");
     while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "#")) {
+            events = std.mem.eql(u8, line, "### Event handlers");
+            continue;
+        }
         if (!std.mem.startsWith(u8, line, "| `")) continue;
+        if (events) {
+            var columns = std.mem.tokenizeScalar(u8, line, '|');
+            const handler = std.mem.trim(u8, columns.next().?, " `");
+            const tag = std.mem.trim(u8, columns.next() orelse return error.MissingEventTag, " `");
+            inline for (tags, 0..) |name, i| {
+                if (std.mem.eql(u8, handler, "on_" ++ name)) {
+                    if (listed[i]) return error.DuplicateHandler;
+                    if (!std.mem.eql(u8, tag, "." ++ name)) return error.WrongEventTag;
+                    try testing.expect(@hasField(sdk.events.Handlers, "on_" ++ name));
+                    listed[i] = true;
+                    break;
+                }
+            } else return error.UnknownHandler;
+            continue;
+        }
         const column = std.mem.sliceTo(line[2..], '|');
         var names = std.mem.tokenizeAny(u8, column, "`, ");
         while (names.next()) |name| {
@@ -20,6 +59,12 @@ test "the installed API index lists each public Session method exactly once" {
                 seen[i] = true;
                 break;
             } else return error.UnknownSessionEntry;
+        }
+    }
+    for (listed, tags) |found, name| {
+        if (!found) {
+            std.debug.print("Missing handler entry for on_{s}\n", .{name});
+            return error.MissingHandler;
         }
     }
     inline for (methods, 0..) |method, i| {

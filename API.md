@@ -18,7 +18,6 @@ the SDK accepts either account type. Telegram still checks access and permission
 ## Connection and authorization
 
 [Session lifecycle](README.md#account-session-and-text-events) ·
-[Media and deletion events](README.md#media-and-deletion-events) ·
 [Network options](README.md#proxy-connections-and-ipv6) ·
 [RPC diagnostics](README.md#rpc-diagnostics) ·
 [User login](README.md#existing-user-accounts)
@@ -42,6 +41,8 @@ the SDK accepts either account type. Telegram still checks access and permission
 ## Updates and recovery
 
 [Routing events](README.md#routing-events) ·
+[Event handlers](#event-handlers) ·
+[Media and deletion events](README.md#media-and-deletion-events) ·
 [Manual polling](README.md#account-session-and-text-events) ·
 [Recovery](README.md#following-global-and-channel-updates-across-disconnects)
 
@@ -55,6 +56,33 @@ the SDK accepts either account type. Telegram still checks access and permission
 For managed recovery, use a private single-writer cursor directory per account. Users
 must supply `user_init`. Keep handlers idempotent. A failed callback leaves its page
 uncommitted. Close after a stream error. Recovery does not replay business requests.
+
+### Event handlers
+
+Set fields on [`events.Handlers`](src/client/events.zig) directly or pass
+`dispatcher.handlers()` to the runtime. Middleware receives a pointer to
+[`dispatch.Event`](src/client/dispatch.zig). A route matches only when the event
+supplies every requested filter. An empty filter accepts all subscribed events.
+
+| Handler | Event tag | Available filters | Delivery |
+| --- | --- | --- | --- |
+| `on_updates` | `.updates` | None | Original envelope before typed filtering. It can contain duplicates. |
+| `on_difference` | `.difference` | None | Account recovery page before typed events. |
+| `on_channel_difference` | `.channel_difference` | Peer | Watched channel ID and recovery page before typed events. |
+| `on_text` | `.text` | Peer, sender, direction, edited, command | New or edited text. The sender may be absent. |
+| `on_media` | `.media` | Peer, sender, direction, edited | Includes the caption. Copy any download source before returning. |
+| `on_delete` | `.delete` | Peer for channels only | Copy the message IDs. Account deletions omit the dialog. |
+| `on_reaction` | `.reaction` | Peer, sender for actor changes | Replace snapshots and counts when repeated. |
+| `on_read` | `.read` | Peer, direction | Inclusive read boundary. Inbox is incoming and outbox is outgoing. |
+| `on_draft` | `.draft` | Peer | An empty draft clears the previous snapshot. |
+| `on_callback` | `.callback` | Sender, peer for message buttons | Bot button query. Treat payload bytes as untrusted input. |
+| `on_inline_query` | `.inline_query` | Sender | Bot inline query. Queue the response using its query ID. |
+| `on_poll` | `.poll` | Peer for results, sender for votes | Results may omit the peer. Votes identify the voter. |
+
+Use raw pages for information omitted by typed events. Applying the same change
+from both callbacks can duplicate side effects. During gap recovery, `follow`
+can deliver transient Bot queries and unwatched channel events without their
+original envelope. Register typed handlers for those events.
 
 ## Profiles, peers and contacts
 
