@@ -1,6 +1,7 @@
 //! Exact download metadata for ordinary Telegram photos and documents.
 const std = @import("std");
-const api = @import("zmtproto").api;
+const zmt = @import("zmtproto");
+const api = zmt.api;
 const full = api.full;
 
 /// The file reference and photo size code borrow the input's storage. Keep it
@@ -10,13 +11,35 @@ pub const Source = struct {
     size: u64,
     location: full.InputFileLocation,
 
+    const max_reference_bytes = 4096;
+    /// Maximum storage needed by copy, including a one-byte photo size code.
+    pub const max_copy_bytes = max_reference_bytes + 1;
+
     /// Prefer this over fromMedia for messages so content protection is checked.
     pub fn fromMessage(message: full.Message) !Source {
         if (message != .message) return error.UnsupportedMedia;
         const item = message.message;
-        if (item.noforwards or item.ttl_period != null or item.restriction_reason != null)
-            return error.ProtectedMedia;
+        if (messageProtected(item)) return error.ProtectedMedia;
         return fromMedia(item.media orelse return error.UnsupportedMedia);
+    }
+
+    /// Borrows the received update. Call copy before returning from the callback
+    /// to keep the source for a later download.
+    pub fn fromUpdate(message: api.updates.TextMessage) !Source {
+        if (isProtected(message)) return error.ProtectedMedia;
+        const media = message.media orelse return error.UnsupportedMedia;
+        return fromMedia(try media.value());
+    }
+
+    /// Checks message-level restrictions only. fromUpdate also rejects expiring media.
+    pub fn isProtected(message: api.updates.TextMessage) bool {
+        return messageProtected(message);
+    }
+
+    fn messageProtected(message: anytype) bool {
+        return message.noforwards or
+            message.ttl_period != null or
+            message.restriction_reason != null;
     }
 
     /// For standalone media whose enclosing context permits saving. This cannot
@@ -63,6 +86,30 @@ pub const Source = struct {
         return source;
     }
 
+    /// Retain the reference and size code in caller-owned storage. The written
+    /// prefix must be disjoint from both inputs. Errors leave storage untouched.
+    pub fn copy(self: Source, storage: []u8) !Source {
+        try self.validate();
+        var result = self;
+        switch (result.location) {
+            inline .inputDocumentFileLocation, .inputPhotoFileLocation => |*file| {
+                const split = file.file_reference.len;
+                const len = split + file.thumb_size.len;
+                if (storage.len < len) return error.BufferTooSmall;
+                const output = storage[0..len];
+                const overlaps = zmt.mtproto.incoming.overlaps;
+                if (overlaps(output, file.file_reference) or overlaps(output, file.thumb_size))
+                    return error.AliasedBuffers;
+                @memcpy(output[0..split], file.file_reference);
+                @memcpy(output[split..], file.thumb_size);
+                file.file_reference = output[0..split];
+                file.thumb_size = output[split..];
+            },
+            else => unreachable,
+        }
+        return result;
+    }
+
     /// Recheck caller-supplied metadata before opening a download or checkpoint.
     pub fn validate(self: Source) !void {
         if (self.dc <= 0 or self.size == 0 or self.size > api.upload.cdn.max_file_bytes)
@@ -70,7 +117,7 @@ pub const Source = struct {
         switch (self.location) {
             inline .inputDocumentFileLocation, .inputPhotoFileLocation => |file, tag| {
                 if (file.id == 0 or file.access_hash == 0) return error.InvalidMedia;
-                if (file.file_reference.len == 0 or file.file_reference.len > 4096)
+                if (file.file_reference.len == 0 or file.file_reference.len > max_reference_bytes)
                     return error.InvalidMedia;
                 if (tag == .inputPhotoFileLocation) {
                     if (!photoCode(file.thumb_size) or self.size > std.math.maxInt(i32))
@@ -164,6 +211,100 @@ fn photoMedia(sizes: []const full.PhotoSize) !full.MessageMedia {
     } };
 }
 
+fn decodeUpdate(message: full.Message, storage: []u8) !api.updates.TextMessage {
+    var writer: zmt.tl.Writer = .{ .output = storage };
+    try message.encode(&writer);
+    var reader: zmt.tl.Reader = .{ .input = try writer.written() };
+    const decoded = try api.updates.Message.decodePrefix(&reader, .{});
+    try reader.finish();
+    return decoded.media;
+}
+
+test "update sources check message protection before accessing media" {
+    var input: [512]u8 = undefined;
+    var update = try decodeUpdate(try documentMessage(), &input);
+    try std.testing.expect(!Source.isProtected(update));
+    const borrowed = try Source.fromUpdate(update);
+    const reference = borrowed.location.inputDocumentFileLocation.file_reference;
+    try std.testing.expect(zmt.mtproto.incoming.overlaps(reference, &input));
+    var storage: [3]u8 = undefined;
+    const retained = try borrowed.copy(&storage);
+
+    update.noforwards = true;
+    try std.testing.expect(Source.isProtected(update));
+    try std.testing.expectError(error.ProtectedMedia, Source.fromUpdate(update));
+    update.noforwards = false;
+    update.ttl_period = 60;
+    try std.testing.expect(Source.isProtected(update));
+    try std.testing.expectError(error.ProtectedMedia, Source.fromUpdate(update));
+    update.ttl_period = null;
+    update.restriction_reason = try full.Vector(full.RestrictionReason).fromSlice(&.{}, .{});
+    try std.testing.expect(Source.isProtected(update));
+    try std.testing.expectError(error.ProtectedMedia, Source.fromUpdate(update));
+    update.restriction_reason = null;
+    update.media = null;
+    try std.testing.expectError(error.UnsupportedMedia, Source.fromUpdate(update));
+
+    @memset(&input, 0);
+    try retained.validate();
+    const file = retained.location.inputDocumentFileLocation;
+    try std.testing.expectEqualStrings("ref", file.file_reference);
+
+    var expiring = try documentMessage();
+    const media = &expiring.message.media.?.messageMediaDocument;
+    media.flags |= 1 << 2;
+    media.ttl_seconds = 5;
+    const timed = try decodeUpdate(expiring, &input);
+    try std.testing.expect(!Source.isProtected(timed));
+    try std.testing.expectError(error.ProtectedMedia, Source.fromUpdate(timed));
+}
+
+test "a copied photo update survives reuse of the entire callback buffer" {
+    var message = try documentMessage();
+    message.message.media = try photoMedia(&.{
+        .{ .photoSize = .{ .type = "x", .w = 100, .h = 100, .size = 300 } },
+    });
+    var input: [512]u8 = undefined;
+    const update = try decodeUpdate(message, &input);
+    const source = try Source.fromUpdate(update);
+    var storage: [6]u8 = undefined;
+    const retained = try source.copy(&storage);
+    @memset(&input, 0);
+    try retained.validate();
+    try std.testing.expectEqual(4, retained.dc);
+    try std.testing.expectEqual(300, retained.size);
+    const file = retained.location.inputPhotoFileLocation;
+    try std.testing.expectEqual(-9, file.id);
+    try std.testing.expectEqual(-3, file.access_hash);
+    try std.testing.expectEqualStrings("photo", file.file_reference);
+    try std.testing.expectEqualStrings("x", file.thumb_size);
+}
+
+test "source copy checks capacity and both aliases before writing" {
+    var source = try Source.fromMedia(try photoMedia(&.{
+        .{ .photoSize = .{ .type = "x", .w = 100, .h = 100, .size = 300 } },
+    }));
+    var storage = "xxxyyyzz".*;
+    const before = storage;
+    try std.testing.expectError(error.BufferTooSmall, source.copy(storage[0..5]));
+    try std.testing.expectEqualSlices(u8, &before, &storage);
+
+    const file = &source.location.inputPhotoFileLocation;
+    file.thumb_size = storage[1..2];
+    try std.testing.expectError(error.AliasedBuffers, source.copy(&storage));
+    try std.testing.expectEqualSlices(u8, &before, &storage);
+    file.thumb_size = "s";
+    file.file_reference = storage[4..8];
+    try std.testing.expectError(error.AliasedBuffers, source.copy(&storage));
+    try std.testing.expectEqualSlices(u8, &before, &storage);
+
+    const longest: [4096]u8 = @splat('r');
+    file.file_reference = &longest;
+    var full_storage: [Source.max_copy_bytes]u8 = undefined;
+    const retained = try source.copy(&full_storage);
+    try std.testing.expectEqualDeep(source, retained);
+}
+
 test "a document source borrows the full file reference and preserves signed identifiers" {
     const message = try documentMessage();
     const source = try Source.fromMessage(message);
@@ -188,7 +329,7 @@ test "decoded photos choose the largest exact byte length, not a sum or the last
         .{ .photoSize = .{ .type = "x", .w = 100, .h = 100, .size = 300 } },
     });
     var storage: [512]u8 = undefined;
-    var writer: @import("zmtproto").tl.Writer = .{ .output = &storage };
+    var writer: zmt.tl.Writer = .{ .output = &storage };
     try media.encode(&writer);
     const decoded = try full.MessageMedia.decode(try writer.written(), .{});
     const source = try Source.fromMedia(decoded);

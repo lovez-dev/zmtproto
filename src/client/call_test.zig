@@ -1292,6 +1292,12 @@ const RunMode = enum {
     recovery,
     channel,
     reject_channel,
+    channel_media,
+    reject_media,
+    reject_delete,
+    global_media,
+    reject_global_media,
+    reject_global_delete,
     stress,
     stale_salt,
     repeated_salt,
@@ -1317,6 +1323,20 @@ const RunMode = enum {
     final_frame,
     final_difference,
     final_channel_difference,
+
+    fn globalMedia(self: RunMode) bool {
+        return switch (self) {
+            .global_media, .reject_global_media, .reject_global_delete => true,
+            else => false,
+        };
+    }
+
+    fn channelMedia(self: RunMode) bool {
+        return switch (self) {
+            .channel_media, .reject_media, .reject_delete => true,
+            else => false,
+        };
+    }
 };
 
 fn freshBotLogin(mode: RunMode) bool {
@@ -1416,6 +1436,8 @@ const RestoredServer = struct {
             .business => community_index + community.count(bot),
             .recovery => 6,
             .restore_queries, .final_channel_difference => 4,
+            .channel_media, .reject_media, .reject_delete => 4,
+            .global_media, .reject_global_media, .reject_global_delete => 3,
             .reject_restored_query, .wrong_restored_bot => 3,
             .channel => 5,
             .reject_channel, .reject_middleware, .final_difference => 3,
@@ -1566,7 +1588,7 @@ const RestoredServer = struct {
                     try writer.writeString("USER_MIGRATE_3");
                 }
             } else if (self.mode == .channel or self.mode == .reject_channel or
-                self.mode == .final_channel_difference)
+                self.mode == .final_channel_difference or self.mode.channelMedia())
             {
                 try self.channelAnswer(index, request.body, &writer);
             } else if (self.mode == .transient_gap or self.mode == .reject_transient) {
@@ -1581,11 +1603,15 @@ const RestoredServer = struct {
                     try self.recoveryPage(&writer, 5);
                 }
             } else if (self.mode == .reject_page or self.mode == .reject_middleware or
-                self.mode == .final_difference)
+                self.mode == .final_difference or self.mode.globalMedia())
             {
                 const query = try zmt.api.full.UpdatesGetDifference.decode(request.body, .{});
                 try std.testing.expectEqual(if (index == 1) @as(i32, 10) else 11, query.pts);
-                try self.recoveryPage(&writer, if (index == 1) 3 else 5);
+                try std.testing.expectEqual(if (index == 1) @as(i32, 1000) else 1001, query.date);
+                if (self.mode.globalMedia())
+                    try globalMediaPage(&writer, index == 1)
+                else
+                    try self.recoveryPage(&writer, if (index == 1) 3 else 5);
             } else if (self.mode == .stress or self.mode == .cancel or
                 self.mode == .eof or self.mode == .final_frame)
             {
@@ -1781,6 +1807,8 @@ const RestoredServer = struct {
                 self.mode == .transient_gap or self.mode == .reject_transient or
                 (self.mode == .restore_queries and index == 3) or
                 (self.mode == .reject_middleware and index == 1) or
+                (self.mode.channelMedia() and (index < 3 or self.mode == .channel_media)) or
+                (self.mode.globalMedia() and (index < 2 or self.mode == .global_media)) or
                 (!initial and self.mode != .business and self.mode != .recovery and index == 0))
                 expected_ack = (@as(u64, now.unix_seconds) << 32) | (1 + 4 * reply_index);
             if (initial or (self.mode == .restore_queries and index == 2))
@@ -1794,6 +1822,22 @@ const RestoredServer = struct {
                 // For a rejected query, drain only the baseline ACK and expect EOF.
                 if (self.mode == .transient_gap)
                     push_ack = (@as(u64, seconds) << 32) | (1 + 4 * reply_index);
+                reply_index += 1;
+            }
+            if ((self.mode == .channel_media and index == 3) or
+                (self.mode == .global_media and index == 2))
+            {
+                // Neither scope should deliver the deletion again after the page was committed.
+                writer.position = 0;
+                try writer.writeInt(u32, zmt.api.constructor_ids.updateShort);
+                if (self.mode == .global_media)
+                    try globalDeletion(&writer)
+                else
+                    try channelDeletion(&writer);
+                try writer.writeInt(i32, 1004);
+                const push = try writer.written();
+                try sendReply(&loop, peer, deadline, id, seconds, reply_index, push, salt);
+                push_ack = (@as(u64, seconds) << 32) | (1 + 4 * reply_index);
                 reply_index += 1;
             }
             if (self.mode == .channel and index == 3) {
@@ -1922,6 +1966,109 @@ const RestoredServer = struct {
         return peer;
     }
 
+    fn globalDeletion(w: *zmt.tl.Writer) !void {
+        try w.writeInt(u32, zmt.api.constructor_ids.updateDeleteMessages);
+        try w.writeVectorHeader(2);
+        for ([_]i32{ 8, 11, 14, 2 }) |v| try w.writeInt(i32, v);
+    }
+
+    fn documentMessage(file: zmt.api.full.Document, caption: []const u8) zmt.api.full.Message {
+        return .{ .message = .{
+            .flags = 1 << 9,
+            .flags2 = 0,
+            .id = 11,
+            .peer_id = .{ .peerUser = .{ .user_id = 201 } },
+            .date = 1001,
+            .message = caption,
+            .media = .{ .messageMediaDocument = .{ .flags = 1, .document = file } },
+        } };
+    }
+
+    fn globalMediaPage(w: *zmt.tl.Writer, slice: bool) !void {
+        const full = zmt.api.full;
+        const tags = zmt.api.constructor_ids;
+        const file: full.Document = .{ .document = .{
+            .flags = 0,
+            .id = 501,
+            .access_hash = -42,
+            .file_reference = if (slice) "first-ref" else "edited-ref",
+            .date = 1001,
+            .mime_type = "application/octet-stream",
+            .size = 1024,
+            .dc_id = 2,
+            .attributes = try full.Vector(full.DocumentAttribute).fromSlice(&.{}, .{}),
+        } };
+        const message = documentMessage(file, if (slice) long_text else "edited caption");
+        const tag = if (slice) tags.@"updates.differenceSlice" else tags.@"updates.difference";
+        try w.writeInt(u32, tag);
+        try w.writeInt(u32, 0);
+        try w.writeVectorHeader(@intFromBool(slice));
+        if (slice) try message.encode(w);
+        try w.writeVectorHeader(0); // new_encrypted_messages
+        try w.writeVectorHeader(if (slice) 0 else 2);
+        if (!slice) {
+            try w.writeInt(u32, tags.updateEditMessage);
+            try message.encode(w);
+            try w.writeInt(i32, 12);
+            try w.writeInt(i32, 1);
+            try globalDeletion(w);
+        }
+        try w.writeVectorHeader(0);
+        try w.writeVectorHeader(0);
+        try w.writeInt(u32, tags.@"updates.state");
+        const state: [5]i32 = if (slice) .{ 11, 0, 1001, 0, 0 } else .{ 14, 0, 1003, 3, 0 };
+        for (state) |v| try w.writeInt(i32, v);
+    }
+
+    fn channelDeletion(w: *zmt.tl.Writer) !void {
+        try w.writeInt(u32, zmt.api.constructor_ids.updateDeleteChannelMessages);
+        try w.writeInt(i64, 77);
+        try w.writeVectorHeader(2);
+        for ([_]i32{ 15, 17, 25, 2 }) |v| try w.writeInt(i32, v);
+    }
+
+    fn channelMediaPage(w: *zmt.tl.Writer) !void {
+        const full = zmt.api.full;
+        const tags = zmt.api.constructor_ids;
+        try w.writeInt(u32, tags.@"updates.channelDifference");
+        try w.writeInt(u32, 1); // final
+        try w.writeInt(i32, 25);
+        const photo: full.MessageMedia = .{ .messageMediaPhoto = .{
+            .flags = 1,
+            .photo = .{ .photo = .{
+                .flags = 0,
+                .id = 12345,
+                .access_hash = 42,
+                .file_reference = "photo-ref",
+                .date = 1003,
+                .sizes = try full.Vector(full.PhotoSize).fromSlice(&.{
+                    .{ .photoSize = .{ .type = "x", .w = 100, .h = 100, .size = 300 } },
+                }, .{}),
+                .dc_id = 2,
+            } },
+        } };
+        var message: full.Message = .{ .message = .{
+            .flags = 1 << 9,
+            .flags2 = 0,
+            .id = 22,
+            .peer_id = .{ .peerChannel = .{ .channel_id = 77 } },
+            .date = 1003,
+            .message = long_text,
+            .media = photo,
+        } };
+        try w.writeVectorHeader(1);
+        try message.encode(w);
+        try w.writeVectorHeader(2);
+        try w.writeInt(u32, tags.updateEditChannelMessage);
+        message.message.message = "edited caption";
+        try message.encode(w);
+        try w.writeInt(i32, 23);
+        try w.writeInt(i32, 1);
+        try channelDeletion(w);
+        try w.writeVectorHeader(0);
+        try w.writeVectorHeader(0);
+    }
+
     fn channelMessage(w: *zmt.tl.Writer, id: i32, body: []const u8) !void {
         const tags = zmt.api.constructor_ids;
         try w.writeInt(u32, tags.message);
@@ -1950,6 +2097,7 @@ const RestoredServer = struct {
         try std.testing.expect(peer.channel_id == 77 and peer.access_hash == -71);
         const start: i32 = @intCast(18 + index);
         try std.testing.expectEqual(start, query.pts);
+        if (self.mode.channelMedia() and index == 3) return channelMediaPage(w);
         const end = if (index == 4) @as(i32, 24) else start + 1;
         try w.writeInt(u32, zmt.api.constructor_ids.@"updates.channelDifference");
         try w.writeInt(u32, @intFromBool(index != 2));
@@ -2536,15 +2684,133 @@ test "channel callback failure leaves the previous cursor and sends no page ACK"
     try runSession(true, .reject_channel);
 }
 
-fn exerciseChannels(
+test "follow restores channel media, edits and deletions without replaying the deletion hint" {
+    try runSession(false, .channel_media);
+    try runSession(true, .channel_media);
+}
+
+test "channel media or deletion handler failure keeps the committed slice and sends no page ACK" {
+    try runSession(true, .reject_media);
+    try runSession(false, .reject_delete);
+}
+
+test "global media recovery delivers the document, edit and account deletion once in order" {
+    try runSession(false, .global_media);
+    try runSession(true, .global_media);
+}
+
+test "global media and deletion failures keep the prior slice and withhold the final ACK" {
+    try runSession(true, .reject_global_media);
+    try runSession(false, .reject_global_delete);
+}
+
+fn exerciseGlobalMedia(
     session: *TestSession,
     metadata: zmt.api.connection.Init,
-    reject: bool,
+    mode: RunMode,
     deadline: u64,
 ) !void {
     const Capture = struct {
         session: *TestSession,
-        reject: bool,
+        mode: RunMode,
+        storage: [32]u8 = undefined,
+        original: ?integration.download.Source = null,
+        edited: bool = false,
+        deleted: bool = false,
+
+        fn media(raw: ?*anyopaque, value: integration.events.Media) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try std.testing.expectEqual(1, self.session.client.rpc.?.session.ackIds().len);
+            try std.testing.expect(!self.edited and !self.deleted and !value.outgoing);
+            try std.testing.expectEqual(self.original != null, value.edited);
+            try std.testing.expectEqual(11, value.id);
+            try std.testing.expectEqual(201, value.peer.user);
+            try std.testing.expectEqual(201, value.sender.?.user);
+            const source = try value.source();
+            const file = source.location.inputDocumentFileLocation;
+            try std.testing.expectEqual(501, file.id);
+            if (!value.edited) {
+                try std.testing.expectEqualStrings(long_text, value.caption);
+                self.original = try source.copy(&self.storage);
+                return;
+            }
+            try std.testing.expectEqualStrings("edited caption", value.caption);
+            try std.testing.expectEqualStrings("edited-ref", file.file_reference);
+            self.edited = true;
+            if (self.mode == .reject_global_media) return error.ConnectionClosed;
+        }
+
+        fn deletion(raw: ?*anyopaque, value: integration.events.Delete) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try std.testing.expectEqual(1, self.session.client.rpc.?.session.ackIds().len);
+            try std.testing.expect(self.edited and !self.deleted);
+            try std.testing.expect(value.channel_id == null);
+            var ids = value.ids.iterator();
+            try std.testing.expectEqual(8, (try ids.next()).?);
+            try std.testing.expectEqual(11, (try ids.next()).?);
+            try std.testing.expect(try ids.next() == null);
+            self.deleted = true;
+            if (self.mode == .reject_global_delete) return error.ConnectionClosed;
+        }
+
+        fn text(_: ?*anyopaque, _: integration.events.Text) !void {
+            return error.UnexpectedText;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store: integration.cursor_store.Store = .{ .io = std.testing.io, .dir = tmp.dir };
+    const binding: integration.cursor_store.Binding = .{
+        .api_id = 123,
+        .account_id = 200,
+        .bot = session.identity().? == .bot,
+    };
+    try store.save(binding, .{ .pts = 10, .qts = 0, .date = 1000, .seq = 2, .unread_count = 0 });
+    var capture: Capture = .{ .session = session, .mode = mode };
+    const previous = session.handlers;
+    defer session.handlers = previous;
+    session.handlers = .{
+        .context = &capture,
+        .on_media = Capture.media,
+        .on_delete = Capture.deletion,
+        .on_text = Capture.text,
+    };
+    var stats: integration.FollowStats = .{};
+    const result = session.follow(.{
+        .dir = tmp.dir,
+        .user_init = metadata,
+        .max_frames = 1,
+        .stats = &stats,
+    }, deadline);
+    try std.testing.expectEqual(0, stats.reconnect_attempts);
+    try std.testing.expect(capture.edited);
+    try std.testing.expectEqual(mode != .reject_global_media, capture.deleted);
+    const original = capture.original.?.location.inputDocumentFileLocation;
+    try std.testing.expect(original.file_reference.ptr == capture.storage[0..].ptr);
+    try std.testing.expectEqualStrings("first-ref", original.file_reference);
+    const current = (try store.load(binding)).?;
+    if (mode == .global_media) {
+        try std.testing.expectEqualDeep(current, try result);
+        try std.testing.expect(current.pts == 14 and current.date == 1003 and current.seq == 3);
+        try std.testing.expectEqual(0, session.client.rpc.?.session.ackIds().len);
+    } else {
+        try std.testing.expectError(error.ConnectionClosed, result);
+        try std.testing.expect(session.client.broken and !session.client.notification_active);
+        try std.testing.expect(current.pts == 11 and current.date == 1001 and current.seq == 2);
+    }
+}
+
+fn exerciseChannels(
+    session: *TestSession,
+    metadata: zmt.api.connection.Init,
+    mode: RunMode,
+    deadline: u64,
+) !void {
+    const Capture = struct {
+        session: *TestSession,
+        mode: RunMode,
+        media_count: usize = 0,
+        deleted: bool = false,
         next: i32 = 21,
         pages: u32 = 0,
 
@@ -2554,7 +2820,41 @@ fn exerciseChannels(
             try std.testing.expectError(error.NotificationReentry, self.session.close());
             try std.testing.expectEqual(self.pages != 0, value.final);
             self.pages += 1;
-            if (self.reject) return error.ConnectionClosed;
+            if (self.mode == .reject_channel) return error.ConnectionClosed;
+        }
+
+        fn media(raw: ?*anyopaque, value: integration.events.Media) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try std.testing.expect(self.pages == 2 and self.media_count < 2 and !self.deleted);
+            try std.testing.expectEqual(1, self.session.client.rpc.?.session.ackIds().len);
+            try std.testing.expectEqual(77, value.peer.channel);
+            try std.testing.expectEqual(22, value.id);
+            try std.testing.expectEqual(self.media_count == 1, value.edited);
+            const expected: []const u8 = if (value.edited) "edited caption" else long_text;
+            try std.testing.expectEqualStrings(expected, value.caption);
+            const media_value = try value.media.value();
+            const photo = media_value.messageMediaPhoto.photo.?.photo;
+            try std.testing.expectEqual(12345, photo.id);
+            try std.testing.expectEqualStrings("photo-ref", photo.file_reference);
+            const source = try value.source();
+            try std.testing.expectEqual(300, source.size);
+            const file = source.location.inputPhotoFileLocation;
+            try std.testing.expectEqualStrings("x", file.thumb_size);
+            self.media_count += 1;
+            if (self.mode == .reject_media) return error.ConnectionClosed;
+        }
+
+        fn deletion(raw: ?*anyopaque, value: integration.events.Delete) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try std.testing.expect(self.pages == 2 and self.media_count == 2 and !self.deleted);
+            try std.testing.expectEqual(1, self.session.client.rpc.?.session.ackIds().len);
+            try std.testing.expectEqual(77, value.channel_id.?);
+            var ids = value.ids.iterator();
+            try std.testing.expectEqual(15, (try ids.next()).?);
+            try std.testing.expectEqual(17, (try ids.next()).?);
+            try std.testing.expect(try ids.next() == null);
+            self.deleted = true;
+            if (self.mode == .reject_delete) return error.ConnectionClosed;
         }
 
         fn text(raw: ?*anyopaque, value: integration.events.Text) !void {
@@ -2576,20 +2876,24 @@ fn exerciseChannels(
     const global: integration.cursor_store.Store = .{ .io = std.testing.io, .dir = tmp.dir };
     const store: integration.channel_store.Store = .{ .io = std.testing.io, .dir = tmp.dir };
     try global.save(account, .{ .pts = 10, .qts = 0, .date = 1000, .seq = 2, .unread_count = 0 });
+    const reject = mode == .reject_channel;
     if (!reject) try store.save(binding, 20);
-    var capture: Capture = .{ .session = session, .reject = reject };
+    var capture: Capture = .{ .session = session, .mode = mode };
     const previous = session.handlers;
     defer session.handlers = previous;
     session.handlers = .{
         .context = &capture,
         .on_channel_difference = Capture.page,
         .on_text = Capture.text,
+        .on_media = Capture.media,
+        .on_delete = Capture.deletion,
     };
     try std.testing.expectError(error.InvalidChannel, session.follow(.{
         .dir = tmp.dir,
         .user_init = metadata,
         .channels = &.{.{ .peer = .self, .initial_pts = 20 }},
     }, deadline));
+    var stats: integration.FollowStats = .{};
     const result = session.follow(.{
         .dir = tmp.dir,
         .user_init = metadata,
@@ -2597,9 +2901,26 @@ fn exerciseChannels(
             .peer = .{ .channel = .{ .id = 77, .access_hash = -71 } },
             .initial_pts = if (reject) 20 else 19,
         }},
-        .max_frames = 2,
+        .max_frames = if (mode.channelMedia()) 1 else 2,
+        .stats = &stats,
     }, deadline);
-    if (reject) {
+    try std.testing.expectEqual(0, stats.reconnect_attempts);
+    if (mode.channelMedia()) {
+        try std.testing.expect(capture.pages == 2 and capture.next == 22);
+        const expected_media: usize = if (mode == .reject_media) 1 else 2;
+        try std.testing.expectEqual(expected_media, capture.media_count);
+        try std.testing.expectEqual(mode != .reject_media, capture.deleted);
+        const current = (try global.load(account)).?;
+        try std.testing.expect(current.pts == 10 and current.seq == 3);
+        if (mode == .channel_media) {
+            try std.testing.expectEqualDeep(current, try result);
+            try std.testing.expectEqual(25, (try store.load(binding)).?);
+        } else {
+            try std.testing.expectError(error.ConnectionClosed, result);
+            try std.testing.expect(session.client.broken);
+            try std.testing.expectEqual(21, (try store.load(binding)).?);
+        }
+    } else if (reject) {
         try std.testing.expectError(error.ConnectionClosed, result);
         try std.testing.expect(session.client.broken);
         try std.testing.expect(capture.pages == 1 and capture.next == 21);
@@ -2769,6 +3090,49 @@ fn checkSessionReads(session: *TestSession, bot: bool, deadline: u64) !void {
     try std.testing.expectError(error.UpdatesNotStarted, session.poll(deadline));
 }
 
+fn captureDocument(storage: []u8, size: i64) !integration.download.Source {
+    const Capture = struct {
+        storage: []u8,
+        source: ?integration.download.Source = null,
+
+        fn receive(raw: ?*anyopaque, value: integration.events.Media) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.source = try (try value.source()).copy(self.storage);
+        }
+    };
+    const full = zmt.api.full;
+    const file: full.Document = .{ .document = .{
+        .flags = 0,
+        .id = 71,
+        .access_hash = -2,
+        .file_reference = "ref",
+        .date = 1001,
+        .mime_type = "application/octet-stream",
+        .size = size,
+        .dc_id = 2,
+        .attributes = try full.Vector(full.DocumentAttribute).fromSlice(&.{}, .{}),
+    } };
+    const envelope: full.Updates = .{ .updateShort = .{
+        .date = 1001,
+        .update = .{ .updateNewMessage = .{
+            .message = RestoredServer.documentMessage(file, "document"),
+            .pts = 11,
+            .pts_count = 1,
+        } },
+    } };
+    var bytes: [512]u8 = undefined;
+    var writer: zmt.tl.Writer = .{ .output = &bytes };
+    try envelope.encode(&writer);
+    var capture: Capture = .{ .storage = storage };
+    const handlers: integration.events.Handlers = .{
+        .context = &capture,
+        .on_media = Capture.receive,
+    };
+    try handlers.dispatch(try zmt.api.updates.Updates.decode(try writer.written(), .{}));
+    @memset(&bytes, 0);
+    return capture.source orelse error.MissingDocument;
+}
+
 fn checkSessionDownload(
     session: *TestSession,
     stop: *std.atomic.Value(bool),
@@ -2781,17 +3145,9 @@ fn checkSessionDownload(
     const expected = "loopback document";
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(expected, &digest, .{});
+    var storage: [integration.download.Source.max_copy_bytes]u8 = undefined;
     const options: integration.download.Options = .{
-        .source = .{
-            .dc = 2,
-            .size = expected.len,
-            .location = .{ .inputDocumentFileLocation = .{
-                .id = 71,
-                .access_hash = -2,
-                .file_reference = "ref",
-                .thumb_size = "",
-            } },
-        },
+        .source = try captureDocument(&storage, expected.len),
         .state_dir = state.dir,
         .dir = target.dir,
         .name = "saved.bin",
@@ -2933,8 +3289,10 @@ fn runVia(bot: bool, mode: RunMode, fault: RecoveryFault, tunnel: ?integration.p
             mode == .final_channel_difference)
         {
             try exerciseFinalFrame(&session, metadata, mode);
-        } else if (mode == .channel or mode == .reject_channel) {
-            try exerciseChannels(&session, metadata, mode == .reject_channel, deadline);
+        } else if (mode == .channel or mode == .reject_channel or mode.channelMedia()) {
+            try exerciseChannels(&session, metadata, mode, deadline);
+        } else if (mode.globalMedia()) {
+            try exerciseGlobalMedia(&session, metadata, mode, deadline);
         } else {
             try exerciseFault(&session, mode, deadline);
         }

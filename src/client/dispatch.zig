@@ -12,6 +12,8 @@ pub const Event = union(enum) {
     difference: api.update_sync.Difference.Page,
     channel_difference: struct { id: i64, page: ChannelPage },
     text: events.Text,
+    media: events.Media,
+    delete: events.Delete,
     reaction: events.Reaction,
     read: events.Read,
     draft: events.Draft,
@@ -22,7 +24,8 @@ pub const Event = union(enum) {
     pub fn peer(self: *const Event) ?Peer {
         return switch (self.*) {
             .channel_difference => |v| .{ .channel = v.id },
-            inline .text, .read, .draft => |v| v.peer,
+            inline .text, .media, .read, .draft => |v| v.peer,
+            .delete => |v| if (v.channel_id) |id| .{ .channel = id } else null,
             .reaction => |v| switch (v) {
                 inline else => |reaction| reaction.peer,
             },
@@ -35,7 +38,7 @@ pub const Event = union(enum) {
     /// A poll vote identifies the voter, and carries no dialog identifier.
     pub fn sender(self: *const Event) ?Peer {
         return switch (self.*) {
-            .text => |v| v.sender,
+            inline .text, .media => |v| v.sender,
             .reaction => |v| if (v == .actor) v.actor.actor else null,
             inline .callback, .inline_query => |v| .{ .user = v.user_id },
             .poll => |v| if (v == .vote) v.vote.peer else null,
@@ -51,10 +54,10 @@ pub const Direction = enum { incoming, outgoing };
 pub const Filter = struct {
     peer: ?Peer = null,
     sender: ?Peer = null,
-    /// Text direction or read boundary (inbox = incoming, outbox = outgoing).
+    /// Text or media direction, or read boundary (inbox = incoming, outbox = outgoing).
     direction: ?Direction = null,
     edited: ?bool = null,
-    /// Bare command name. The first token must be /command at byte zero.
+    /// Bare command name. Only text starting with /command matches, never a media caption.
     command: ?[]const u8 = null,
     /// Also allow /command@username for this bare bot username, ignoring ASCII case.
     bot_username: ?[]const u8 = null,
@@ -85,14 +88,18 @@ pub const Filter = struct {
         }
         if (self.direction) |direction| {
             const outgoing = switch (event.*) {
-                .text => |v| v.outgoing,
+                inline .text, .media => |v| v.outgoing,
                 .read => |v| v.direction == .outbox,
                 else => return false,
             };
             if (outgoing != (direction == .outgoing)) return false;
         }
         if (self.edited) |edited| {
-            if (event.* != .text or event.text.edited != edited) return false;
+            const is_edit = switch (event.*) {
+                inline .text, .media => |v| v.edited,
+                else => return false,
+            };
+            if (is_edit != edited) return false;
         }
         if (self.command) |name| {
             if (event.* != .text) return false;
@@ -324,6 +331,115 @@ test "dispatch filters tag and id, sender, direction and edit status before midd
     other.edited = true;
     try deliver(handlers.context, other);
     try log.expect("ffffff");
+}
+
+test "dispatch filters media like text but never treats captions as commands" {
+    const Sink = struct {
+        fn media(raw: ?*anyopaque, value: events.Media) !void {
+            try testing.expect(value.caption.ptr == sample.text.ptr);
+            try testing.expect(try value.media.value() == .messageMediaUnsupported);
+            _ = Log.mark(raw, 'm');
+        }
+    };
+    var log: Log = .{};
+    const sink: events.Handlers = .{ .context = &log, .on_media = Sink.media };
+    var router = try Dispatcher.init(&.{
+        .{
+            .filter = .{
+                .peer = sample.peer,
+                .sender = sample.sender,
+                .direction = .outgoing,
+                .edited = true,
+            },
+            .handlers = sink,
+        },
+        .{ .filter = .{ .command = "start", .bot_username = "MyBot" }, .handlers = sink },
+    });
+    const handlers = router.handlers();
+    try testing.expect(handlers.on_text == null and handlers.on_delete == null);
+    const deliver = handlers.on_media.?;
+    var bytes: [4]u8 = undefined;
+    std.mem.writeInt(u32, &bytes, api.constructor_ids.messageMediaUnsupported, .little);
+    const value: events.Media = .{
+        .id = sample.id,
+        .peer = sample.peer,
+        .sender = sample.sender,
+        .date = sample.date,
+        .outgoing = true,
+        .edited = true,
+        .caption = sample.text,
+        .media = .{ .bytes = &bytes, .limits = .{} },
+    };
+    try deliver(handlers.context, value);
+    try log.expect("m");
+
+    var other = value;
+    other.peer = .{ .channel = 7 };
+    try deliver(handlers.context, other);
+    other = value;
+    other.sender = null;
+    try deliver(handlers.context, other);
+    other.sender = .{ .user = 8 };
+    try deliver(handlers.context, other);
+    other = value;
+    other.outgoing = false;
+    try deliver(handlers.context, other);
+    other = value;
+    other.edited = false;
+    try deliver(handlers.context, other);
+    try log.expect("");
+}
+
+test "dispatch only matches channel deletions to the corresponding channel peer" {
+    const Sink = struct {
+        fn check(_: ?*anyopaque, event: *const Event) !Decision {
+            try testing.expect(event.sender() == null);
+            if (event.delete.channel_id) |id| {
+                try testing.expectEqual(id, event.peer().?.channel);
+            } else {
+                try testing.expect(event.peer() == null);
+            }
+            return .next;
+        }
+
+        fn deleted(raw: ?*anyopaque, value: events.Delete) !void {
+            var ids = value.ids.iterator();
+            try testing.expectEqual(17, (try ids.next()).?);
+            try testing.expectEqual(18, (try ids.next()).?);
+            try testing.expect(try ids.next() == null);
+            _ = Log.mark(raw, if (value.channel_id != null) 'c' else 'a');
+        }
+    };
+    var log: Log = .{};
+    const sink: events.Handlers = .{ .context = &log, .on_delete = Sink.deleted };
+    var router = try Dispatcher.init(&.{
+        .{ .filter = .{ .peer = .{ .channel = 17 } }, .handlers = sink },
+        .{ .filter = .{ .peer = .{ .chat = 17 } }, .handlers = sink },
+        .{ .filter = .{ .sender = .{ .channel = 17 } }, .handlers = sink },
+        .{ .filter = .{ .direction = .incoming }, .handlers = sink },
+        .{ .filter = .{ .edited = false }, .handlers = sink },
+        .{ .middleware = &.{.{ .run = Sink.check }}, .handlers = sink },
+    });
+    const handlers = router.handlers();
+    try testing.expect(handlers.on_media == null and handlers.on_delete != null);
+    const messages = try api.full.Vector(i32).fromSlice(&.{ 17, 18 }, .{});
+    try handlers.dispatch(.{ .short = .{
+        .date = sample.date,
+        .update = .{ .delete_messages = .{ .messages = messages, .pts = 5, .pts_count = 2 } },
+    } });
+    try log.expect("a");
+    for ([_]i64{ 17, 19 }) |channel_id| {
+        try handlers.dispatch(.{ .short = .{
+            .date = sample.date,
+            .update = .{ .delete_channel_messages = .{
+                .channel_id = channel_id,
+                .messages = messages,
+                .pts = 5,
+                .pts_count = 2,
+            } },
+        } });
+        try log.expect(if (channel_id == 17) "cc" else "c");
+    }
 }
 
 test "dispatch middleware skip, stop and errors preserve route order and release the guard" {

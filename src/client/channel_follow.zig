@@ -1,5 +1,5 @@
 //! Explicit channel subscriptions for follow(). Pushes are hints: only an
-//! authoritative per-channel difference can publish a watched text and commit pts.
+//! authoritative per-channel difference can publish watched messages and commit pts.
 const std = @import("std");
 const api = @import("zmtproto").api;
 const sync = api.channel_sync;
@@ -187,7 +187,7 @@ fn checkPage(page: sync.Difference.Page, id: i64, previous_pts: i32) !void {
         } else if (unchanged) return error.StalledChannelDifference;
         switch (item) {
             .channel_too_long => return error.ChannelDifferenceTooLong,
-            .new_message, .edit_message => return error.UnexpectedChannel,
+            .new_message, .edit_message, .delete_messages => return error.UnexpectedChannel,
             .channel => |v| if (v.channel_id != id) return error.UnexpectedChannel,
             .message_poll => |v| if (v.peer) |peer| {
                 if (peer != .channel or peer.channel != id) return error.UnexpectedChannel;
@@ -243,6 +243,37 @@ fn empty(bytes: []u8, pts: i32, final: bool) ![]const u8 {
     try w.writeInt(u32, @intFromBool(final));
     try w.writeInt(i32, pts);
     return w.written();
+}
+
+test "channel recovery rejects account and foreign channel deletions before dispatch" {
+    const messages = try api.full.Vector(i32).fromSlice(&.{42}, .{});
+    const cases = [_]api.full.Update{
+        .{ .updateDeleteMessages = .{ .messages = messages, .pts = 21, .pts_count = 1 } },
+        .{ .updateDeleteChannelMessages = .{
+            .channel_id = 78,
+            .messages = messages,
+            .pts = 21,
+            .pts_count = 1,
+        } },
+    };
+    for (cases) |item| {
+        var bytes: [96]u8 = undefined;
+        var w: @import("zmtproto").tl.Writer = .{ .output = &bytes };
+        try w.writeInt(u32, api.constructor_ids.@"updates.channelDifference");
+        try w.writeInt(u32, 1);
+        try w.writeInt(i32, 21);
+        try w.writeVectorHeader(0);
+        try w.writeVectorHeader(1);
+        try item.encode(&w);
+        try w.writeVectorHeader(0);
+        try w.writeVectorHeader(0);
+        const page = (try sync.Difference.decode(try w.written(), .{})).complete;
+        const expected = if (item == .updateDeleteMessages)
+            error.UnexpectedChannel
+        else
+            error.InvalidChannelPts;
+        try std.testing.expectError(expected, checkPage(page, 77, 20));
+    }
 }
 
 test "channel draft callbacks require a matching channel, progress and a successful handler" {

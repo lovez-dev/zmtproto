@@ -155,7 +155,7 @@ const Tracker = struct {
                 if (decision == .apply) try self.handlers.dispatchEnvelope(value, previous, watched);
                 return;
             }
-            try self.handlers.dispatchQueries(value, previous);
+            try self.handlers.dispatchDuringGap(value, previous, watched);
             self.target.pts = @max(self.target.pts, target.pts);
             self.target.qts = @max(self.target.qts, target.qts);
             self.target.seq = @max(self.target.seq, target.seq);
@@ -872,10 +872,10 @@ test "pts and qts gaps inside a repeated seq recover the whole batch before deli
     }
 }
 
-test "gaps deliver only live Bot queries in wire order and respect committed seq" {
+test "gaps preserve live Bot queries and unwatched channel events in wire order" {
     const full = zmt.api.full;
     const Capture = struct {
-        ids: [3]i64 = undefined,
+        ids: [5]i64 = undefined,
         count: usize = 0,
 
         fn record(raw: ?*anyopaque, id: i64) !void {
@@ -893,6 +893,18 @@ test "gaps deliver only live Bot queries in wire order and respect committed seq
             try record(raw, event.query_id);
         }
 
+        fn media(raw: ?*anyopaque, event: events.Media) !void {
+            try record(raw, event.id);
+        }
+
+        fn reject(_: ?*anyopaque, _: events.Media) !void {
+            return error.ConnectionClosed;
+        }
+
+        fn deleted(raw: ?*anyopaque, event: events.Delete) !void {
+            try record(raw, event.channel_id orelse return error.UnexpectedAccountDeletion);
+        }
+
         fn unexpected(_: ?*anyopaque, _: Updates) !void {
             return error.UnexpectedRawEnvelope;
         }
@@ -906,13 +918,20 @@ test "gaps deliver only live Bot queries in wire order and respect committed seq
     for ([_]i32{ 0, 2, 3, 5 }) |seq| {
         var tracker = testTracker(tmp.dir);
         var capture: Capture = .{};
+        try tracker.channels.load(&.{.{
+            .peer = .{ .channel = .{ .id = 77, .access_hash = 55 } },
+            .initial_pts = 20,
+        }}, .{ .io = std.testing.io, .dir = tmp.dir }, tracker.binding);
         tracker.handlers = .{
             .context = &capture,
             .on_updates = Capture.unexpected,
             .on_callback = Capture.button,
             .on_inline_query = Capture.query,
             .on_poll = Capture.vote,
+            .on_media = Capture.media,
+            .on_delete = Capture.deleted,
         };
+        const messages = try full.Vector(i32).fromSlice(&.{41}, .{});
         // Force a qts gap except in the seq-only gap case.
         const items = [_]full.Update{
             .{ .updateBotCallbackQuery = .{
@@ -923,6 +942,19 @@ test "gaps deliver only live Bot queries in wire order and respect committed seq
                 .msg_id = 10,
                 .chat_instance = 11,
                 .data = "a",
+            } },
+            .{ .updateNewChannelMessage = .{
+                .message = .{ .message = .{
+                    .flags = 1 << 9,
+                    .flags2 = 0,
+                    .id = 41,
+                    .peer_id = .{ .peerChannel = .{ .channel_id = 78 } },
+                    .date = 1001,
+                    .message = "caption",
+                    .media = .messageMediaUnsupported,
+                } },
+                .pts = 21,
+                .pts_count = 1,
             } },
             .{ .updateMessagePollVote = .{
                 .poll_id = 5,
@@ -938,6 +970,19 @@ test "gaps deliver only live Bot queries in wire order and respect committed seq
                 .query = "find",
                 .offset = "",
             } },
+            .{ .updateDeleteChannelMessages = .{
+                .channel_id = 77,
+                .messages = messages,
+                .pts = 21,
+                .pts_count = 1,
+            } },
+            .{ .updateDeleteChannelMessages = .{
+                .channel_id = 78,
+                .messages = messages,
+                .pts = 22,
+                .pts_count = 1,
+            } },
+            .{ .updateDeleteMessages = .{ .messages = messages, .pts = 11, .pts_count = 1 } },
             .{ .updateInlineBotCallbackQuery = .{
                 .flags = 1,
                 .query_id = 6,
@@ -963,11 +1008,21 @@ test "gaps deliver only live Bot queries in wire order and respect committed seq
         try writer.writeInt(i32, 1001);
         if (combined) try writer.writeInt(i32, seq - 1);
         try writer.writeInt(i32, seq);
-        try Tracker.notification(&tracker, try Updates.decode(try writer.written(), .{}));
+        const envelope = try Updates.decode(try writer.written(), .{});
+        try Tracker.notification(&tracker, envelope);
         if (seq == initial_state.seq) {
             try std.testing.expectEqual(0, capture.count);
         } else {
-            try std.testing.expectEqualSlices(i64, &.{ 9, 8, 6 }, capture.ids[0..capture.count]);
+            const expected = [_]i64{ 9, 41, 8, 78, 6 };
+            try std.testing.expectEqualSlices(i64, &expected, capture.ids[0..capture.count]);
+            // While catch-up is pending, a media-only subscriber must still
+            // receive the event and its failure must prevent transport retries.
+            tracker.handlers = .{ .on_media = Capture.reject };
+            try std.testing.expectError(
+                error.ConnectionClosed,
+                Tracker.notification(&tracker, envelope),
+            );
+            try std.testing.expect(tracker.failed);
         }
         try std.testing.expect(tracker.recovering and tracker.dirty);
         try std.testing.expectEqualDeep(initial_state, tracker.state.?);

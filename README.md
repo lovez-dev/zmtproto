@@ -15,8 +15,9 @@ The client handshake negotiates a permanent authorization key, and the message c
 Use Zig 0.17.1. The default core tests need no external dependency or network. Enabling `-Dwith-mox=true` uses the vendored `mox_io` package under `vendor/mox`, including its Zig 0.17.1 compatibility changes and original MIT license.
 
 Run the [standalone consumer](examples/consumer/consumer.zig) from the repository root.
-It formats a message, creates and destroys an idle runtime and routes a synthetic
-Bot command. It needs no Telegram credentials or network access.
+It formats a message, creates and destroys an idle runtime, routes a synthetic
+Bot command and retains a photo reference after the receive buffer is reused.
+It needs no Telegram credentials or network access.
 The [core-only consumer](examples/consumer/core.zig) uses the default SDK options to
 encode a history request and decode a cached result without Mox.
 
@@ -223,8 +224,9 @@ Use `auth.handshake.Handshake.start(io, dc)` to create the first TL request. Pas
 
 Use `sdk.dispatch.Dispatcher.init(&routes)` and pass `.handlers = dispatcher.handlers()`
 to `Runtime.create` for ordered delivery. The [consumer example](examples/consumer/consumer.zig)
-routes incoming private `/start` commands. Routes can subscribe to any of the ten
-callbacks. Set only the filters an event can supply. A missing field fails the match.
+routes incoming private `/start` commands and retains a photo for later download.
+Routes can subscribe to any [event handler](src/client/events.zig).
+Set only the filters an event can supply. A missing field fails the match.
 
 - Filters combine peer, sender, direction, edit status and command. A bare command
   such as `start` matches the first token `/start`. Set `bot_username` to accept
@@ -273,6 +275,31 @@ For an existing user, replace `connectBot` with `connectUser(dc, start, until)` 
 `startUpdates` obtains a baseline. Drive `poll` and `heartbeat()` from the owner. Each `poll` processes one frame and returns the number of update envelopes, zero for a service frame, or null on idle timeout. An RPC can also deliver events. For each envelope, `on_updates` runs first, then typed callbacks run in wire order. `on_text` covers new and edited text and exposes optional formatting entities. Check `outgoing` before responding. Copy borrowed data before returning and queue follow-up work outside the callback. A callback failure stops the batch before ACK and requires closing the connection. When polling manually, handle deduplication, cursor persistence and gap recovery, including notifications received before identity verification.
 
 `sendText` requires one nonzero random ID per logical send. Persist the intent before sending if restart recovery matters. An uncorrelated result, timeout or callback failure can leave delivery uncertain; the session never retries a send. Use `session.client.retry_after_seconds` and `session.client.migration` for server-directed waits and redirects.
+
+#### Media and deletion events
+
+`on_media` receives new and edited messages with nonempty media, including
+attachments without a downloadable file. The event carries the caption, optional
+entities, album `grouped_id`, direction and edit status. A caption beginning with
+`/start` goes only to media handlers. Command filters apply to text events.
+
+For ordinary photos and documents, call `const source = try event.source();`
+inside the callback. To download later, keep `try source.copy(&slot.storage)`
+in the same stable slot as its `[sdk.download.Source.max_copy_bytes]u8` storage.
+Reserve a separate slot per pending download. Copy the caption separately if needed.
+After the callback returns, pass the copy to `session.downloadMedia` on the owner
+thread. See the [working example](examples/consumer/consumer.zig).
+
+`event.protected` reports message-level restrictions. Both `event.source()` and
+`sdk.download.Source.fromUpdate(message)` also reject self-destructing photos and
+documents with `ProtectedMedia`. Check chat permissions separately. Skip unsupported,
+unavailable or restricted files in the callback if listening should continue.
+Copying a reference preserves its bytes but Telegram can still expire it.
+
+`on_delete` receives a batch of message IDs. Iterate `event.ids.iterator()` during
+the callback or copy the IDs. Channel and supergroup deletions identify the channel
+in `channel_id`. Other deletions omit the dialog, so `channel_id` is null and peer
+filters cannot match. Use your own message index if you need that association.
 
 #### Proxy connections and IPv6
 
@@ -351,16 +378,24 @@ try recordProgress(current);
 - `on_updates` sees original live envelopes. `on_difference` sees each borrowed global recovery page before its typed callbacks. Effects must be idempotent because a crash between callback delivery and cursor replacement can redeliver work. Business RPCs outside `follow` are outside its cursor.
 - The loop checks account pts and qts independently of the container sequence.
   A gap defers ordered events to recovery and suppresses the raw envelope callback.
-  Bot button callbacks and inline queries in a fresh or unsequenced batch still
-  run in wire order before ACK because a difference cannot recover them. Use the
-  query ID for deduplication if a batch is delivered again. In normal delivery
+  In a fresh or unsequenced batch, Bot queries and unwatched channel messages,
+  edits and deletions still run in wire order before ACK. The account difference
+  cannot reliably recover these events. Deduplicate queries by ID and handle
+  repeated channel events idempotently. In normal delivery
   typed callbacks skip stale ordered events and the raw callback can receive a
   mixed container with duplicates.
 - An incomplete, regressing, stalled or oversized difference stops recovery rather than resetting to a fresh baseline. The default page budget is 64 per catch-up. Completed pages stay committed. Reconcile `DifferenceTooLong` explicitly; never delete the cursor as an automatic retry.
 
 To follow up to 32 known channels or supergroups, add `.channels = &.{.{ .peer = channel_peer, .initial_pts = dialog_pts }}` to the options above. Each channel requires its own valid access hash and a trusted positive initial pts, not the account pts. The first call pins that baseline in `channel-{id}-cursor.bin`. Later calls always resume from disk. Access hashes are supplied each time, never stored in these files. Keep the watch list unchanged for the call.
 
-On startup, reconnect, global recovery or a newer channel hint, `follow` queries `updates.getChannelDifference`. Watched texts come only from channel pages. Reaction snapshots have no channel pts and can also arrive live or in global pages. `on_channel_difference(context, channel_id, page)` receives each borrowed non-empty-form page before typed events. Its checkpoint advances after all callbacks succeed, before the page ACK. Each channel has its own page budget. Reconcile `ChannelDifferenceTooLong` explicitly. Unwatched channels retain live delivery without automatic recovery.
+On startup, reconnect, global recovery or a newer channel hint, `follow` queries
+`updates.getChannelDifference`. Watched text, media, edits and deletions come only
+from channel pages. Reaction snapshots have no channel pts and can also arrive live
+or in global pages. `on_channel_difference(context, channel_id, page)` receives
+each borrowed non-empty-form page before typed events. Its checkpoint advances
+after all callbacks succeed, before the page ACK. Each channel has its own page
+budget. Reconcile `ChannelDifferenceTooLong` explicitly. Unwatched channels retain
+live delivery without automatic recovery.
 
 #### Read-only user example
 

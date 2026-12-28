@@ -18,6 +18,7 @@ the SDK accepts either account type. Telegram still checks access and permission
 ## Connection and authorization
 
 [Session lifecycle](README.md#account-session-and-text-events) ·
+[Media and deletion events](README.md#media-and-deletion-events) ·
 [Network options](README.md#proxy-connections-and-ipv6) ·
 [RPC diagnostics](README.md#rpc-diagnostics) ·
 [User login](README.md#existing-user-accounts)
@@ -156,7 +157,7 @@ uncommitted. Close after a stream error. Recovery does not replay business reque
 | `sendPhoto`, `sendDocument` | Both | Match the item kind to the method. |
 | `sendVoice`, `sendVideo` | Both | Supply prepared Ogg Opus or MP4 with playback metadata. |
 | `sendAlbum` | Both | Group 2–10 items excluding voice notes. Receipt IDs follow input order. |
-| `downloadMedia` | Both | Keep source metadata alive. Choose the local filename yourself. |
+| `downloadMedia` | Both | Keep source metadata alive. For a queued download, use `Source.copy` inside `on_media`. Choose the local filename yourself. |
 
 Keep files open and unchanged until return. Use a private state directory per logical
 transfer. Resume with the same inputs, metadata and destination. The caller closes

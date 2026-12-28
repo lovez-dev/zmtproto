@@ -6,6 +6,13 @@ const message_limits = @import("zmtproto").api.messages.response_limits;
 const updates = @import("zmtproto").api.updates;
 const sync = @import("zmtproto").api.update_sync;
 const ChannelPage = @import("zmtproto").api.channel_sync.Difference.Page;
+const Source = @import("media_source.zig").Source;
+
+fn messageSender(value: *const updates.TextMessage) ?updates.Peer {
+    // An incoming private message may omit from_id when the peer identifies the sender.
+    if (!value.out and value.peer_id == .user) return value.from_id orelse value.peer_id;
+    return value.from_id;
+}
 
 /// A new or edited text message. The peer identifies the dialog, not necessarily the author.
 pub const Text = struct {
@@ -18,28 +25,11 @@ pub const Text = struct {
     outgoing: bool,
     edited: bool,
 
-    fn fromUpdate(item: *const updates.Update) ?Text {
-        const message = switch (item.*) {
-            inline .new_message,
-            .edit_message,
-            .new_channel_message,
-            .edit_channel_message,
-            => |*v| &v.message,
-            else => return null,
-        };
-        const edited = item.* == .edit_message or item.* == .edit_channel_message;
-        return fromMessage(message, edited);
-    }
-
-    fn fromMessage(message: *const updates.Message, edited: bool) ?Text {
-        if (message.* != .text) return null;
-        const value = &message.text;
-        // Incoming private messages may omit from_id when the dialog identifies the sender.
-        const incoming_private = !value.out and value.peer_id == .user;
+    fn fromMessage(value: *const updates.TextMessage, edited: bool) Text {
         return .{
             .id = value.id,
             .peer = value.peer_id,
-            .sender = value.from_id orelse if (incoming_private) value.peer_id else null,
+            .sender = messageSender(value),
             .date = value.date,
             .text = value.message,
             .entities = value.entities,
@@ -47,6 +37,33 @@ pub const Text = struct {
             .edited = edited,
         };
     }
+};
+
+/// Borrowed caption and nonempty media, including types with no downloadable file.
+pub const Media = struct {
+    id: i32,
+    peer: updates.Peer,
+    sender: ?updates.Peer,
+    date: i32,
+    caption: []const u8,
+    entities: ?full.Vector(full.MessageEntity) = null,
+    grouped_id: ?i64 = null,
+    outgoing: bool,
+    edited: bool,
+    media: updates.Media,
+    protected: bool = false,
+
+    /// Copy the returned source into caller-owned storage before leaving the callback.
+    pub fn source(self: Media) !Source {
+        if (self.protected) return error.ProtectedMedia;
+        return Source.fromMedia(try self.media.value());
+    }
+};
+
+/// Account deletions do not identify a dialog. The ID vector borrows the update.
+pub const Delete = struct {
+    channel_id: ?i64,
+    ids: full.Vector(i32),
 };
 
 /// A borrowed message reaction update. Only actor changes identify the reacting peer.
@@ -205,6 +222,8 @@ pub const Handlers = struct {
     /// Watched channel ID and its authoritative borrowed page, before typed events.
     on_channel_difference: ?*const fn (?*anyopaque, i64, ChannelPage) anyerror!void = null,
     on_text: ?*const fn (?*anyopaque, Text) anyerror!void = null,
+    on_media: ?*const fn (?*anyopaque, Media) anyerror!void = null,
+    on_delete: ?*const fn (?*anyopaque, Delete) anyerror!void = null,
     /// Reaction events have no channel pts. Even for watched channels they can
     /// arrive on the live stream or in the account difference.
     on_reaction: ?*const fn (?*anyopaque, Reaction) anyerror!void = null,
@@ -217,7 +236,8 @@ pub const Handlers = struct {
     on_poll: ?*const fn (?*anyopaque, Poll) anyerror!void = null,
 
     fn hasTypedHandlers(self: Handlers) bool {
-        return self.on_text != null or self.on_reaction != null or
+        return self.on_text != null or self.on_media != null or self.on_delete != null or
+            self.on_reaction != null or
             self.on_read != null or self.on_draft != null or self.on_poll != null or
             self.on_callback != null or self.on_inline_query != null;
     }
@@ -246,9 +266,13 @@ pub const Handlers = struct {
     ) !void {
         if (self.on_updates) |callback| try callback(self.context, value);
         if (!self.hasTypedHandlers()) return;
+        var cursor = previous;
         switch (value) {
             .short_message, .short_chat_message => |short| {
                 const on_text = self.on_text orelse return;
+                if (cursor) |*state| {
+                    if (try sync.advancePts(state, short.pts, short.pts_count) != .apply) return;
+                }
                 // In short chats user_id is from_id, even on outgoing messages. In private
                 // dialogs it is the other party, so it cannot identify an outgoing sender.
                 const user: updates.Peer = .{ .user = short.user_id };
@@ -268,10 +292,14 @@ pub const Handlers = struct {
                     .edited = false,
                 });
             },
-            .short => |*short| try self.emitUpdate(&short.update, watched),
+            .short => |*short| {
+                if (cursor) |*state| {
+                    if (try sync.advanceUpdate(state, short.update) != .apply) return;
+                }
+                try self.emitUpdate(&short.update, watched);
+            },
             .updates, .combined => |container| {
                 var items = container.updates.iterator();
-                var cursor = previous;
                 const sequence = if (previous) |state|
                     try sync.beginEnvelope(state, value)
                 else
@@ -294,15 +322,39 @@ pub const Handlers = struct {
     /// Difference pages cannot replay Bot queries. Only expose those typed
     /// callbacks while ordered updates and the raw envelope are deferred.
     pub fn dispatchQueries(self: Handlers, value: updates.Updates, previous: sync.State) !void {
-        if (self.on_callback == null and self.on_inline_query == null) return;
-        if (value != .updates and value != .combined) return;
-        if (try sync.beginEnvelope(previous, value) == .duplicate) return;
         const queries: Handlers = .{
             .context = self.context,
             .on_callback = self.on_callback,
             .on_inline_query = self.on_inline_query,
         };
-        try queries.dispatch(value);
+        try queries.dispatchDuringGap(value, previous, &.{});
+    }
+
+    /// Preserve wire order for Bot queries and channel messages without a
+    /// dedicated recovery cursor. Account updates wait for the difference.
+    pub fn dispatchDuringGap(
+        self: Handlers,
+        value: updates.Updates,
+        previous: sync.State,
+        watched: []const i64,
+    ) !void {
+        if (self.on_callback == null and self.on_inline_query == null and
+            self.on_text == null and self.on_media == null and self.on_delete == null) return;
+        const batch = switch (value) {
+            .updates, .combined => |v| v,
+            else => return,
+        };
+        if (try sync.beginEnvelope(previous, value) == .duplicate) return;
+        var items = batch.updates.iterator();
+        while (try items.next()) |*item| {
+            switch (item.*) {
+                .other => try self.emitQuery(item),
+                .new_channel_message, .edit_channel_message, .delete_channel_messages => {
+                    try self.emitUpdate(item, watched);
+                },
+                else => {},
+            }
+        }
     }
 
     pub fn dispatchGlobal(self: Handlers, page: sync.Difference.Page, watched: []const i64) !void {
@@ -315,13 +367,8 @@ pub const Handlers = struct {
         try self.pageEvents(page, &.{});
     }
 
-    fn emitUpdate(self: Handlers, item: *const updates.Update, watched: []const i64) !void {
-        if (self.on_poll) |callback| switch (item.*) {
-            .message_poll => |v| return callback(self.context, .{ .results = v }),
-            .message_poll_vote => |v| return callback(self.context, .{ .vote = v }),
-            else => {},
-        };
-        if (item.* == .other and (self.on_callback != null or self.on_inline_query != null)) {
+    fn emitQuery(self: Handlers, item: *const updates.Update) !void {
+        if (self.on_callback != null or self.on_inline_query != null) {
             var reader: @import("zmtproto").tl.Reader = .{ .input = item.other.bytes };
             switch (try reader.readInt(u32)) {
                 ids.updateBotInlineQuery => if (self.on_inline_query) |callback| {
@@ -352,6 +399,15 @@ pub const Handlers = struct {
                 else => {},
             }
         }
+    }
+
+    fn emitUpdate(self: Handlers, item: *const updates.Update, watched: []const i64) !void {
+        if (self.on_poll) |callback| switch (item.*) {
+            .message_poll => |v| return callback(self.context, .{ .results = v }),
+            .message_poll_vote => |v| return callback(self.context, .{ .vote = v }),
+            else => {},
+        };
+        if (item.* == .other) try self.emitQuery(item);
         if (self.on_read) |callback| {
             if (try Read.fromUpdate(item)) |event| return callback(self.context, event);
         }
@@ -361,22 +417,65 @@ pub const Handlers = struct {
         if (self.on_reaction) |callback| {
             if (Reaction.fromUpdate(item)) |event| return callback(self.context, event);
         }
-        if (self.on_text != null) try self.emit(Text.fromUpdate(item), watched);
+        switch (item.*) {
+            inline .new_message,
+            .edit_message,
+            .new_channel_message,
+            .edit_channel_message,
+            => |*v| {
+                const edited = item.* == .edit_message or item.* == .edit_channel_message;
+                try self.emitMessage(&v.message, edited, watched);
+            },
+            .delete_messages => |v| if (self.on_delete) |callback| {
+                try callback(self.context, .{ .channel_id = null, .ids = v.messages });
+            },
+            .delete_channel_messages => |v| if (self.on_delete) |callback| {
+                if (std.mem.indexOfScalar(i64, watched, v.channel_id) != null) return;
+                try callback(self.context, .{ .channel_id = v.channel_id, .ids = v.messages });
+            },
+            else => {},
+        }
     }
 
-    fn emit(self: Handlers, event: ?Text, watched: []const i64) !void {
-        const value = event orelse return;
-        if (value.peer == .channel and
-            std.mem.indexOfScalar(i64, watched, value.peer.channel) != null) return;
-        if (self.on_text) |callback| try callback(self.context, value);
+    fn emitMessage(
+        self: Handlers,
+        message: *const updates.Message,
+        edited: bool,
+        watched: []const i64,
+    ) !void {
+        const value = switch (message.*) {
+            .text, .media => |*v| v,
+            else => return,
+        };
+        if (value.peer_id == .channel and
+            std.mem.indexOfScalar(i64, watched, value.peer_id.channel) != null) return;
+        if (message.* == .text) {
+            if (self.on_text) |callback| {
+                try callback(self.context, Text.fromMessage(value, edited));
+            }
+        } else if (self.on_media) |callback| {
+            try callback(self.context, .{
+                .id = value.id,
+                .peer = value.peer_id,
+                .sender = messageSender(value),
+                .date = value.date,
+                .caption = value.message,
+                .entities = value.entities,
+                .grouped_id = value.grouped_id,
+                .outgoing = value.out,
+                .edited = edited,
+                .media = value.media orelse return error.UnsupportedMedia,
+                .protected = Source.isProtected(value.*),
+            });
+        }
     }
 
     fn pageEvents(self: Handlers, page: anytype, watched: []const i64) !void {
         if (!self.hasTypedHandlers()) return;
-        if (self.on_text != null) {
+        if (self.on_text != null or self.on_media != null) {
             var messages = page.new_messages.iterator();
             while (try messages.next()) |*message| {
-                try self.emit(Text.fromMessage(message, false), watched);
+                try self.emitMessage(message, false, watched);
             }
         }
         var others = page.other_updates.iterator();
@@ -452,6 +551,48 @@ test "short messages distinguish the private dialog from the group sender" {
     try std.testing.expectEqual(200, texts[2].peer.chat);
     try std.testing.expectEqual(100, texts[2].sender.?.user);
     try std.testing.expect(texts[2].outgoing);
+
+    const previous: sync.State = .{
+        .pts = short.pts,
+        .date = short.date,
+        .qts = 0,
+        .seq = 0,
+        .unread_count = 0,
+    };
+    try handlers.dispatchLive(.{ .short_chat_message = short }, previous);
+    short.chat_id = null;
+    try handlers.dispatchLive(.{ .short_message = short }, previous);
+    try std.testing.expectEqual(5, record.envelopes);
+    try std.testing.expectEqual(3, record.count);
+}
+
+test "short deletions respect the supplied pts without filtering raw envelopes" {
+    const Capture = struct {
+        fn deleted(raw: ?*anyopaque, event: Delete) !void {
+            const record: *Recorder = @ptrCast(@alignCast(raw.?));
+            try std.testing.expect(event.channel_id == null);
+            record.count += 1;
+        }
+    };
+    var record: Recorder = .{};
+    var handlers = record.handlers();
+    handlers.on_delete = Capture.deleted;
+    const previous: sync.State = .{
+        .pts = 10,
+        .date = 1000,
+        .qts = 0,
+        .seq = 0,
+        .unread_count = 0,
+    };
+    const messages = try full.Vector(i32).fromSlice(&.{42}, .{});
+    for ([_]i32{ 10, 12, 11 }) |pts| {
+        try handlers.dispatchLive(.{ .short = .{
+            .date = 1001,
+            .update = .{ .delete_messages = .{ .messages = messages, .pts = pts, .pts_count = 1 } },
+        } }, previous);
+        try std.testing.expectEqual(@as(usize, @intFromBool(pts == 11)), record.count);
+    }
+    try std.testing.expectEqual(3, record.envelopes);
 }
 
 const ids = @import("zmtproto").api.constructor_ids;

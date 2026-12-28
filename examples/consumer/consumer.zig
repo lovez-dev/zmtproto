@@ -104,3 +104,111 @@ test "route a private bot command through middleware without a connection" {
     try receive(handlers.context, message);
     try testing.expectEqual(message.id, commands.last_id.?);
 }
+
+const PendingDownload = struct {
+    storage: [sdk.download.Source.max_copy_bytes]u8 = undefined,
+    source: ?sdk.download.Source = null,
+
+    fn receive(raw: ?*anyopaque, media: sdk.events.Media) !void {
+        const self: *PendingDownload = @ptrCast(@alignCast(raw.?));
+        // Keep the first eligible file at a stable address until the download ends.
+        if (self.source != null) return;
+        const source = media.source() catch |err| switch (err) {
+            error.ProtectedMedia, error.UnsupportedMedia, error.MediaUnavailable => return,
+            else => return err,
+        };
+        self.source = try source.copy(&self.storage);
+    }
+};
+
+test "keep a photo for later download without treating its caption as a command" {
+    var commands: Commands = .{};
+    var pending: PendingDownload = .{};
+    const routes = [_]sdk.dispatch.Route{
+        .{
+            .filter = .{ .command = "start" },
+            .handlers = .{ .context = &commands, .on_text = Commands.start },
+        },
+        .{
+            .filter = .{ .direction = .incoming, .edited = false },
+            .handlers = .{ .context = &pending, .on_media = PendingDownload.receive },
+        },
+    };
+    var dispatcher = try sdk.dispatch.Dispatcher.init(&routes);
+
+    // Decode a synthetic update into borrowed views of the receive buffer.
+    const full = zmt.api.full;
+    const photo: full.Photo = .{ .photo = .{
+        .flags = 0,
+        .id = 123,
+        .access_hash = 456,
+        .file_reference = "photo-ref",
+        .date = 1000,
+        .sizes = try full.Vector(full.PhotoSize).fromSlice(&.{
+            .{ .photoSize = .{ .type = "x", .w = 100, .h = 100, .size = 300 } },
+        }, .{}),
+        .dc_id = 2,
+    } };
+    const update: full.Updates = .{ .updateShort = .{
+        .date = 1000,
+        .update = .{ .updateNewMessage = .{
+            .pts = 1,
+            .pts_count = 1,
+            .message = .{ .message = .{
+                .flags = 1 << 9,
+                .flags2 = 0,
+                .id = 42,
+                .peer_id = .{ .peerUser = .{ .user_id = 7 } },
+                .date = 1000,
+                .message = "/start",
+                .media = .{ .messageMediaPhoto = .{ .flags = 1, .photo = photo } },
+            } },
+        } },
+    } };
+    var input: [512]u8 = undefined;
+    var writer: zmt.tl.Writer = .{ .output = &input };
+    try update.encode(&writer);
+    const batch = try zmt.api.updates.Updates.decode(try writer.written(), .{});
+    try dispatcher.handlers().dispatch(batch);
+    @memset(&input, 0);
+
+    try testing.expect(commands.last_id == null);
+    const retained = pending.source orelse return error.MissingDownload;
+    try retained.validate();
+    try testing.expectEqual(2, retained.dc);
+    try testing.expectEqual(300, retained.size);
+    const file = retained.location.inputPhotoFileLocation;
+    try testing.expectEqualStrings("photo-ref", file.file_reference);
+    try testing.expectEqualStrings("x", file.thumb_size);
+}
+
+test "copy deletion IDs even when the update omits the dialog" {
+    const Removed = struct {
+        ids: [2]i32 = undefined,
+        count: usize = 0,
+
+        fn receive(raw: ?*anyopaque, event: sdk.events.Delete) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try testing.expect(event.channel_id == null);
+            if (event.ids.count > self.ids.len - self.count) return error.BufferTooSmall;
+            var ids = event.ids.iterator();
+            while (try ids.next()) |id| {
+                self.ids[self.count] = id;
+                self.count += 1;
+            }
+        }
+    };
+    var removed: Removed = .{};
+    const handlers: sdk.events.Handlers = .{ .context = &removed, .on_delete = Removed.receive };
+    var input = [_]i32{ 41, 42 };
+    try handlers.dispatch(.{ .short = .{
+        .date = 1000,
+        .update = .{ .delete_messages = .{
+            .messages = try zmt.api.full.Vector(i32).fromSlice(&input, .{}),
+            .pts = 12,
+            .pts_count = 2,
+        } },
+    } });
+    @memset(&input, 0);
+    try testing.expectEqualSlices(i32, &.{ 41, 42 }, removed.ids[0..removed.count]);
+}
