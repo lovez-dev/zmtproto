@@ -94,7 +94,10 @@ See [API](#api) for codecs, supported updates, session handling, buffer lifetime
 
 The persistent private-text Bot example is covered in [Bot example](#bot-example), including credentials, build and run commands, bounded runs, shutdown and delivery limits. `--echo` replies only to the single user named by `ZMTPROTO_ALLOWED_USER_ID`; `--echo-first` is a bounded one-shot mode that learns one private sender in memory and does not persist that user ID.
 
-Load the local ignored `out/bot-test.env` in your own shell and pass `--state-dir` explicitly; no launcher script is shipped. The example restores authorization, reconnects, and fills supported private-text update gaps; unknown send outcomes are retained without automatic resubmission.
+Supply credentials through the process environment and point `--state-dir` at a
+private directory outside the checkout. The example restores authorization,
+reconnects and recovers supported private text updates. It records uncertain
+send outcomes without resubmitting them automatically.
 
 ## API
 

@@ -50,6 +50,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check for tracked local state
+        shell: bash
+        run: |
+          count=$(git ls-files --cached --ignored --exclude-from=.gitignore -z | tr -cd '\0' | wc -c)
+          if (( count != 0 )); then
+            echo "::error::Tracked paths match the repository ignore rules. Review them locally."
+            exit 1
+          fi
       - name: Install Zig 0.17.1
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1 (last release; still node20)
         with:

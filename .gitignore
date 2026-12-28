@@ -2,5 +2,27 @@
 zig-out/
 zig-pkg/
 /out/
-/.env
+.env
+.env.local
+bot-test.env
 /bottest.txt
+
+# SDK credentials, cursors and example checkpoints
+user-authorization.bin
+profile-key.bin
+profile.lock
+messages-cursor.bin
+messages-cursor.lock
+channel-[0-9]*-cursor.bin
+checkpoint.bin
+checkpoint.lock
+
+# Resumable media transfers
+operation.lock
+upload-[0-9]*.state
+upload-[0-9]*.lock
+send.state
+send.lock
+download.state
+download.lock
+.*.partial

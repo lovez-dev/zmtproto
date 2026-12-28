@@ -15,7 +15,10 @@ cached runs and unavailable platforms explicitly.
   Verify the generated codecs against the [pinned schema](schema/provenance.md).
 - Inspect the diff and the files in the distributed package. Exclude account
   data, private conversations, environment files, credentials, logs and local
-  build output. Keep both MIT licenses.
+  build output. Keep both MIT licenses. Run
+  `git ls-files --cached --ignored --exclude-from=.gitignore` locally.
+  Expect no output. Also inspect files with custom names that the ignore
+  rules cannot identify.
 
 ## Reproduce the offline checks
 
