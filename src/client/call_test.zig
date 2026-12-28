@@ -1300,6 +1300,9 @@ const RunMode = enum {
     reject_global_media,
     reject_global_service,
     reject_global_delete,
+    membership,
+    reject_member,
+    reject_join_request,
     stress,
     stale_salt,
     repeated_salt,
@@ -1329,6 +1332,10 @@ const RunMode = enum {
 
     fn liveGap(self: RunMode) bool {
         return self == .transient_gap or self == .reject_transient or self == .reject_chat_action;
+    }
+
+    fn membershipPage(self: RunMode) bool {
+        return self == .membership or self == .reject_member or self == .reject_join_request;
     }
 
     fn globalMedia(self: RunMode) bool {
@@ -1448,6 +1455,8 @@ const RestoredServer = struct {
             .recovery => 6,
             .restore_queries, .final_channel_difference => 4,
             .channel_media, .reject_media, .reject_service, .reject_delete => 4,
+            .membership => 4,
+            .reject_member, .reject_join_request => 3,
             .global_media,
             .reject_global_media,
             .reject_global_service,
@@ -1602,6 +1611,8 @@ const RestoredServer = struct {
                     try writer.writeInt(i32, 303);
                     try writer.writeString("USER_MIGRATE_3");
                 }
+            } else if (self.mode.membershipPage()) {
+                try Membership.answer(index, request.body, &writer);
             } else if (self.mode == .channel or self.mode == .reject_channel or
                 self.mode == .final_channel_difference or self.mode.channelMedia())
             {
@@ -1823,6 +1834,7 @@ const RestoredServer = struct {
                 (self.mode == .restore_queries and index == 3) or
                 (self.mode == .reject_middleware and index == 1) or
                 (self.mode.channelMedia() and (index < 3 or self.mode == .channel_media)) or
+                self.mode == .membership or (self.mode.membershipPage() and index == 1) or
                 (self.mode.globalMedia() and (index < 2 or self.mode == .global_media)) or
                 (!initial and self.mode != .business and self.mode != .recovery and index == 0))
                 expected_ack = (@as(u64, now.unix_seconds) << 32) | (1 + 4 * reply_index);
@@ -1840,13 +1852,16 @@ const RestoredServer = struct {
                 reply_index += 1;
             }
             if ((self.mode == .channel_media and index == 3) or
+                (self.mode == .membership and index == 3) or
                 (self.mode == .global_media and index == 2))
             {
-                // Neither scope should deliver the deletion again after the page was committed.
+                // The replayed push must not repeat the callback after the page was committed.
                 writer.position = 0;
                 try writer.writeInt(u32, zmt.api.constructor_ids.updateShort);
                 if (self.mode == .global_media)
                     try globalDeletion(&writer)
+                else if (self.mode == .membership)
+                    try Membership.channel.encode(&writer)
                 else
                     try channelDeletion(&writer);
                 try writer.writeInt(i32, 1004);
@@ -2753,6 +2768,171 @@ test "service callback failure in a mixed media page skips ACK, cursor commit an
     try runSession(false, .reject_service);
 }
 
+test "Bot membership and join requests use account qts even for a watched channel" {
+    try runSession(true, .membership);
+}
+
+test "Bot membership callback failures withhold the page ACK and preserve the last slice" {
+    try runSession(true, .reject_member);
+    try runSession(true, .reject_join_request);
+}
+
+const Membership = struct {
+    session: *TestSession,
+    mode: RunMode,
+    last_qts: i32 = 30,
+
+    const channel: zmt.api.full.Update = .{ .updateChannelParticipant = .{
+        .flags = 2,
+        .channel_id = 77,
+        .date = 1002,
+        .actor_id = 202,
+        .user_id = 203,
+        .new_participant = .{ .channelParticipant = .{ .flags = 0, .user_id = 203, .date = 1002 } },
+        .qts = 32,
+    } };
+
+    fn answer(index: usize, body: []const u8, w: *zmt.tl.Writer) !void {
+        const full = zmt.api.full;
+        const tags = zmt.api.constructor_ids;
+        if (index == 3) {
+            const query = try full.UpdatesGetChannelDifference.decode(body, .{});
+            try std.testing.expectEqual(77, query.channel.inputChannel.channel_id);
+            try std.testing.expectEqual(20, query.pts);
+            try w.writeInt(u32, tags.@"updates.channelDifferenceEmpty");
+            try w.writeInt(u32, 1); // final
+            return w.writeInt(i32, 20);
+        }
+
+        const query = try full.UpdatesGetDifference.decode(body, .{});
+        const slice = index == 1;
+        try std.testing.expectEqual(10, query.pts);
+        try std.testing.expectEqual(if (slice) @as(i32, 30) else 31, query.qts);
+        const tag = if (slice) tags.@"updates.differenceSlice" else tags.@"updates.difference";
+        try w.writeInt(u32, tag);
+        try w.writeInt(u32, 0);
+        try w.writeVectorHeader(0); // new_messages
+        try w.writeVectorHeader(0); // new_encrypted_messages
+        try w.writeVectorHeader(if (slice) 1 else 2);
+        if (slice) {
+            const chat: full.Update = .{ .updateChatParticipant = .{
+                .flags = 2,
+                .chat_id = 76,
+                .date = 1001,
+                .actor_id = 202,
+                .user_id = 203,
+                .new_participant = .{ .chatParticipant = .{
+                    .flags = 0,
+                    .user_id = 203,
+                    .inviter_id = 202,
+                    .date = 1001,
+                } },
+                .qts = 31,
+            } };
+            try chat.encode(w);
+        } else {
+            const request: full.Update = .{ .updateBotChatInviteRequester = .{
+                .flags = 1,
+                .peer = .{ .peerChannel = .{ .channel_id = 77 } },
+                .date = 1003,
+                .user_id = 204,
+                .about = "applicant",
+                .invite = .{ .chatInvitePublicJoinRequests = .{} },
+                .qts = 33,
+                .query_id = 99,
+            } };
+            try channel.encode(w);
+            try request.encode(w);
+        }
+        try w.writeVectorHeader(0);
+        try w.writeVectorHeader(0);
+        try w.writeInt(u32, tags.@"updates.state");
+        const state: [5]i32 = if (slice) .{ 10, 31, 1001, 0, 0 } else .{ 10, 33, 1003, 3, 0 };
+        for (state) |v| try w.writeInt(i32, v);
+    }
+
+    fn member(raw: ?*anyopaque, value: integration.events.Member) !void {
+        const self: *Membership = @ptrCast(@alignCast(raw.?));
+        try std.testing.expectEqual(1, self.session.client.rpc.?.session.ackIds().len);
+        try std.testing.expectEqual(self.last_qts + 1, value.qts);
+        try std.testing.expect(value.actor_id == 202 and value.user_id == 203);
+        switch (value.change) {
+            .chat => try std.testing.expect(value.qts == 31 and value.peer.chat == 76),
+            .channel => try std.testing.expect(value.qts == 32 and value.peer.channel == 77),
+        }
+        self.last_qts = value.qts;
+        if (self.mode == .reject_member and value.qts == 32) return error.ConnectionClosed;
+    }
+
+    fn joinRequest(raw: ?*anyopaque, value: integration.events.JoinRequest) !void {
+        const self: *Membership = @ptrCast(@alignCast(raw.?));
+        try std.testing.expectEqual(1, self.session.client.rpc.?.session.ackIds().len);
+        try std.testing.expectEqual(32, self.last_qts);
+        const request = value.request;
+        try std.testing.expect(request.qts == 33 and request.peer.peerChannel.channel_id == 77);
+        try std.testing.expect(request.user_id == 204 and request.query_id.? == 99);
+        try std.testing.expectEqualStrings("applicant", request.about);
+        self.last_qts = request.qts;
+        if (self.mode == .reject_join_request) return error.ConnectionClosed;
+    }
+
+    fn exercise(session: *TestSession, mode: RunMode, deadline: u64) !void {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const account: integration.cursor_store.Binding = .{
+            .api_id = 123,
+            .account_id = 200,
+            .bot = true,
+        };
+        const binding: integration.channel_store.Binding = .{
+            .account = account,
+            .channel_id = 77,
+        };
+        const global: integration.cursor_store.Store = .{ .io = std.testing.io, .dir = tmp.dir };
+        const channels: integration.channel_store.Store = .{ .io = std.testing.io, .dir = tmp.dir };
+        try global.save(account, .{
+            .pts = 10,
+            .qts = 30,
+            .date = 1000,
+            .seq = 2,
+            .unread_count = 0,
+        });
+        try channels.save(binding, 20);
+        var capture: Membership = .{ .session = session, .mode = mode };
+        const previous = session.handlers;
+        defer session.handlers = previous;
+        session.handlers = .{
+            .context = &capture,
+            .on_member = member,
+            .on_join_request = joinRequest,
+        };
+        var stats: integration.FollowStats = .{};
+        const result = session.follow(.{
+            .dir = tmp.dir,
+            .channels = &.{.{
+                .peer = .{ .channel = .{ .id = 77, .access_hash = -71 } },
+                .initial_pts = 19,
+            }},
+            .max_frames = 1,
+            .stats = &stats,
+        }, deadline);
+        try std.testing.expectEqual(0, stats.reconnect_attempts);
+        const expected_qts: i32 = if (mode == .reject_member) 32 else 33;
+        try std.testing.expectEqual(expected_qts, capture.last_qts);
+        try std.testing.expectEqual(20, (try channels.load(binding)).?);
+        const current = (try global.load(account)).?;
+        try std.testing.expectEqual(10, current.pts);
+        if (mode == .membership) {
+            try std.testing.expectEqualDeep(current, try result);
+            try std.testing.expect(current.qts == 33 and current.seq == 3);
+            try std.testing.expectEqual(0, session.client.rpc.?.session.ackIds().len);
+        } else {
+            try std.testing.expectError(error.ConnectionClosed, result);
+            try std.testing.expect(current.qts == 31 and current.date == 1001 and current.seq == 2);
+        }
+    }
+};
+
 fn exerciseGlobalMedia(
     session: *TestSession,
     metadata: zmt.api.connection.Init,
@@ -3377,6 +3557,8 @@ fn runVia(bot: bool, mode: RunMode, fault: RecoveryFault, tunnel: ?integration.p
             try exerciseFinalFrame(&session, metadata, mode);
         } else if (mode == .channel or mode == .reject_channel or mode.channelMedia()) {
             try exerciseChannels(&session, metadata, mode, deadline);
+        } else if (mode.membershipPage()) {
+            try Membership.exercise(&session, mode, deadline);
         } else if (mode.globalMedia()) {
             try exerciseGlobalMedia(&session, metadata, mode, deadline);
         } else {

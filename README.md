@@ -327,8 +327,32 @@ Include an `else` branch to ignore actions your application does not handle.
 
 Copy any needed strings, vectors or reply data before returning. Service messages
 do not trigger text commands. Add `.service` to exhaustive middleware switches.
-These events cover actions represented by messages. For other membership and
-permission updates inspect the raw updates or query the current participants.
+These events cover actions represented by messages. A member change can also
+arrive as a separate update.
+
+#### Member changes and join requests
+
+Use `on_member` for `updateChatParticipant` and `updateChannelParticipant`.
+The sender filter matches `actor_id`. Use `user_id` for the affected member.
+Switch on `change.chat` or `change.channel` to inspect the optional previous
+and new participant records. Check the actual role or restriction before
+assuming that a member joined or left. Telegram controls which updates the
+account receives. Older group add, delete and admin updates remain available
+through the raw envelope.
+
+Use `on_join_request` for two kinds of notification.
+
+- `.request` carries an individual Bot invite request. The sender filter
+  matches the requester. Keep the bio, invite and optional query ID private.
+- `.pending` replaces the pending count, including zero. The recent requester
+  list can be partial. The snapshot has no sender and can repeat.
+
+Member changes and individual requests share the account `qts` cursor with
+votes and Bot reactions, including for watched channels. Copy needed fields
+before returning. For a current list, user accounts can call `getJoinRequests`.
+Call `decideJoinRequest` only after an explicit decision and outside dispatch.
+The [consumer example](examples/consumer/consumer.zig) tracks the queue size
+without retaining applicant details.
 
 #### Receiving chat actions
 

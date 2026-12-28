@@ -74,6 +74,8 @@ supplies every requested filter. An empty filter accepts all subscribed events.
 | `on_delete` | `.delete` | Peer for channels only | Copy the message IDs. Account deletions omit the dialog. |
 | `on_service` | `.service` | Peer, sender, direction, edited | Inspect `action` for group changes, pins and other [service messages](README.md#service-messages). |
 | `on_chat_action` | `.chat_action` | Peer, sender | [Typing, uploads and other activity](README.md#receiving-chat-actions). Check the optional thread ID. |
+| `on_member` | `.member` | Peer, sender (actor) | [Participant changes](README.md#member-changes-and-join-requests) for a chat or channel. The affected user is `user_id`. |
+| `on_join_request` | `.join_request` | Peer, sender for individual requests | A Bot application event or a pending count snapshot. No implicit approval. |
 | `on_reaction` | `.reaction` | Peer, sender for actor changes | Replace snapshots and counts when repeated. |
 | `on_read` | `.read` | Peer, direction | Inclusive read boundary. Inbox is incoming and outbox is outgoing. |
 | `on_draft` | `.draft` | Peer | An empty draft clears the previous snapshot. |

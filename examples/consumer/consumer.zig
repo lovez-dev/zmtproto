@@ -298,6 +298,43 @@ test "show the latest upload progress for one sender and thread until canceled" 
     try testing.expect(indicator.percent == null);
 }
 
+test "replace a channel join count without retaining applicant details" {
+    const Queue = struct {
+        count: ?i32 = null,
+
+        fn receive(raw: ?*anyopaque, event: sdk.events.JoinRequest) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            switch (event) {
+                .pending => |snapshot| self.count = snapshot.requests_pending,
+                // A single application may already be included in the count.
+                .request => {},
+            }
+        }
+    };
+    var queue: Queue = .{};
+    var dispatcher = try sdk.dispatch.Dispatcher.init(&.{.{
+        .filter = .{ .peer = .{ .channel = 7 } },
+        .handlers = .{ .context = &queue, .on_join_request = Queue.receive },
+    }});
+    const full = zmt.api.full;
+    for ([_]i32{ 4, 4, 0 }) |pending| {
+        const update: full.Updates = .{ .updateShort = .{
+            .date = 1000,
+            .update = .{ .updatePendingJoinRequests = .{
+                .peer = .{ .peerChannel = .{ .channel_id = 7 } },
+                .requests_pending = pending,
+                .recent_requesters = try full.Vector(i64).fromSlice(&.{}, .{}),
+            } },
+        } };
+        var input: [128]u8 = undefined;
+        var writer: zmt.tl.Writer = .{ .output = &input };
+        try update.encode(&writer);
+        const envelope = try zmt.api.updates.Updates.decode(try writer.written(), .{});
+        try dispatcher.handlers().dispatch(envelope);
+        try testing.expectEqual(pending, queue.count.?);
+    }
+}
+
 test "route a group service message and distinguish the sender from added members" {
     const Members = struct {
         count: usize = 0,

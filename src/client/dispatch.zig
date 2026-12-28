@@ -16,6 +16,8 @@ pub const Event = union(enum) {
     delete: events.Delete,
     service: events.Service,
     chat_action: events.ChatAction,
+    member: events.Member,
+    join_request: events.JoinRequest,
     reaction: events.Reaction,
     read: events.Read,
     draft: events.Draft,
@@ -26,7 +28,8 @@ pub const Event = union(enum) {
     pub fn peer(self: *const Event) ?Peer {
         return switch (self.*) {
             .channel_difference => |v| .{ .channel = v.id },
-            inline .text, .media, .service, .chat_action, .read, .draft => |v| v.peer,
+            inline .text, .media, .service, .chat_action, .member, .read, .draft => |v| v.peer,
+            .join_request => |v| v.peer(),
             .delete => |v| if (v.channel_id) |id| .{ .channel = id } else null,
             .reaction => |v| switch (v) {
                 inline else => |reaction| reaction.peer,
@@ -37,10 +40,13 @@ pub const Event = union(enum) {
         };
     }
 
+    /// Membership changes identify the actor. Pending join counts have no sender.
     /// A poll vote identifies the voter, and carries no dialog identifier.
     pub fn sender(self: *const Event) ?Peer {
         return switch (self.*) {
             inline .text, .media, .service, .chat_action => |v| v.sender,
+            .member => |v| .{ .user = v.actor_id },
+            .join_request => |v| if (v.requesterId()) |id| .{ .user = id } else null,
             .reaction => |v| if (v == .actor) v.actor.actor else null,
             inline .callback, .inline_query => |v| .{ .user = v.user_id },
             .poll => |v| if (v == .vote) v.vote.peer else null,
@@ -408,6 +414,71 @@ test "dispatch filters media like text but never treats captions as commands" {
     other.edited = false;
     try deliver(handlers.context, other);
     try log.expect("");
+}
+
+test "dispatch filters membership by actor and join requests by individual requester" {
+    const Sink = struct {
+        fn member(raw: ?*anyopaque, _: events.Member) !void {
+            _ = Log.mark(raw, 'm');
+        }
+
+        fn join(raw: ?*anyopaque, value: events.JoinRequest) !void {
+            _ = Log.mark(raw, if (value == .request) 'r' else 'p');
+        }
+
+        fn route(log: *Log, filter: Filter) Route {
+            return .{
+                .filter = filter,
+                .handlers = .{ .context = log, .on_member = member, .on_join_request = join },
+            };
+        }
+    };
+    const peer: Peer = .{ .channel = 41 };
+    var actor: Log = .{};
+    var target: Log = .{};
+    var channel: Log = .{};
+    var chat: Log = .{};
+    const routes = [_]Route{
+        Sink.route(&actor, .{ .peer = peer, .sender = .{ .user = 7 } }),
+        Sink.route(&target, .{ .peer = peer, .sender = .{ .user = 8 } }),
+        Sink.route(&channel, .{ .peer = peer }),
+        Sink.route(&chat, .{ .peer = .{ .chat = 41 } }),
+    };
+    var router = try Dispatcher.init(&routes);
+    const handlers = router.handlers();
+    try handlers.on_member.?(handlers.context, .{
+        .peer = peer,
+        .actor_id = 7,
+        .user_id = 8,
+        .qts = 1,
+        .change = .{ .channel = .{
+            .flags = 0,
+            .channel_id = 41,
+            .date = 100,
+            .actor_id = 7,
+            .user_id = 8,
+            .qts = 1,
+        } },
+    });
+    const dialog: api.full.Peer = .{ .peerChannel = .{ .channel_id = 41 } };
+    try handlers.on_join_request.?(handlers.context, .{ .request = .{
+        .flags = 0,
+        .peer = dialog,
+        .date = 101,
+        .user_id = 8,
+        .about = "",
+        .invite = .{ .chatInvitePublicJoinRequests = .{} },
+        .qts = 2,
+    } });
+    try handlers.on_join_request.?(handlers.context, .{ .pending = .{
+        .peer = dialog,
+        .requests_pending = 2,
+        .recent_requesters = try api.full.Vector(i64).fromSlice(&.{ 7, 8 }, .{}),
+    } });
+    try actor.expect("m");
+    try target.expect("r");
+    try channel.expect("mrp");
+    try chat.expect("");
 }
 
 test "dispatch only matches channel deletions to the corresponding channel peer" {

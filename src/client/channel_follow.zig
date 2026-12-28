@@ -7,6 +7,9 @@ const disk = @import("channel_store.zig");
 const Handlers = @import("events.zig").Handlers;
 const Read = @import("events.zig").Read;
 const Draft = @import("events.zig").Draft;
+const Member = @import("events.zig").Member;
+const JoinRequest = @import("events.zig").JoinRequest;
+const ChatAction = @import("events.zig").ChatAction;
 const Account = @import("cursor_store.zig").Binding;
 const peers = @import("peers.zig");
 
@@ -192,9 +195,21 @@ fn checkPage(page: sync.Difference.Page, id: i64, previous_pts: i32) !void {
             .message_poll => |v| if (v.peer) |peer| {
                 if (peer != .channel or peer.channel != id) return error.UnexpectedChannel;
             },
-            .other => if (try Draft.fromUpdate(&item)) |draft| {
-                if (draft.peer != .channel or draft.peer.channel != id)
-                    return error.UnexpectedChannel;
+            .user_typing => return error.UnexpectedChannel,
+            .other => {
+                const peer = if (try Draft.fromUpdate(&item)) |draft|
+                    draft.peer
+                else if (try Member.fromUpdate(&item)) |member|
+                    member.peer
+                else if (try JoinRequest.fromUpdate(&item)) |request|
+                    request.peer()
+                else if (try ChatAction.fromUpdate(&item)) |action|
+                    action.peer
+                else
+                    null;
+                if (peer) |p| {
+                    if (p != .channel or p.channel != id) return error.UnexpectedChannel;
+                }
             },
             // Reaction updates do not carry channel pts, so the cursor check
             // below cannot establish which channel the message belongs to.
@@ -245,7 +260,7 @@ fn empty(bytes: []u8, pts: i32, final: bool) ![]const u8 {
     return w.written();
 }
 
-test "channel recovery rejects account and foreign channel deletions before dispatch" {
+test "channel recovery rejects unrelated deletions, members, requests and typing before dispatch" {
     const messages = try api.full.Vector(i32).fromSlice(&.{42}, .{});
     const cases = [_]api.full.Update{
         .{ .updateDeleteMessages = .{ .messages = messages, .pts = 21, .pts_count = 1 } },
@@ -254,6 +269,38 @@ test "channel recovery rejects account and foreign channel deletions before disp
             .messages = messages,
             .pts = 21,
             .pts_count = 1,
+        } },
+        .{ .updateChatParticipant = .{
+            .flags = 0,
+            .chat_id = 77,
+            .date = 1000,
+            .actor_id = 5,
+            .user_id = 6,
+            .qts = 4,
+        } },
+        .{ .updateChannelParticipant = .{
+            .flags = 0,
+            .channel_id = 78,
+            .date = 1000,
+            .actor_id = 5,
+            .user_id = 6,
+            .qts = 4,
+        } },
+        .{ .updatePendingJoinRequests = .{
+            .peer = .{ .peerChannel = .{ .channel_id = 78 } },
+            .requests_pending = 1,
+            .recent_requesters = try api.full.Vector(i64).fromSlice(&.{6}, .{}),
+        } },
+        .{ .updateUserTyping = .{
+            .flags = 0,
+            .user_id = 77,
+            .action = .{ .sendMessageTypingAction = .{} },
+        } },
+        .{ .updateChannelUserTyping = .{
+            .flags = 0,
+            .channel_id = 78,
+            .from_id = .{ .peerUser = .{ .user_id = 6 } },
+            .action = .{ .sendMessageRecordAudioAction = .{} },
         } },
     };
     for (cases) |item| {
@@ -268,10 +315,10 @@ test "channel recovery rejects account and foreign channel deletions before disp
         try w.writeVectorHeader(0);
         try w.writeVectorHeader(0);
         const page = (try sync.Difference.decode(try w.written(), .{})).complete;
-        const expected = if (item == .updateDeleteMessages)
-            error.UnexpectedChannel
+        const expected = if (item == .updateDeleteChannelMessages)
+            error.InvalidChannelPts
         else
-            error.InvalidChannelPts;
+            error.UnexpectedChannel;
         try std.testing.expectError(expected, checkPage(page, 77, 20));
     }
 }

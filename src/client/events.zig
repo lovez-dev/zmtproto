@@ -294,6 +294,75 @@ pub const Callback = struct {
     },
 };
 
+/// An account-qts participant change. The actor can differ from the affected user.
+/// Participant records and invite details borrow the current update.
+pub const Member = struct {
+    peer: updates.Peer,
+    actor_id: i64,
+    user_id: i64,
+    qts: i32,
+    change: union(enum) {
+        chat: @FieldType(full.Update, "updateChatParticipant"),
+        channel: @FieldType(full.Update, "updateChannelParticipant"),
+    },
+
+    pub fn fromUpdate(item: *const updates.Update) !?Member {
+        if (item.* != .other) return null;
+        var reader: @import("zmtproto").tl.Reader = .{ .input = item.other.bytes };
+        const change: @FieldType(Member, "change") = switch (try reader.readInt(u32)) {
+            ids.updateChatParticipant => .{
+                .chat = (try item.other.value()).updateChatParticipant,
+            },
+            ids.updateChannelParticipant => .{
+                .channel = (try item.other.value()).updateChannelParticipant,
+            },
+            else => return null,
+        };
+        return switch (change) {
+            inline else => |v, tag| .{
+                .peer = if (tag == .chat) .{ .chat = v.chat_id } else .{ .channel = v.channel_id },
+                .actor_id = v.actor_id,
+                .user_id = v.user_id,
+                .qts = v.qts,
+                .change = change,
+            },
+        };
+    }
+};
+
+/// A Bot request or a replaceable queue snapshot. A snapshot has no single requester.
+pub const JoinRequest = union(enum) {
+    request: @FieldType(full.Update, "updateBotChatInviteRequester"),
+    pending: @FieldType(full.Update, "updatePendingJoinRequests"),
+
+    pub fn fromUpdate(item: *const updates.Update) !?JoinRequest {
+        if (item.* != .other) return null;
+        var reader: @import("zmtproto").tl.Reader = .{ .input = item.other.bytes };
+        return switch (try reader.readInt(u32)) {
+            ids.updateBotChatInviteRequester => .{
+                .request = (try item.other.value()).updateBotChatInviteRequester,
+            },
+            ids.updatePendingJoinRequests => .{
+                .pending = (try item.other.value()).updatePendingJoinRequests,
+            },
+            else => null,
+        };
+    }
+
+    pub fn peer(self: JoinRequest) updates.Peer {
+        return switch (self) {
+            inline else => |v| updates.Peer.fromTl(v.peer),
+        };
+    }
+
+    pub fn requesterId(self: JoinRequest) ?i64 {
+        return switch (self) {
+            .request => |v| v.user_id,
+            .pending => null,
+        };
+    }
+};
+
 pub const InlineQuery = @FieldType(full.Update, "updateBotInlineQuery");
 
 pub const Poll = union(enum) {
@@ -313,6 +382,8 @@ pub const Handlers = struct {
     on_delete: ?*const fn (?*anyopaque, Delete) anyerror!void = null,
     on_service: ?*const fn (?*anyopaque, Service) anyerror!void = null,
     on_chat_action: ?*const fn (?*anyopaque, ChatAction) anyerror!void = null,
+    on_member: ?*const fn (?*anyopaque, Member) anyerror!void = null,
+    on_join_request: ?*const fn (?*anyopaque, JoinRequest) anyerror!void = null,
     /// Reaction events have no channel pts. Even for watched channels they can
     /// arrive on the live stream or in the account difference.
     on_reaction: ?*const fn (?*anyopaque, Reaction) anyerror!void = null,
@@ -331,7 +402,8 @@ pub const Handlers = struct {
     fn hasTypedHandlers(self: Handlers) bool {
         return self.hasMessageHandlers() or self.on_delete != null or self.on_reaction != null or
             self.on_read != null or self.on_draft != null or self.on_poll != null or
-            self.on_callback != null or self.on_inline_query != null or self.on_chat_action != null;
+            self.on_callback != null or self.on_inline_query != null or
+            self.on_chat_action != null or self.on_member != null or self.on_join_request != null;
     }
 
     /// Deliver the original envelope once, then typed events in wire order. The first
@@ -505,6 +577,12 @@ pub const Handlers = struct {
             else => {},
         };
         if (item.* == .other or item.* == .user_typing) try self.emitTransient(item);
+        if (self.on_member) |callback| {
+            if (try Member.fromUpdate(item)) |event| return callback(self.context, event);
+        }
+        if (self.on_join_request) |callback| {
+            if (try JoinRequest.fromUpdate(item)) |event| return callback(self.context, event);
+        }
         if (self.on_read) |callback| {
             if (try Read.fromUpdate(item)) |event| return callback(self.context, event);
         }
@@ -1000,6 +1078,107 @@ fn updateBatch(storage: []u8, items: []const full.Update) !updates.Updates {
     try writer.writeInt(i32, 1000);
     try writer.writeInt(i32, 2);
     return updates.Updates.decode(try writer.written(), message_limits);
+}
+
+test "member changes and requests share qts with votes and reactions across duplicate seq" {
+    const Log = struct {
+        next: i32 = 2,
+        snapshots: usize = 0,
+
+        fn record(raw: ?*anyopaque, qts: i32) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try std.testing.expectEqual(self.next, qts);
+            self.next += 1;
+        }
+
+        fn member(raw: ?*anyopaque, event: Member) !void {
+            try std.testing.expectEqual(7, event.peer.channel);
+            try std.testing.expect(event.change.channel.via_chatlist);
+            try std.testing.expect(event.change.channel.new_participant == null);
+            try record(raw, event.qts);
+        }
+
+        fn join(raw: ?*anyopaque, event: JoinRequest) !void {
+            try std.testing.expectEqual(7, event.peer().channel);
+            if (event == .request) {
+                try std.testing.expectEqual(12, event.requesterId().?);
+                try std.testing.expect(event.request.query_id == null);
+                return record(raw, event.request.qts);
+            }
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try std.testing.expect(event.requesterId() == null);
+            try std.testing.expectEqual(0, event.pending.requests_pending);
+            self.snapshots += 1;
+        }
+
+        fn vote(raw: ?*anyopaque, event: Poll) !void {
+            try record(raw, event.vote.qts);
+        }
+
+        fn reaction(raw: ?*anyopaque, event: Reaction) !void {
+            try record(raw, event.counts.qts);
+        }
+    };
+    const peer: full.Peer = .{ .peerChannel = .{ .channel_id = 7 } };
+    const items = [_]full.Update{
+        .{ .updateMessagePollVote = .{
+            .poll_id = 1,
+            .peer = .{ .peerUser = .{ .user_id = 12 } },
+            .options = try full.Vector([]const u8).fromSlice(&.{}, .{}),
+            .positions = try full.Vector(i32).fromSlice(&.{}, .{}),
+            .qts = 2,
+        } },
+        .{ .updateChannelParticipant = .{
+            .flags = 8,
+            .via_chatlist = true,
+            .channel_id = 7,
+            .date = 999,
+            .actor_id = 8,
+            .user_id = 9,
+            .qts = 3,
+        } },
+        .{ .updateBotMessageReactions = .{
+            .peer = peer,
+            .msg_id = 4,
+            .date = 999,
+            .reactions = try full.Vector(full.ReactionCount).fromSlice(&.{}, .{}),
+            .qts = 4,
+        } },
+        .{ .updateBotChatInviteRequester = .{
+            .flags = 0,
+            .peer = peer,
+            .date = 999,
+            .user_id = 12,
+            .about = "",
+            .invite = .{ .chatInvitePublicJoinRequests = .{} },
+            .qts = 5,
+        } },
+        .{ .updatePendingJoinRequests = .{
+            .peer = peer,
+            .requests_pending = 0,
+            .recent_requesters = try full.Vector(i64).fromSlice(&.{}, .{}),
+        } },
+    };
+    var bytes: [512]u8 = undefined;
+    const batch = try updateBatch(&bytes, &items);
+    var log: Log = .{};
+    const handlers: Handlers = .{
+        .context = &log,
+        .on_member = Log.member,
+        .on_join_request = Log.join,
+        .on_poll = Log.vote,
+        .on_reaction = Log.reaction,
+    };
+    var old: sync.State = .{ .pts = 10, .qts = 1, .date = 999, .seq = 2, .unread_count = 0 };
+    try handlers.dispatchDuringGap(batch, old, &.{7});
+    try std.testing.expectEqual(2, log.next);
+    try handlers.dispatchEnvelope(batch, old, &.{7});
+    try std.testing.expectEqual(6, log.next);
+    try std.testing.expectEqual(0, log.snapshots);
+    old.qts = 5;
+    old.seq = 1;
+    try handlers.dispatchEnvelope(batch, old, &.{7});
+    try std.testing.expectEqual(1, log.snapshots);
 }
 
 test "chat actions preserve private threads, group senders and generated actions" {

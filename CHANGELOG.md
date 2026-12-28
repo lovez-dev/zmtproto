@@ -8,6 +8,9 @@ hash using the [installation instructions](README.md#installation).
 
 ### Added
 
+- [Member changes and join requests](README.md#member-changes-and-join-requests)
+  distinguish the actor from the affected member and individual applications
+  from pending queue snapshots.
 - [Chat actions](README.md#receiving-chat-actions) report typing, recording,
   upload progress and cancellation through `on_chat_action`.
 - [Service messages](README.md#service-messages) expose group actions, pins,
@@ -36,8 +39,8 @@ hash using the [installation instructions](README.md#installation).
 
 ### Upgrading
 
-- Add `.media`, `.delete`, `.service` and `.chat_action` to exhaustive switches
-  on `dispatch.Event`.
+- Add `.media`, `.delete`, `.service`, `.chat_action`, `.member` and
+  `.join_request` to exhaustive switches on `dispatch.Event`.
   Existing handler initializers can omit the new callbacks. Text command
   filters ignore media captions.
 - Keep a separate, stable buffer for each queued download. Copy any caption
